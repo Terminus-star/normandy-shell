@@ -461,17 +461,23 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     let font = "Slider";
     let font_size = 29.0;
 
-    draw_text(cr, &day, w / 2.0 - w / 4.5, 10.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, month, w / 2.03, 10.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &date, w / 2.03 - 40.0, 10.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &year, w / 2.03 + 40.0, 10.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    // y_top values below center the text block vertically in the 90px bar using the
+    // font's actual ascent/descent (27.0/7.0 at this size, measured directly — Cairo/
+    // FreeType metrics for "Slider" don't match the GDI+ metrics the original Rainmeter
+    // skin was tuned against, so its Y=10 comes in noticeably high once ported as-is):
+    // baseline = (BAR_HEIGHT + ascent - descent) / 2 = 55, and y_top = baseline + y_bearing
+    // (y_bearing measured as -20.0 for this font/size) = 35.
+    draw_text(cr, &day, w / 2.0 - w / 4.5, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, month, w / 2.03, 35.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &date, w / 2.03 - 40.0, 35.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &year, w / 2.03 + 40.0, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
 
     let time_x = w / 2.0 + w / 6.82;
-    draw_text(cr, &hour_12, time_x, 10.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, colon, time_x + 2.0, 4.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &minute, time_x + 5.0, 10.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &second, time_x + 97.0, 13.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, am_pm, time_x + 97.0, 31.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &hour_12, time_x, 35.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, colon, time_x + 2.0, 29.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &minute, time_x + 5.0, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &second, time_x + 97.0, 38.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, am_pm, time_x + 97.0, 56.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
 }
 
 fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
