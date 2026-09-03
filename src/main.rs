@@ -540,6 +540,10 @@ fn draw_round_meter(cr: &Context, cx: f64, cy: f64, value: f64) {
     cr.set_line_cap(gtk::cairo::LineCap::Butt);
     let start = -std::f64::consts::FRAC_PI_2;
     let end = start + std::f64::consts::TAU * value;
+    // Without this, cairo connects the arc's start to whatever the current point
+    // happens to be left over from the last path/text op (save/restore doesn't
+    // preserve the current point), producing a stray diagonal line across the widget.
+    cr.new_sub_path();
     cr.arc(cx, cy, 8.5, start, end);
     let _ = cr.stroke();
     let _ = cr.restore();
