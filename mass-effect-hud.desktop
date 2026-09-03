@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mass Effect HUD
+Comment=Toggle the Mass Effect-themed desktop HUD on or off
+Exec=~/Projects/mass-effect-hud/mass-effect-hud-toggle.sh
+Icon=~/Projects/mass-effect-hud/assets/n7-icon.png
+Terminal=false
+Categories=Utility;
+Keywords=hud;mass effect;widget;
+NoDisplay=false
+StartupNotify=false
