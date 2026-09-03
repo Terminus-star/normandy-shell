@@ -359,7 +359,12 @@ fn create_bar_window(
         .application(app)
         .title("Mass Effect HUD - Clock Bar")
         .decorated(false)
-        .resizable(false)
+        // This window anchors both Left and Right edges so the compositor stretches
+        // it to the full screen width — but that stretch arrives as an external
+        // layer-shell configure/resize, which a non-resizable GTK window ignores.
+        // Without this, the bar stays pinned at its 1px placeholder default_width
+        // forever and never becomes visible.
+        .resizable(true)
         .default_width(1)
         .default_height(BAR_HEIGHT)
         .build();
