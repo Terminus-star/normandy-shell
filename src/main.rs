@@ -36,9 +36,9 @@ const DRIVE_ORDER: &[&str] = &["root", "OS", "PortableSSD", "Transcend"];
 // and the label/value/bar columns below it — sit shifted right of a naive left-margin
 // layout to actually use that width, rather than leaving it empty on the right.
 const LOGO_ICON_X: f64 = 34.0;
-const LOGO_ICON_Y: f64 = 61.0;
+const LOGO_ICON_Y: f64 = 66.0;
 const LOGO_ICON_SIZE: f64 = 32.0;
-const DRIVE_BUTTON_Y: f64 = 61.0;
+const DRIVE_BUTTON_Y: f64 = 66.0;
 const DRIVE_BUTTON_SIZE: f64 = 31.0;
 const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [70.0, 107.0, 144.0, 181.0];
 
@@ -1044,37 +1044,42 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         CpuVendor::Intel => &assets.intel_logo,
         CpuVendor::Amd | CpuVendor::Unknown => &assets.amd_logo,
     };
-    draw_scaled_pixbuf(cr, logo, 19.0, 61.0, 32.0, 32.0);
+    draw_scaled_pixbuf(cr, logo, 19.0, 66.0, 32.0, 32.0);
 
+    // Sizes/positions below are bigger and more spread out than a first pass would
+    // pick, on purpose — matched against a screenshot of the original Windows skin
+    // actually running, whose text fills its panel much more than small,
+    // tightly-packed defaults do. Row spacing (40px) and the value/bar offset from
+    // its label (+18) grew together so the bars stay aligned with their values.
     let font = "Slider";
-    draw_text(cr, "CPU:", 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, "CPU Speed:", 150.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Total RAM:", 150.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Total Swap:", 150.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "CPU:", 20.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "CPU Speed:", 150.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Total RAM:", 150.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Total Swap:", 150.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, &format!("{:.2} Ghz", stats.cpu_ghz), 198.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(stats.mem_total), 194.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(stats.swap_total), 194.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.2} Ghz", stats.cpu_ghz), 198.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(stats.mem_total), 198.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(stats.swap_total), 198.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     draw_core_cluster(cr, assets, stats);
 
-    draw_text(cr, "CPU Temperature", 22.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "CPU Temperature", 22.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_c = stats.cpu_temp_c.unwrap_or(0.0);
     let temp_label = if stats.cpu_temp_c.is_some() {
         format!("{temp_c:.0} C")
     } else {
         "N/A".to_string()
     };
-    draw_text(cr, &temp_label, 68.0, 114.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 114.0, 125.0, 19.0, (temp_c / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &temp_label, 68.0, 124.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 124.0, 125.0, 20.0, (temp_c / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Physical Memory", 22.0, 135.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.mem_percent), 68.0, 151.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 151.0, 125.0, 19.0, (stats.mem_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Physical Memory", 22.0, 146.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", stats.mem_percent), 68.0, 164.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 164.0, 125.0, 20.0, (stats.mem_percent / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Virtual Memory", 22.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 187.0, 125.0, 19.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Virtual Memory", 22.0, 186.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 204.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 204.0, 125.0, 20.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
 }
 
 /// Which drive-selector button (if any) contains the point (x, y) in panel-local
@@ -1107,7 +1112,7 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     let font = "Slider";
 
     let Some(drive) = stats.drives.first() else {
-        draw_text(cr, "Storage:", 35.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+        draw_text(cr, "Storage:", 35.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
         draw_text(cr, "No drives found", 35.0, 70.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
         return;
     };
@@ -1123,16 +1128,25 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // PortableSSD:" is redundant in a way "PortableSSD:" alone isn't), and every
     // character of prefix is one a real filesystem label doesn't get to use before
     // needing to truncate.
-    let title_label = fit_label(cr, "", &drive.label, ":", font, 13.0, 115.0);
-    draw_text(cr, &format!("{title_label}:"), 35.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+    //
+    // Sizes/positions below (here and through the rest of the panel) are bigger and
+    // more spread out than a first pass would pick, matched against a screenshot of
+    // the original Windows skin actually running — mirrors the same treatment
+    // draw_cpu_panel got, so the two panels keep reading as one consistent family.
+    // 88px, not the naive "gap to the Total/Used/Free block" (30px more): "Total:"
+    // right-aligns to 165 and is 42px wide at its own size, so its real left edge is
+    // 123 — measured directly, not guessed, after the previous max_width (110) let
+    // "PortableSSD:" (102px at this size) visually run into it.
+    let title_label = fit_label(cr, "", &drive.label, ":", font, 16.0, 88.0);
+    draw_text(cr, &format!("{title_label}:"), 35.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, "Total:", 165.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Used:", 165.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Free:", 165.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Total:", 165.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Used:", 165.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Free:", 165.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, &format_bytes(drive.total), 213.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(drive.used), 213.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(drive.free), 213.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.total), 213.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.used), 213.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.free), 213.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     // Each drive remembers its own logo choice (stats.logo_presets, keyed by label)
     // — clicking the icon (logo_icon_hit) cycles *this* drive's choice only, matching
@@ -1150,32 +1164,32 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         draw_scaled_pixbuf_alpha(cr, &assets.storage_drive_button, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE, alpha);
     }
 
-    draw_text(cr, "Temperature", 37.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Temperature", 37.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_label = match drive.temp_c {
         Some(c) => format!("{c:.0} C"),
         None => "N/A".to_string(),
     };
-    draw_text(cr, &temp_label, 83.0, 114.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 87.0, 114.0, 125.0, 19.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &temp_label, 83.0, 124.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 124.0, 125.0, 20.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Capacity Used", 37.0, 135.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 151.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 87.0, 151.0, 125.0, 19.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Capacity Used", 37.0, 146.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 164.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 164.0, 125.0, 20.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Access Rate", 37.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Access Rate", 37.0, 186.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     // A "R ... W ..." breakdown doesn't fit this column (it's sized for one short
     // number like "88%" or "52 C", not two) — combined throughput instead, matching
     // what the bar below it actually measures.
     let combined_bps = drive.read_bps + drive.write_bps;
-    draw_text(cr, &format_rate(combined_bps), 83.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_text(cr, &format_rate(combined_bps), 83.0, 204.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
     // 200 MB/s as the bar's "full" reference — comfortably above typical sustained
     // throughput for the drives this is likely to run against, so the bar mostly
     // reads as burst activity rather than sitting pinned at max.
-    draw_bar(cr, 87.0, 187.0, 125.0, 19.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
+    draw_bar(cr, 87.0, 204.0, 125.0, 20.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
 }
 
 fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {
-    let y = 60.0;
+    let y = 66.0;
     for i in 0..4 {
         let x = 55.0 + i as f64 * 37.0;
         let active = i < stats.cpu_count.max(1).min(4);
@@ -1189,7 +1203,7 @@ fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {
         }
         let center_x = 70.0 + i as f64 * 37.0;
         let pct = stats.core_percent.get(i).copied().unwrap_or(stats.cpu_percent) / 100.0;
-        draw_round_meter(cr, center_x, 75.0, pct.clamp(0.0, 1.0));
+        draw_round_meter(cr, center_x, y + 15.0, pct.clamp(0.0, 1.0));
     }
 }
 
