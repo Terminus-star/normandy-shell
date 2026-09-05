@@ -24,13 +24,23 @@ const CPU_PANEL_H: i32 = 230;
 // further.
 const MAX_DRIVES: usize = 4;
 
-// Storage panel's drive-selector button row geometry — shared between drawing and
-// click hit-testing so the two can't drift out of sync with each other. The row fits
-// exactly MAX_DRIVES buttons after the logo icon (x=19..51) before running into the
-// panel's right edge (235): 55, 92, 129, 166, each 31 wide, ending at 197.
+// Deliberate display order for this machine's drives, most-used first. This is a
+// personal preference, not something derivable generically — a fresh machine with
+// different drives just falls back to encounter order (see refresh_storage).
+const DRIVE_ORDER: &[&str] = &["root", "OS", "PortableSSD", "Transcend"];
+
+// Storage panel's icon row geometry — shared between drawing and click hit-testing
+// (drive_button_at, logo_icon_hit) so hit-testing can't drift out of sync with what's
+// actually drawn. The background art's opaque interior spans nearly the panel's full
+// 235px width at this row (measured directly against the real asset), so this row —
+// and the label/value/bar columns below it — sit shifted right of a naive left-margin
+// layout to actually use that width, rather than leaving it empty on the right.
+const LOGO_ICON_X: f64 = 34.0;
+const LOGO_ICON_Y: f64 = 61.0;
+const LOGO_ICON_SIZE: f64 = 32.0;
 const DRIVE_BUTTON_Y: f64 = 61.0;
 const DRIVE_BUTTON_SIZE: f64 = 31.0;
-const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [55.0, 92.0, 129.0, 166.0];
+const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [70.0, 107.0, 144.0, 181.0];
 
 #[derive(Clone)]
 struct Assets {
@@ -41,7 +51,9 @@ struct Assets {
     amd_logo: Pixbuf,
     intel_logo: Pixbuf,
     storage_bg: Pixbuf,
-    storage_activity_icon: Pixbuf,
+    // The original skin's 4 cycle-able drive-logo icons — clicking the logo (see
+    // draw_storage_panel, logo_icon_hit) advances through these, per drive.
+    storage_logo_icons: [Pixbuf; 4],
     // The original HDDButton.png (drawn dimmed for an unselected slot, see
     // draw_storage_panel) got dropped: it's a 2-state sprite sheet with no clean gap
     // between frames, and slicing it produced a "double icon" artifact. One real
@@ -60,7 +72,12 @@ impl Assets {
             amd_logo: load_pixbuf(dir.join("amd-logo.png")),
             intel_logo: load_pixbuf(dir.join("intel-logo.png")),
             storage_bg: load_pixbuf(dir.join("storage-background.png")),
-            storage_activity_icon: load_pixbuf(dir.join("storage-activity-icon.png")),
+            storage_logo_icons: [
+                load_pixbuf(dir.join("storage-logo-1.png")),
+                load_pixbuf(dir.join("storage-logo-2.png")),
+                load_pixbuf(dir.join("storage-logo-3.png")),
+                load_pixbuf(dir.join("storage-logo-4.png")),
+            ],
             storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
         }
     }
@@ -141,6 +158,12 @@ struct Stats {
     /// one of its selector buttons. Clamped against `drives.len()` at draw time
     /// rather than here, since the drive list itself can change size on refresh.
     selected_drive: usize,
+    /// Drive label -> which of the 4 storage_logo_icons it's showing, matching the
+    /// original skin's per-drive HDD#LogoNumber. Persisted to disk (see
+    /// load_logo_presets/save_logo_presets) so a choice survives a restart, and keyed
+    /// by label (not index) so it stays attached to "PortableSSD" even if drives are
+    /// detected in a different order or one is temporarily unplugged.
+    logo_presets: HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -155,6 +178,7 @@ impl Stats {
     fn new() -> Self {
         let mut stats = Self::default();
         stats.cpu_vendor = read_cpu_vendor();
+        stats.logo_presets = load_logo_presets();
         stats.refresh();
         stats
     }
@@ -239,6 +263,11 @@ impl Stats {
                 write_bps,
             });
         }
+
+        // A fixed, deliberate display order rather than whatever order /proc/mounts
+        // happens to list things in — anything not in the list keeps its relative
+        // encounter order, appended after the ones that are.
+        drives.sort_by_key(|d| DRIVE_ORDER.iter().position(|&l| l == d.label).unwrap_or(usize::MAX));
 
         self.last_disk = diskstats;
         self.drives = drives;
@@ -554,6 +583,52 @@ fn label_for_drive(mount_point: &str, device: &str, labels: &HashMap<String, Str
         .to_string()
 }
 
+/// `$XDG_CONFIG_HOME/mass-effect-hud`, or `~/.config/mass-effect-hud` if that's
+/// unset — the standard place a Linux app keeps small bits of its own state.
+fn config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("mass-effect-hud");
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join(".config").join("mass-effect-hud")
+}
+
+fn logo_presets_path() -> PathBuf {
+    config_dir().join("storage-logos.txt")
+}
+
+/// Per-drive logo choice, persisted as plain `label=index` lines — this is the one
+/// piece of state in the whole app that needs to survive a restart, so a tiny
+/// hand-rolled format is simpler than pulling in a config/serde crate for it.
+fn load_logo_presets() -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let Ok(contents) = fs::read_to_string(logo_presets_path()) else {
+        return map;
+    };
+    for line in contents.lines() {
+        if let Some((label, idx)) = line.split_once('=') {
+            if let Ok(idx) = idx.trim().parse::<usize>() {
+                map.insert(label.trim().to_string(), idx % 4);
+            }
+        }
+    }
+    map
+}
+
+fn save_logo_presets(presets: &HashMap<String, usize>) {
+    let dir = config_dir();
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let mut contents = String::new();
+    for (label, idx) in presets {
+        contents.push_str(&format!("{label}={idx}\n"));
+    }
+    if let Err(err) = fs::write(logo_presets_path(), contents) {
+        eprintln!("warning: couldn't save drive logo presets: {err}");
+    }
+}
+
 /// (total, used, free) bytes for the filesystem mounted at `path`, via statvfs(3).
 /// There's no std API for this, and pulling in a whole disk-usage crate for one
 /// syscall felt like exactly the kind of dependency this project has otherwise
@@ -864,18 +939,31 @@ fn create_storage_window(
     let click_area = area.downgrade();
     let click = gtk::GestureClick::new();
     click.connect_pressed(move |_gesture, _n_press, x, y| {
-        let Some(idx) = drive_button_at(x, y) else { return };
-        {
+        let mut changed = false;
+
+        if let Some(idx) = drive_button_at(x, y) {
             let mut stats = click_stats.borrow_mut();
-            if idx >= stats.drives.len() {
-                return;
+            if idx < stats.drives.len() {
+                stats.selected_drive = idx;
+                changed = true;
             }
-            stats.selected_drive = idx;
+        } else if logo_icon_hit(x, y) {
+            let mut stats = click_stats.borrow_mut();
+            let selected = stats.selected_drive;
+            if let Some(label) = stats.drives.get(selected).map(|d| d.label.clone()) {
+                let next = (stats.logo_presets.get(&label).copied().unwrap_or(0) + 1) % 4;
+                stats.logo_presets.insert(label, next);
+                save_logo_presets(&stats.logo_presets);
+                changed = true;
+            }
         }
+
         // Redraw immediately rather than waiting for the next 1-second refresh tick
         // — a click should feel instant, not laggy.
-        if let Some(area) = click_area.upgrade() {
-            area.queue_draw();
+        if changed {
+            if let Some(area) = click_area.upgrade() {
+                area.queue_draw();
+            }
         }
     });
     area.add_controller(click);
@@ -1002,6 +1090,13 @@ fn drive_button_at(x: f64, y: f64) -> Option<usize> {
         .position(|&bx| (bx..bx + DRIVE_BUTTON_SIZE).contains(&x))
 }
 
+/// Whether (x, y) falls on the drive-logo icon — clicking it cycles the currently
+/// selected drive's logo, matching the original skin's ButtonLogo#Set.
+fn logo_icon_hit(x: f64, y: f64) -> bool {
+    (LOGO_ICON_X..LOGO_ICON_X + LOGO_ICON_SIZE).contains(&x)
+        && (LOGO_ICON_Y..LOGO_ICON_Y + LOGO_ICON_SIZE).contains(&y)
+}
+
 /// Shows stats.drives[stats.selected_drive] (clamped), which the click handler in
 /// create_storage_window changes via one of the drive-selector buttons drawn here —
 /// matching the original skin's Drive1/2/3 buttons, minus the drive-brand logo
@@ -1012,8 +1107,8 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     let font = "Slider";
 
     let Some(drive) = stats.drives.first() else {
-        draw_text(cr, "Storage:", 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
-        draw_text(cr, "No drives found", 20.0, 70.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
+        draw_text(cr, "Storage:", 35.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+        draw_text(cr, "No drives found", 35.0, 70.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
         return;
     };
     // Clamp rather than trust the stored index as-is: the drive list can shrink
@@ -1028,18 +1123,22 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // PortableSSD:" is redundant in a way "PortableSSD:" alone isn't), and every
     // character of prefix is one a real filesystem label doesn't get to use before
     // needing to truncate.
-    let title_label = fit_label(cr, "", &drive.label, ":", font, 13.0, 125.0);
-    draw_text(cr, &format!("{title_label}:"), 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+    let title_label = fit_label(cr, "", &drive.label, ":", font, 13.0, 115.0);
+    draw_text(cr, &format!("{title_label}:"), 35.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, "Total:", 150.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Used:", 150.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Free:", 150.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Total:", 165.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Used:", 165.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Free:", 165.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, &format_bytes(drive.total), 198.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(drive.used), 198.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(drive.free), 198.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.total), 213.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.used), 213.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.free), 213.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_scaled_pixbuf(cr, &assets.storage_activity_icon, 19.0, 61.0, 32.0, 32.0);
+    // Each drive remembers its own logo choice (stats.logo_presets, keyed by label)
+    // — clicking the icon (logo_icon_hit) cycles *this* drive's choice only, matching
+    // the original skin's per-drive HDD#LogoNumber.
+    let logo_idx = stats.logo_presets.get(&drive.label).copied().unwrap_or(0).min(3);
+    draw_scaled_pixbuf(cr, &assets.storage_logo_icons[logo_idx], LOGO_ICON_X, LOGO_ICON_Y, LOGO_ICON_SIZE, LOGO_ICON_SIZE);
     for (i, &x) in DRIVE_BUTTON_X.iter().enumerate() {
         if i >= stats.drives.len() {
             continue;
@@ -1051,28 +1150,28 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         draw_scaled_pixbuf_alpha(cr, &assets.storage_drive_button, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE, alpha);
     }
 
-    draw_text(cr, "Temperature", 22.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Temperature", 37.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_label = match drive.temp_c {
         Some(c) => format!("{c:.0} C"),
         None => "N/A".to_string(),
     };
-    draw_text(cr, &temp_label, 68.0, 114.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 114.0, 125.0, 19.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &temp_label, 83.0, 114.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 114.0, 125.0, 19.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Capacity Used", 22.0, 135.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", drive.used_percent), 68.0, 151.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 151.0, 125.0, 19.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Capacity Used", 37.0, 135.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 151.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 151.0, 125.0, 19.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Access Rate", 22.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Access Rate", 37.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
     // A "R ... W ..." breakdown doesn't fit this column (it's sized for one short
     // number like "88%" or "52 C", not two) — combined throughput instead, matching
     // what the bar below it actually measures.
     let combined_bps = drive.read_bps + drive.write_bps;
-    draw_text(cr, &format_rate(combined_bps), 68.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_text(cr, &format_rate(combined_bps), 83.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
     // 200 MB/s as the bar's "full" reference — comfortably above typical sustained
     // throughput for the drives this is likely to run against, so the bar mostly
     // reads as burst activity rather than sitting pinned at max.
-    draw_bar(cr, 72.0, 187.0, 125.0, 19.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
+    draw_bar(cr, 87.0, 187.0, 125.0, 19.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
 }
 
 fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {
