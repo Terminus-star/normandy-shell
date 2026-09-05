@@ -637,9 +637,10 @@ fn create_cpu_window(
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
-    window.set_anchor(Edge::Right, true);
+    // Matches the original skin: CPU/RAM sits bottom-left, Storage bottom-right.
+    window.set_anchor(Edge::Left, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_margin(Edge::Right, 24);
+    window.set_margin(Edge::Left, 24);
     window.set_exclusive_zone(0);
 
     let area = DrawingArea::new();
@@ -676,9 +677,10 @@ fn create_storage_window(
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
-    window.set_anchor(Edge::Left, true);
+    // Matches the original skin: Storage sits bottom-right, CPU/RAM bottom-left.
+    window.set_anchor(Edge::Right, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_margin(Edge::Left, 24);
+    window.set_margin(Edge::Right, 24);
     window.set_exclusive_zone(0);
 
     let area = DrawingArea::new();
@@ -743,7 +745,12 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
 
     let time_x = w / 2.0 + w / 6.82;
     draw_text(cr, &hour_12, time_x, 35.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, colon, time_x + 2.0, 29.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    // The colon glyph is tiny compared to a digit (11px of ink vs. 20px, measured
+    // directly) and sits differently within its own box, so it needs its own y_top —
+    // reusing the digits' offset with a same flat delta (as the previous version did)
+    // left it rendering a full line higher than the digits it's supposed to sit between.
+    // 39.5 centers the colon's own ink on the same line the digits' ink centers on.
+    draw_text(cr, colon, time_x + 2.0, 39.5, font_size, Align::Center, font, COLOR_FONT, 1.0);
     draw_text(cr, &minute, time_x + 5.0, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
     draw_text(cr, &second, time_x + 97.0, 38.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
     draw_text(cr, am_pm, time_x + 97.0, 56.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
