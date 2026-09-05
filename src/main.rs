@@ -18,15 +18,19 @@ const BAR_HEIGHT: i32 = 90;
 const CPU_PANEL_W: i32 = 235;
 const CPU_PANEL_H: i32 = 230;
 
-// How many mounted drives we track at once, matching the original skin's Drive1/2/3
-// selector buttons.
-const MAX_DRIVES: usize = 3;
+// How many mounted drives we track at once. The original skin's Drive1/2/3 buttons
+// only went up to 3; this machine alone has 4 drives worth showing (root, the
+// Windows partition, and two external/removable drives), so this port goes one
+// further.
+const MAX_DRIVES: usize = 4;
 
 // Storage panel's drive-selector button row geometry — shared between drawing and
-// click hit-testing so the two can't drift out of sync with each other.
+// click hit-testing so the two can't drift out of sync with each other. The row fits
+// exactly MAX_DRIVES buttons after the logo icon (x=19..51) before running into the
+// panel's right edge (235): 55, 92, 129, 166, each 31 wide, ending at 197.
 const DRIVE_BUTTON_Y: f64 = 61.0;
 const DRIVE_BUTTON_SIZE: f64 = 31.0;
-const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [55.0, 92.0, 129.0];
+const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [55.0, 92.0, 129.0, 166.0];
 
 #[derive(Clone)]
 struct Assets {
@@ -38,8 +42,11 @@ struct Assets {
     intel_logo: Pixbuf,
     storage_bg: Pixbuf,
     storage_activity_icon: Pixbuf,
+    // The original HDDButton.png (drawn dimmed for an unselected slot, see
+    // draw_storage_panel) got dropped: it's a 2-state sprite sheet with no clean gap
+    // between frames, and slicing it produced a "double icon" artifact. One real
+    // asset drawn at two opacities is simpler and can't have that problem.
     storage_drive_button: Pixbuf,
-    storage_drive_button_selected: Pixbuf,
 }
 
 impl Assets {
@@ -55,7 +62,6 @@ impl Assets {
             storage_bg: load_pixbuf(dir.join("storage-background.png")),
             storage_activity_icon: load_pixbuf(dir.join("storage-activity-icon.png")),
             storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
-            storage_drive_button_selected: load_pixbuf(dir.join("storage-drive-button-selected.png")),
         }
     }
 }
@@ -88,8 +94,17 @@ struct DiskSnap {
 
 #[derive(Clone, Default)]
 struct DriveStats {
-    /// Mount point, e.g. "/" — this is what the panel shows as the drive's name.
+    /// What the panel displays as the drive's name — the filesystem's real label
+    /// when it has one (read from /dev/disk/by-label, the same thing a partition
+    /// manager or file manager's sidebar shows), since that's the actual Linux
+    /// equivalent of a Windows drive letter. "root" for an unlabeled "/", or the
+    /// mount point's last path component otherwise. See label_for_drive().
     label: String,
+    /// Real mount path, e.g. "/" or "/mnt/PortableSSD" — used for statvfs, not shown.
+    /// Like `device`, only read transiently while building this struct; kept here
+    /// too since it's the obvious place to look when debugging a `label`.
+    #[allow(dead_code)]
+    mount_point: String,
     /// Kernel device name as it appears in /proc/diskstats, e.g. "nvme0n1p3". Only
     /// used transiently while building this struct (read_drive_temp_c, diskstats
     /// lookups) — kept on the struct too since it's cheap and genuinely useful for
@@ -193,10 +208,12 @@ impl Stats {
 
     fn refresh_storage(&mut self) {
         let diskstats = read_diskstats();
+        let labels = read_disk_labels();
 
         let mut drives = Vec::with_capacity(MAX_DRIVES);
-        for (label, device) in read_mounted_drives() {
-            let (total, used, free) = read_disk_usage(&label).unwrap_or((0, 0, 0));
+        for (mount_point, device) in read_mounted_drives(&labels) {
+            let (total, used, free) = read_disk_usage(&mount_point).unwrap_or((0, 0, 0));
+            let label = label_for_drive(&mount_point, &device, &labels);
 
             // Bytes/sec: the timer that drives refresh() fires once a second, so a
             // one-tick sector delta already IS a per-second rate (same assumption
@@ -213,6 +230,7 @@ impl Stats {
                 temp_c: read_drive_temp_c(&device),
                 used_percent: percent(used, total),
                 label,
+                mount_point,
                 device,
                 total,
                 used,
@@ -390,6 +408,10 @@ const IGNORED_FSTYPES: &[&str] = &[
     "ramfs", "overlay", "squashfs", "binfmt_misc", "rpc_pipefs", "nsfs", "efivarfs",
 ];
 
+// Mount points that are real, mounted filesystems but not something a file manager
+// would ever list as "a drive" — boot/firmware partitions a user never browses to.
+const IGNORED_MOUNTS: &[&str] = &["/boot", "/boot/efi", "/efi"];
+
 /// Real, de-duplicated (mount_point, kernel_device_name) pairs, root filesystem first
 /// (matching the original skin's Drive1 default), capped at MAX_DRIVES.
 ///
@@ -398,7 +420,11 @@ const IGNORED_FSTYPES: &[&str] = &[
 /// collapse to one entry here, keyed by the device's canonical name, so the same disk
 /// doesn't show up three times over. If none of a device's mount points is "/", the
 /// first one seen is kept as its label.
-fn read_mounted_drives() -> Vec<(String, String)> {
+///
+/// `labels` filters out EFI system partitions specifically (see is_esp_like) — done
+/// here, before the MAX_DRIVES cap, so an incidentally-mounted ESP can't crowd out a
+/// real drive purely by chance of /proc/mounts ordering.
+fn read_mounted_drives(labels: &HashMap<String, String>) -> Vec<(String, String)> {
     let Ok(contents) = fs::read_to_string("/proc/mounts") else {
         return Vec::new();
     };
@@ -422,6 +448,12 @@ fn read_mounted_drives() -> Vec<(String, String)> {
             continue;
         };
         let mount_point = unescape_mount_field(mount_point);
+        if IGNORED_MOUNTS.contains(&mount_point.as_str()) {
+            continue;
+        }
+        if labels.get(&device).is_some_and(|l| is_esp_like(l)) {
+            continue;
+        }
 
         match by_device.iter_mut().find(|(d, _)| *d == device) {
             Some((_, label)) if mount_point == "/" => *label = mount_point,
@@ -443,6 +475,83 @@ fn unescape_mount_field(field: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
+}
+
+/// Kernel device name -> real filesystem label, read from /dev/disk/by-label — the
+/// same udev-maintained symlink farm a partition manager or file manager's sidebar
+/// reads from, so this is the actual Linux equivalent of a Windows drive letter, not
+/// something this app invents on its own.
+fn read_disk_labels() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir("/dev/disk/by-label") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = fs::canonicalize(entry.path()) else {
+            continue;
+        };
+        let Some(device) = target.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        map.insert(device, unescape_udev_label(&entry.file_name().to_string_lossy()));
+    }
+    map
+}
+
+/// udev escapes bytes that can't appear directly in a filename (space, /, ...) in
+/// by-label/by-id/... symlink names as \xNN hex sequences — e.g. a label containing
+/// "/" becomes "\x2f". Undo that for display.
+fn unescape_udev_label(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'x'))
+            .then(|| s.get(i + 2..i + 4))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a filesystem label looks like an EFI System Partition's. There's no
+/// standardized label for these (unlike the partition type GUID a real partition
+/// manager would check), but installers overwhelmingly draw from a small pool —
+/// "SYSTEM" (Windows's default), "EFI", or anything containing "efi" (this machine's
+/// "MAIN_EFI"). File managers hide the ESP from their sidebar for the same reason
+/// this app hides it here: it's a real, often-mounted filesystem that's never what
+/// anyone means by "one of my drives".
+fn is_esp_like(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    lower.contains("efi") || lower == "system" || lower == "esp"
+}
+
+/// The name the panel shows for a drive: its real filesystem label when it has one
+/// (see read_disk_labels), "root" for an unlabeled "/" (this machine's own root btrfs
+/// volume has no label at all — "root" is the common Linux term for it, not a Windows
+/// convention borrowed verbatim), or the mount point's last path component otherwise.
+fn label_for_drive(mount_point: &str, device: &str, labels: &HashMap<String, String>) -> String {
+    if let Some(label) = labels.get(device) {
+        return label.clone();
+    }
+    if mount_point == "/" {
+        return "root".to_string();
+    }
+    mount_point
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .unwrap_or(mount_point)
+        .to_string()
 }
 
 /// (total, used, free) bytes for the filesystem mounted at `path`, via statvfs(3).
@@ -912,10 +1021,15 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     let selected = stats.selected_drive.min(stats.drives.len() - 1);
     let drive = stats.drives.get(selected).unwrap_or(drive);
 
-    // Matches the original's "Drive C:" title — which doubles as the display for
-    // whichever drive is currently selected, so there's no separate label for it.
-    let title_label = fit_label(cr, "Drive ", &drive.label, ":", font, 13.0, 95.0);
-    draw_text(cr, &format!("Drive {title_label}:"), 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+    // The original's title doubles as the display for whichever drive is currently
+    // selected, so there's no separate label for it elsewhere — kept that part, but
+    // dropped its "Drive " prefix: that reads naturally in front of a single letter
+    // ("Drive C:") but not in front of a real name a file manager would show ("Drive
+    // PortableSSD:" is redundant in a way "PortableSSD:" alone isn't), and every
+    // character of prefix is one a real filesystem label doesn't get to use before
+    // needing to truncate.
+    let title_label = fit_label(cr, "", &drive.label, ":", font, 13.0, 125.0);
+    draw_text(cr, &format!("{title_label}:"), 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
 
     draw_text(cr, "Total:", 150.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, "Used:", 150.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
@@ -930,8 +1044,11 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         if i >= stats.drives.len() {
             continue;
         }
-        let img = if i == selected { &assets.storage_drive_button_selected } else { &assets.storage_drive_button };
-        draw_scaled_pixbuf(cr, img, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE);
+        // Selected: full brightness. Unselected: dimmed, but still clearly present
+        // and clickable — same asset either way, just opacity, so there's no risk of
+        // two visually-different icon shapes disagreeing with each other.
+        let alpha = if i == selected { 1.0 } else { 0.45 };
+        draw_scaled_pixbuf_alpha(cr, &assets.storage_drive_button, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE, alpha);
     }
 
     draw_text(cr, "Temperature", 22.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
@@ -1012,11 +1129,15 @@ fn draw_bar(cr: &Context, x: f64, y: f64, w: f64, h: f64, value: f64) {
 }
 
 fn draw_scaled_pixbuf(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64, h: f64) {
+    draw_scaled_pixbuf_alpha(cr, pixbuf, x, y, w, h, 1.0);
+}
+
+fn draw_scaled_pixbuf_alpha(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64, h: f64, alpha: f64) {
     let _ = cr.save();
     cr.translate(x, y);
     cr.scale(w / pixbuf.width() as f64, h / pixbuf.height() as f64);
     cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
-    let _ = cr.paint();
+    let _ = cr.paint_with_alpha(alpha);
     let _ = cr.restore();
 }
 
