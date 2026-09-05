@@ -10,3 +10,5 @@ glib = "0.22"
 gdk-pixbuf = "0.22"
 gtk4-layer-shell = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# For statvfs() only (disk space) — everything else still comes straight from /proc and /sys.
+libc = "0.2"

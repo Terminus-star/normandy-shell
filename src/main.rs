@@ -6,6 +6,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, Application, ApplicationWindow, DrawingArea};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,6 +18,12 @@ const BAR_HEIGHT: i32 = 90;
 const CPU_PANEL_W: i32 = 235;
 const CPU_PANEL_H: i32 = 230;
 
+// How many mounted drives we track at once. The original skin supported three
+// (Drive1/2/3) with click-to-select buttons; this port only ever displays the
+// first one for now (see draw_storage_panel), but collects up to this many so
+// that a follow-up selector UI has data to switch between without a rewrite.
+const MAX_DRIVES: usize = 3;
+
 #[derive(Clone)]
 struct Assets {
     clock_bg: Pixbuf,
@@ -25,6 +32,8 @@ struct Assets {
     empty_core: Pixbuf,
     amd_logo: Pixbuf,
     intel_logo: Pixbuf,
+    storage_bg: Pixbuf,
+    storage_activity_icon: Pixbuf,
 }
 
 impl Assets {
@@ -37,6 +46,8 @@ impl Assets {
             empty_core: load_pixbuf(dir.join("empty-core.png")),
             amd_logo: load_pixbuf(dir.join("amd-logo.png")),
             intel_logo: load_pixbuf(dir.join("intel-logo.png")),
+            storage_bg: load_pixbuf(dir.join("storage-background.png")),
+            storage_activity_icon: load_pixbuf(dir.join("storage-activity-icon.png")),
         }
     }
 }
@@ -61,6 +72,27 @@ struct CpuSnap {
     idle: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct DiskSnap {
+    read_sectors: u64,
+    write_sectors: u64,
+}
+
+#[derive(Clone, Default)]
+struct DriveStats {
+    /// Mount point, e.g. "/" — this is what the panel shows as the drive's name.
+    label: String,
+    /// Kernel device name as it appears in /proc/diskstats, e.g. "nvme0n1p3".
+    device: String,
+    total: u64,
+    used: u64,
+    free: u64,
+    used_percent: f64,
+    read_bps: f64,
+    write_bps: f64,
+    temp_c: Option<f64>,
+}
+
 #[derive(Default)]
 struct Stats {
     cpu_vendor: CpuVendor,
@@ -76,6 +108,8 @@ struct Stats {
     swap_used: u64,
     swap_percent: f64,
     last_cpu: Vec<CpuSnap>,
+    drives: Vec<DriveStats>,
+    last_disk: HashMap<String, DiskSnap>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -99,6 +133,7 @@ impl Stats {
         self.refresh_memory();
         self.cpu_ghz = read_cpu_ghz().unwrap_or(0.0);
         self.cpu_temp_c = read_cpu_temp_c();
+        self.refresh_storage();
     }
 
     fn refresh_cpu(&mut self) {
@@ -138,6 +173,41 @@ impl Stats {
         self.swap_total = mem.swap_total;
         self.swap_used = mem.swap_total.saturating_sub(mem.swap_free);
         self.swap_percent = percent(self.swap_used, self.swap_total);
+    }
+
+    fn refresh_storage(&mut self) {
+        let diskstats = read_diskstats();
+
+        let mut drives = Vec::with_capacity(MAX_DRIVES);
+        for (label, device) in read_mounted_drives() {
+            let (total, used, free) = read_disk_usage(&label).unwrap_or((0, 0, 0));
+
+            // Bytes/sec: the timer that drives refresh() fires once a second, so a
+            // one-tick sector delta already IS a per-second rate (same assumption
+            // refresh_cpu()'s jiffy deltas make — no wall-clock timing needed).
+            let (read_bps, write_bps) = match (diskstats.get(&device), self.last_disk.get(&device)) {
+                (Some(new), Some(old)) => (
+                    new.read_sectors.saturating_sub(old.read_sectors) as f64 * 512.0,
+                    new.write_sectors.saturating_sub(old.write_sectors) as f64 * 512.0,
+                ),
+                _ => (0.0, 0.0),
+            };
+
+            drives.push(DriveStats {
+                temp_c: read_drive_temp_c(&device),
+                used_percent: percent(used, total),
+                label,
+                device,
+                total,
+                used,
+                free,
+                read_bps,
+                write_bps,
+            });
+        }
+
+        self.last_disk = diskstats;
+        self.drives = drives;
     }
 }
 
@@ -297,6 +367,156 @@ fn read_meminfo() -> MemInfo {
     out
 }
 
+// Filesystem types that never correspond to a physical drive worth showing.
+const IGNORED_FSTYPES: &[&str] = &[
+    "proc", "sysfs", "tmpfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "mqueue", "debugfs",
+    "tracefs", "configfs", "fusectl", "pstore", "bpf", "autofs", "hugetlbfs", "securityfs",
+    "ramfs", "overlay", "squashfs", "binfmt_misc", "rpc_pipefs", "nsfs", "efivarfs",
+];
+
+/// Real, de-duplicated (mount_point, kernel_device_name) pairs, root filesystem first
+/// (matching the original skin's Drive1 default), capped at MAX_DRIVES.
+///
+/// A single physical device is very often mounted at several paths at once (btrfs
+/// subvolumes: "/", "/home", "/var/log", ... all the same underlying device) — those
+/// collapse to one entry here, keyed by the device's canonical name, so the same disk
+/// doesn't show up three times over. If none of a device's mount points is "/", the
+/// first one seen is kept as its label.
+fn read_mounted_drives() -> Vec<(String, String)> {
+    let Ok(contents) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+
+    let mut by_device: Vec<(String, String)> = Vec::new(); // (device, label)
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(mount_point), Some(fstype)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+
+        if !source.starts_with("/dev/") || IGNORED_FSTYPES.contains(&fstype) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(source) else {
+            continue;
+        };
+        let Some(device) = canonical.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let mount_point = unescape_mount_field(mount_point);
+
+        match by_device.iter_mut().find(|(d, _)| *d == device) {
+            Some((_, label)) if mount_point == "/" => *label = mount_point,
+            Some(_) => {}
+            None => by_device.push((device, mount_point)),
+        }
+    }
+
+    by_device.sort_by_key(|(_, label)| if label == "/" { 0 } else { 1 });
+    by_device.truncate(MAX_DRIVES);
+    by_device.into_iter().map(|(device, label)| (label, device)).collect()
+}
+
+/// /proc/mounts escapes space, tab, newline and backslash as octal — undo that for the
+/// handful of escapes that actually show up in real mount points.
+fn unescape_mount_field(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// (total, used, free) bytes for the filesystem mounted at `path`, via statvfs(3).
+/// There's no std API for this, and pulling in a whole disk-usage crate for one
+/// syscall felt like exactly the kind of dependency this project has otherwise
+/// avoided (see read_cpu_temp_c, read_meminfo, ...) — so it's a direct libc FFI call.
+fn read_disk_usage(path: &str) -> Option<(u64, u64, u64)> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let mut buf: std::mem::MaybeUninit<libc::statvfs> = std::mem::MaybeUninit::uninit();
+
+    // SAFETY: c_path is a valid NUL-terminated string for the duration of the call,
+    // and buf is a validly-aligned, appropriately-sized out-parameter that statvfs()
+    // fully initializes on success (the only case its result is read).
+    let ok = unsafe { libc::statvfs(c_path.as_ptr(), buf.as_mut_ptr()) == 0 };
+    if !ok {
+        return None;
+    }
+    let buf = unsafe { buf.assume_init() };
+
+    let frsize = buf.f_frsize as u64;
+    let total = buf.f_blocks as u64 * frsize;
+    let free = buf.f_bavail as u64 * frsize; // space available to an unprivileged user
+    let used = total.saturating_sub(buf.f_bfree as u64 * frsize); // matches `df`'s Used column
+    Some((total, used, free))
+}
+
+/// Cumulative read/write sector counts per block device, from /proc/diskstats.
+/// Sectors there are always 512 bytes regardless of the device's actual block size —
+/// that's a kernel ABI guarantee, not this device's real sector size.
+fn read_diskstats() -> HashMap<String, DiskSnap> {
+    let mut map = HashMap::new();
+    let Ok(contents) = fs::read_to_string("/proc/diskstats") else {
+        return map;
+    };
+
+    for line in contents.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some(name) = fields.get(2) else { continue };
+        let read_sectors = fields.get(5).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let write_sectors = fields.get(9).and_then(|v| v.parse().ok()).unwrap_or(0);
+        map.insert(name.to_string(), DiskSnap { read_sectors, write_sectors });
+    }
+    map
+}
+
+/// Best-effort drive temperature via hwmon, mirroring read_cpu_temp_c's approach.
+/// NVMe controllers register an "nvme" hwmon chip; SATA/USB drives need the kernel's
+/// drivetemp module (often not loaded, and not all USB-SATA bridges even pass SMART
+/// through) — either way, if there's more than one drive of the same kind, this
+/// can't tell their hwmon chips apart and just reports the first match found.
+fn read_drive_temp_c(device: &str) -> Option<f64> {
+    let wanted_chip = if device.starts_with("nvme") { "nvme" } else { "drivetemp" };
+
+    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
+    for dir in hwmon.flatten() {
+        let base = dir.path();
+        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
+        if !chip_name.contains(wanted_chip) {
+            continue;
+        }
+
+        for i in 1..=8 {
+            let Ok(raw) = fs::read_to_string(base.join(format!("temp{i}_input"))) else {
+                continue;
+            };
+            let Ok(milli_c) = raw.trim().parse::<f64>() else {
+                continue;
+            };
+            let c = milli_c / 1000.0;
+            if (0.0..=130.0).contains(&c) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn format_rate(bytes_per_sec: f64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+
+    if bytes_per_sec >= MIB {
+        format!("{:.1}MB/s", bytes_per_sec / MIB)
+    } else if bytes_per_sec >= KIB {
+        format!("{:.0}KB/s", bytes_per_sec / KIB)
+    } else {
+        format!("{bytes_per_sec:.0}B/s")
+    }
+}
+
 fn main() -> glib::ExitCode {
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
@@ -311,9 +531,11 @@ fn build_ui(app: &Application) {
 
     let bar_area = create_bar_window(app, Rc::clone(&assets), Rc::clone(&stats));
     let cpu_area = create_cpu_window(app, Rc::clone(&assets), Rc::clone(&stats));
+    let storage_area = create_storage_window(app, Rc::clone(&assets), Rc::clone(&stats));
 
     let weak_bar = bar_area.downgrade();
     let weak_cpu = cpu_area.downgrade();
+    let weak_storage = storage_area.downgrade();
     let stats_for_timer = Rc::clone(&stats);
 
     glib::timeout_add_seconds_local(1, move || {
@@ -322,6 +544,9 @@ fn build_ui(app: &Application) {
             area.queue_draw();
         }
         if let Some(area) = weak_cpu.upgrade() {
+            area.queue_draw();
+        }
+        if let Some(area) = weak_storage.upgrade() {
             area.queue_draw();
         }
         glib::ControlFlow::Continue
@@ -431,6 +656,45 @@ fn create_cpu_window(
     area
 }
 
+fn create_storage_window(
+    app: &Application,
+    assets: Rc<Assets>,
+    stats: Rc<RefCell<Stats>>,
+) -> DrawingArea {
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Mass Effect HUD - Storage")
+        .decorated(false)
+        .resizable(false)
+        .default_width(CPU_PANEL_W)
+        .default_height(CPU_PANEL_H)
+        .build();
+
+    window.add_css_class("mass-effect-hud");
+    window.init_layer_shell();
+    window.set_namespace(Some("mass-effect-hud-storage"));
+    window.set_layer(Layer::Bottom);
+    window.set_keyboard_mode(KeyboardMode::None);
+    window.set_anchor(Edge::Bottom, true);
+    window.set_anchor(Edge::Left, true);
+    window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
+    window.set_margin(Edge::Left, 24);
+    window.set_exclusive_zone(0);
+
+    let area = DrawingArea::new();
+    area.add_css_class("mass-effect-hud-area");
+    area.set_content_width(CPU_PANEL_W);
+    area.set_content_height(CPU_PANEL_H);
+    area.set_draw_func(move |_area, cr, _width, _height| {
+        let stats = stats.borrow();
+        draw_storage_panel(cr, &assets, &stats);
+    });
+
+    window.set_child(Some(&area));
+    window.present();
+    area
+}
+
 fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats: &Stats) {
     draw_scaled_pixbuf(cr, &assets.clock_bg, 0.0, 0.0, width as f64, height as f64);
 
@@ -517,6 +781,57 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_text(cr, "Virtual Memory", 22.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
     draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
     draw_bar(cr, 72.0, 187.0, 125.0, 19.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
+}
+
+/// Only ever renders stats.drives[0] — the original skin could switch between up to
+/// three drives via click-to-select buttons; that interaction (and the drive-brand
+/// logo cycling next to it) isn't ported yet. Stats::refresh_storage() already
+/// collects up to MAX_DRIVES, so wiring up a selector later is just a UI change.
+fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
+    draw_scaled_pixbuf(cr, &assets.storage_bg, 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
+
+    let font = "Slider";
+    draw_text(cr, "Storage:", 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
+
+    let Some(drive) = stats.drives.first() else {
+        draw_text(cr, "No drives found", 20.0, 70.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
+        return;
+    };
+
+    draw_text(cr, "Total:", 150.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Used:", 150.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Free:", 150.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+
+    draw_text(cr, &format_bytes(drive.total), 198.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.used), 198.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_bytes(drive.free), 198.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
+
+    draw_scaled_pixbuf(cr, &assets.storage_activity_icon, 20.0, 68.0, 48.0, 16.0);
+    draw_text(cr, &drive.label, 74.0, 65.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("/dev/{}", drive.device), 74.0, 82.0, 8.0, Align::Left, font, COLOR_FONT, 1.0);
+
+    draw_text(cr, "Temperature", 22.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    let temp_label = match drive.temp_c {
+        Some(c) => format!("{c:.0} C"),
+        None => "N/A".to_string(),
+    };
+    draw_text(cr, &temp_label, 68.0, 114.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 114.0, 125.0, 19.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
+
+    draw_text(cr, "Capacity Used", 22.0, 135.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", drive.used_percent), 68.0, 151.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 151.0, 125.0, 19.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
+
+    draw_text(cr, "Access Rate", 22.0, 171.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
+    // A "R ... W ..." breakdown doesn't fit this column (it's sized for one short
+    // number like "88%" or "52 C", not two) — combined throughput instead, matching
+    // what the bar below it actually measures.
+    let combined_bps = drive.read_bps + drive.write_bps;
+    draw_text(cr, &format_rate(combined_bps), 68.0, 187.0, 11.0, Align::Right, font, COLOR_BAR, 1.0);
+    // 200 MB/s as the bar's "full" reference — comfortably above typical sustained
+    // throughput for the drives this is likely to run against, so the bar mostly
+    // reads as burst activity rather than sitting pinned at max.
+    draw_bar(cr, 72.0, 187.0, 125.0, 19.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
 }
 
 fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {

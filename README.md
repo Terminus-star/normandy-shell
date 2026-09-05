@@ -1,11 +1,12 @@
 # mass-effect-hud
 
-A first GTK4/Rust recreation of the uploaded Rainmeter Clock and RAM+CPU widgets.
+A first GTK4/Rust recreation of the uploaded Rainmeter Clock, RAM+CPU, and Hdd widgets.
 
-This is intentionally one lightweight process with two transparent layer-shell windows:
+This is intentionally one lightweight process with three transparent layer-shell windows:
 
 - a bottom clock/date bar stretched across the screen
 - a CPU/RAM/swap panel anchored above the bar at the bottom-right
+- a storage panel anchored above the bar at the bottom-left
 
 ## Install dependencies
 
@@ -37,7 +38,7 @@ The app is designed for Wayland compositors that support layer-shell. KDE Plasma
 
 ## Current limitations
 
-- The Rainmeter `Slider` font is not included in the ZIP, so GTK/Cairo will fall back if the font is missing.
-- CPU temperature depends on Linux hwmon labels; some laptops expose several temperature sensors and may need tuning.
+- CPU/drive temperature depends on Linux hwmon labels; some laptops expose several temperature sensors and may need tuning. If the "Slider" font isn't installed system-wide, GTK/Cairo will silently fall back to a default font — the TTF is bundled in `assets/` but nothing loads it as an app-private font yet, so it still needs to be installed (e.g. `assets/Slider.TTF` → `~/.local/share/fonts/`, then `fc-cache -f`) for the intended look.
 - Only the first four CPU cores are drawn, matching the original Rainmeter skin.
-- Storage display is not added yet; that should be the next module.
+- Storage panel shows one drive only (preferring `/`) — the original's click-to-select buttons for up to three drives, and the drive-brand logo cycling next to them, aren't ported. `Stats::refresh_storage()` already collects up to `MAX_DRIVES` (3), so the data is there for a follow-up selector UI.
+- Drive temperature only distinguishes NVMe (`nvme` hwmon chip) from everything else (`drivetemp` hwmon chip, often not loaded for USB/SATA drives) — with more than one drive of the same kind, it can't tell their sensors apart.
