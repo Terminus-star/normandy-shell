@@ -1063,6 +1063,14 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
 
     draw_core_cluster(cr, assets, stats);
 
+    // Row Y positions here are bounded by the background art's actual border stroke,
+    // not just the panel's declared 230px canvas height — measured directly (RGB, not
+    // alpha: the whole canvas is opaque) by scanning cpu-background.png for where its
+    // color jumps from a dark, muted interior to the brighter, more saturated blue of
+    // the frame itself. That transition sits at y≈210 at the bottom (≈204 on the
+    // storage panel, the tighter of the two — both panels share these Y values so
+    // they read as one family). The previous pass enlarged these rows enough to run
+    // the last bar to y=224, well past that line, into the border itself.
     draw_text(cr, "CPU Temperature", 22.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_c = stats.cpu_temp_c.unwrap_or(0.0);
     let temp_label = if stats.cpu_temp_c.is_some() {
@@ -1070,16 +1078,16 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     } else {
         "N/A".to_string()
     };
-    draw_text(cr, &temp_label, 68.0, 124.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 124.0, 125.0, 20.0, (temp_c / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &temp_label, 68.0, 120.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 120.0, 125.0, 17.0, (temp_c / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Physical Memory", 22.0, 146.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.mem_percent), 68.0, 164.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 164.0, 125.0, 20.0, (stats.mem_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Physical Memory", 22.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", stats.mem_percent), 68.0, 152.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 152.0, 125.0, 17.0, (stats.mem_percent / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Virtual Memory", 22.0, 186.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 204.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 204.0, 125.0, 20.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Virtual Memory", 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 184.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 72.0, 184.0, 125.0, 17.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
 }
 
 /// Which drive-selector button (if any) contains the point (x, y) in panel-local
@@ -1164,28 +1172,31 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         draw_scaled_pixbuf_alpha(cr, &assets.storage_drive_button, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE, alpha);
     }
 
+    // Row Y positions match draw_cpu_panel's exactly — see the comment there. Storage's
+    // background art has a very slightly tighter bottom border (≈204 vs CPU's ≈210),
+    // so these values are the ones both panels are built around.
     draw_text(cr, "Temperature", 37.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_label = match drive.temp_c {
         Some(c) => format!("{c:.0} C"),
         None => "N/A".to_string(),
     };
-    draw_text(cr, &temp_label, 83.0, 124.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 87.0, 124.0, 125.0, 20.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &temp_label, 83.0, 120.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 120.0, 125.0, 17.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Capacity Used", 37.0, 146.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 164.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 87.0, 164.0, 125.0, 20.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, "Capacity Used", 37.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 152.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 152.0, 125.0, 17.0, (drive.used_percent / 100.0).clamp(0.0, 1.0));
 
-    draw_text(cr, "Access Rate", 37.0, 186.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Access Rate", 37.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     // A "R ... W ..." breakdown doesn't fit this column (it's sized for one short
     // number like "88%" or "52 C", not two) — combined throughput instead, matching
     // what the bar below it actually measures.
     let combined_bps = drive.read_bps + drive.write_bps;
-    draw_text(cr, &format_rate(combined_bps), 83.0, 204.0, 14.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_text(cr, &format_rate(combined_bps), 83.0, 184.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
     // 200 MB/s as the bar's "full" reference — comfortably above typical sustained
     // throughput for the drives this is likely to run against, so the bar mostly
     // reads as burst activity rather than sitting pinned at max.
-    draw_bar(cr, 87.0, 204.0, 125.0, 20.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
+    draw_bar(cr, 87.0, 184.0, 125.0, 17.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
 }
 
 fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {
