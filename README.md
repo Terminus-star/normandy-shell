@@ -13,20 +13,22 @@ This is intentionally one lightweight process with three transparent layer-shell
 Arch / EndeavourOS / CachyOS:
 
 ```bash
-sudo pacman -S rust gtk4 gtk4-layer-shell gdk-pixbuf2 cairo pango pkgconf
+sudo pacman -S rust gtk4 gtk4-layer-shell gdk-pixbuf2 cairo pango fontconfig pkgconf
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install rust cargo gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel cairo-devel pango-devel pkgconf-pkg-config
+sudo dnf install rust cargo gtk4-devel gtk4-layer-shell-devel gdk-pixbuf2-devel cairo-devel pango-devel fontconfig-devel pkgconf-pkg-config
 ```
 
 Debian / Ubuntu / KDE neon:
 
 ```bash
-sudo apt install rustc cargo libgtk-4-dev libgtk4-layer-shell-dev libgdk-pixbuf-2.0-dev libcairo2-dev libpango1.0-dev pkg-config
+sudo apt install rustc cargo libgtk-4-dev libgtk4-layer-shell-dev libgdk-pixbuf-2.0-dev libcairo2-dev libpango1.0-dev libfontconfig-dev pkg-config
 ```
+
+(`fontconfig`/`fontconfig-devel`/`libfontconfig-dev` is normally already pulled in as a dependency of the GTK4 stack — called out explicitly here because the app links against it directly to register its bundled font.)
 
 ## Run
 
@@ -38,7 +40,7 @@ The app is designed for Wayland compositors that support layer-shell. KDE Plasma
 
 ## Current limitations
 
-- CPU/drive temperature depends on Linux hwmon labels; some laptops expose several temperature sensors and may need tuning. If the "Slider" font isn't installed system-wide, GTK/Cairo will silently fall back to a default font — the TTF is bundled in `assets/` but nothing loads it as an app-private font yet, so it still needs to be installed (e.g. `assets/Slider.TTF` → `~/.local/share/fonts/`, then `fc-cache -f`) for the intended look.
+- CPU/drive temperature depends on Linux hwmon labels; some laptops expose several temperature sensors and may need tuning.
 - Only the first four CPU cores are drawn, matching the original Rainmeter skin.
-- Storage panel shows one drive only (preferring `/`) — the original's click-to-select buttons for up to three drives, and the drive-brand logo cycling next to them, aren't ported. `Stats::refresh_storage()` already collects up to `MAX_DRIVES` (3), so the data is there for a follow-up selector UI.
+- Storage panel's drive-selector buttons (up to `MAX_DRIVES`, 3) are clickable to switch between detected drives, matching the original's Drive1/2/3 buttons — but the drive-brand logo cycling next to them isn't ported (it's a fixed decorative icon).
 - Drive temperature only distinguishes NVMe (`nvme` hwmon chip) from everything else (`drivetemp` hwmon chip, often not loaded for USB/SATA drives) — with more than one drive of the same kind, it can't tell their sensors apart.

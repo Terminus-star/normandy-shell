@@ -18,11 +18,15 @@ const BAR_HEIGHT: i32 = 90;
 const CPU_PANEL_W: i32 = 235;
 const CPU_PANEL_H: i32 = 230;
 
-// How many mounted drives we track at once. The original skin supported three
-// (Drive1/2/3) with click-to-select buttons; this port only ever displays the
-// first one for now (see draw_storage_panel), but collects up to this many so
-// that a follow-up selector UI has data to switch between without a rewrite.
+// How many mounted drives we track at once, matching the original skin's Drive1/2/3
+// selector buttons.
 const MAX_DRIVES: usize = 3;
+
+// Storage panel's drive-selector button row geometry — shared between drawing and
+// click hit-testing so the two can't drift out of sync with each other.
+const DRIVE_BUTTON_Y: f64 = 61.0;
+const DRIVE_BUTTON_SIZE: f64 = 31.0;
+const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [55.0, 92.0, 129.0];
 
 #[derive(Clone)]
 struct Assets {
@@ -34,6 +38,8 @@ struct Assets {
     intel_logo: Pixbuf,
     storage_bg: Pixbuf,
     storage_activity_icon: Pixbuf,
+    storage_drive_button: Pixbuf,
+    storage_drive_button_selected: Pixbuf,
 }
 
 impl Assets {
@@ -48,6 +54,8 @@ impl Assets {
             intel_logo: load_pixbuf(dir.join("intel-logo.png")),
             storage_bg: load_pixbuf(dir.join("storage-background.png")),
             storage_activity_icon: load_pixbuf(dir.join("storage-activity-icon.png")),
+            storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
+            storage_drive_button_selected: load_pixbuf(dir.join("storage-drive-button-selected.png")),
         }
     }
 }
@@ -82,7 +90,11 @@ struct DiskSnap {
 struct DriveStats {
     /// Mount point, e.g. "/" — this is what the panel shows as the drive's name.
     label: String,
-    /// Kernel device name as it appears in /proc/diskstats, e.g. "nvme0n1p3".
+    /// Kernel device name as it appears in /proc/diskstats, e.g. "nvme0n1p3". Only
+    /// used transiently while building this struct (read_drive_temp_c, diskstats
+    /// lookups) — kept on the struct too since it's cheap and genuinely useful for
+    /// debugging which physical device a panel entry maps to.
+    #[allow(dead_code)]
     device: String,
     total: u64,
     used: u64,
@@ -110,6 +122,10 @@ struct Stats {
     last_cpu: Vec<CpuSnap>,
     drives: Vec<DriveStats>,
     last_disk: HashMap<String, DiskSnap>,
+    /// Which entry in `drives` the storage panel currently shows — set by clicking
+    /// one of its selector buttons. Clamped against `drives.len()` at draw time
+    /// rather than here, since the drive list itself can change size on refresh.
+    selected_drive: usize,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -518,9 +534,53 @@ fn format_rate(bytes_per_sec: f64) -> String {
 }
 
 fn main() -> glib::ExitCode {
+    load_bundled_font();
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
     app.run()
+}
+
+// Minimal FFI for FcConfigAppFontAddFile: registers a font file with Fontconfig for
+// this process only, without needing it installed system-wide. Cairo's toy font API
+// (cairo_select_font_face, used throughout draw_text) resolves "Slider" through
+// Fontconfig, so once this succeeds every select_font_face("Slider", ...) call in the
+// process finds it reliably.
+//
+// This is also the fix for font rendering being inconsistent between windows: with no
+// explicit registration, whether "Slider" resolved correctly depended on incidental
+// timing of each window's first draw relative to Fontconfig's own state — usually fine,
+// but not guaranteed, and evidently not guaranteed enough in practice (the storage
+// panel silently fell back to a default font while the CPU panel, in the same
+// process, did not). One explicit, unconditional registration before any window is
+// created removes that inconsistency.
+//
+// Not worth a whole crate for one function — same reasoning as read_disk_usage's raw
+// statvfs FFI.
+// Cairo/Pango pull libfontconfig in transitively, but that doesn't put it on the
+// final link line — it has to be named explicitly to call into it directly.
+#[link(name = "fontconfig")]
+extern "C" {
+    fn FcConfigAppFontAddFile(config: *mut std::ffi::c_void, file: *const std::os::raw::c_char) -> i32;
+}
+
+fn load_bundled_font() {
+    let path = Path::new(ASSET_DIR).join("Slider.TTF");
+    let (Some(path_str), true) = (path.to_str(), path.exists()) else {
+        eprintln!("warning: bundled font not found at {}", path.display());
+        return;
+    };
+    let Ok(c_path) = std::ffi::CString::new(path_str) else {
+        return;
+    };
+
+    // SAFETY: c_path is a valid NUL-terminated string for the duration of this call.
+    // Passing a null FcConfig* tells Fontconfig to register the font against its
+    // current default config, which is what every other Fontconfig-backed lookup
+    // (including Cairo's) reads from.
+    let ok = unsafe { FcConfigAppFontAddFile(std::ptr::null_mut(), c_path.as_ptr()) };
+    if ok == 0 {
+        eprintln!("warning: FcConfigAppFontAddFile failed for {}", path.display());
+    }
 }
 
 fn build_ui(app: &Application) {
@@ -687,6 +747,30 @@ fn create_storage_window(
     area.add_css_class("mass-effect-hud-area");
     area.set_content_width(CPU_PANEL_W);
     area.set_content_height(CPU_PANEL_H);
+
+    // Clicking a drive-selector button switches which drive the panel shows. Layer-
+    // shell only gates *keyboard* focus (KeyboardMode above) — pointer input reaches
+    // the surface normally, the same way clicking a desktop icon does.
+    let click_stats = Rc::clone(&stats);
+    let click_area = area.downgrade();
+    let click = gtk::GestureClick::new();
+    click.connect_pressed(move |_gesture, _n_press, x, y| {
+        let Some(idx) = drive_button_at(x, y) else { return };
+        {
+            let mut stats = click_stats.borrow_mut();
+            if idx >= stats.drives.len() {
+                return;
+            }
+            stats.selected_drive = idx;
+        }
+        // Redraw immediately rather than waiting for the next 1-second refresh tick
+        // — a click should feel instant, not laggy.
+        if let Some(area) = click_area.upgrade() {
+            area.queue_draw();
+        }
+    });
+    area.add_controller(click);
+
     area.set_draw_func(move |_area, cr, _width, _height| {
         let stats = stats.borrow();
         draw_storage_panel(cr, &assets, &stats);
@@ -796,20 +880,42 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_bar(cr, 72.0, 187.0, 125.0, 19.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
 }
 
-/// Only ever renders stats.drives[0] — the original skin could switch between up to
-/// three drives via click-to-select buttons; that interaction (and the drive-brand
-/// logo cycling next to it) isn't ported yet. Stats::refresh_storage() already
-/// collects up to MAX_DRIVES, so wiring up a selector later is just a UI change.
+/// Which drive-selector button (if any) contains the point (x, y) in panel-local
+/// coordinates. Shared by draw_storage_panel (to know what to highlight) and the
+/// click handler in create_storage_window (to know what got clicked) so hit-testing
+/// can never disagree with what's actually drawn.
+fn drive_button_at(x: f64, y: f64) -> Option<usize> {
+    if !(DRIVE_BUTTON_Y..DRIVE_BUTTON_Y + DRIVE_BUTTON_SIZE).contains(&y) {
+        return None;
+    }
+    DRIVE_BUTTON_X
+        .iter()
+        .position(|&bx| (bx..bx + DRIVE_BUTTON_SIZE).contains(&x))
+}
+
+/// Shows stats.drives[stats.selected_drive] (clamped), which the click handler in
+/// create_storage_window changes via one of the drive-selector buttons drawn here —
+/// matching the original skin's Drive1/2/3 buttons, minus the drive-brand logo
+/// cycling next to them (that stays a fixed decorative icon).
 fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_scaled_pixbuf(cr, &assets.storage_bg, 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
 
     let font = "Slider";
-    draw_text(cr, "Storage:", 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
 
     let Some(drive) = stats.drives.first() else {
+        draw_text(cr, "Storage:", 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
         draw_text(cr, "No drives found", 20.0, 70.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
         return;
     };
+    // Clamp rather than trust the stored index as-is: the drive list can shrink
+    // (a USB drive unplugged, say) out from under a selection made while it was longer.
+    let selected = stats.selected_drive.min(stats.drives.len() - 1);
+    let drive = stats.drives.get(selected).unwrap_or(drive);
+
+    // Matches the original's "Drive C:" title — which doubles as the display for
+    // whichever drive is currently selected, so there's no separate label for it.
+    let title_label = fit_label(cr, "Drive ", &drive.label, ":", font, 13.0, 95.0);
+    draw_text(cr, &format!("Drive {title_label}:"), 20.0, 30.0, 13.0, Align::Left, font, COLOR_FONT, 1.0);
 
     draw_text(cr, "Total:", 150.0, 24.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, "Used:", 150.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
@@ -819,9 +925,14 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_text(cr, &format_bytes(drive.used), 198.0, 34.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, &format_bytes(drive.free), 198.0, 44.0, 8.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_scaled_pixbuf(cr, &assets.storage_activity_icon, 20.0, 68.0, 48.0, 16.0);
-    draw_text(cr, &drive.label, 74.0, 65.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("/dev/{}", drive.device), 74.0, 82.0, 8.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_scaled_pixbuf(cr, &assets.storage_activity_icon, 19.0, 61.0, 32.0, 32.0);
+    for (i, &x) in DRIVE_BUTTON_X.iter().enumerate() {
+        if i >= stats.drives.len() {
+            continue;
+        }
+        let img = if i == selected { &assets.storage_drive_button_selected } else { &assets.storage_drive_button };
+        draw_scaled_pixbuf(cr, img, x, DRIVE_BUTTON_Y, DRIVE_BUTTON_SIZE, DRIVE_BUTTON_SIZE);
+    }
 
     draw_text(cr, "Temperature", 22.0, 99.0, 9.0, Align::Left, font, COLOR_FONT, 1.0);
     let temp_label = match drive.temp_c {
@@ -914,6 +1025,31 @@ enum Align {
     Left,
     Center,
     Right,
+}
+
+/// Truncates `label` (adding "…" if needed) so `prefix + label + suffix` fits within
+/// `max_width` at the given font/size. Windows drive letters are always exactly one
+/// character, so the original never had to handle this — but Linux mount points can
+/// be arbitrarily long ("/mnt/PortableSSD" already runs into the Total/Used/Free
+/// block in the "Drive {label}:" title without this).
+fn fit_label(cr: &Context, prefix: &str, label: &str, suffix: &str, font: &str, size: f64, max_width: f64) -> String {
+    cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
+    cr.set_font_size(size);
+    let width_of = |s: &str| cr.text_extents(s).map(|e| e.width()).unwrap_or(0.0);
+
+    if width_of(&format!("{prefix}{label}{suffix}")) <= max_width {
+        return label.to_string();
+    }
+
+    let mut truncated = String::new();
+    for ch in label.chars() {
+        let candidate = format!("{truncated}{ch}");
+        if width_of(&format!("{prefix}{candidate}…{suffix}")) > max_width {
+            break;
+        }
+        truncated = candidate;
+    }
+    format!("{truncated}…")
 }
 
 #[allow(clippy::too_many_arguments)]
