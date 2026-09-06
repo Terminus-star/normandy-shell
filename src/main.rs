@@ -1176,43 +1176,40 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
 
     // y_top is the top of each string's own measured ink (draw_text computes
     // draw_y = y_top - text_extents(text).y_bearing(), so this is exact per string,
-    // not a generic font-wide ascent/descent guess). A live screenshot showed this
-    // bar's own background art rendering with its bottom edge sitting flush against
-    // this machine's KDE panel with no overlap in normal (non-hover) operation — the
-    // panel isn't cutting into the bar the way an earlier screenshot suggested, so
-    // the text is now placed flush against the BAR's own bottom edge instead of
-    // pulled up defensively: "Sunday"/the date group is this row's tallest string at
-    // 25px of ink (measured directly), so main_y_top=60 puts its ink at 60..85, a 5px
-    // buffer above the bar's bottom edge at 90. The smaller seconds/AM-PM column
-    // (9px ink each) is positioned independently to land in that same 60..85 span
-    // rather than reusing the old flat offset from main_y_top, which was calibrated
-    // for a much higher main position and would run seconds/PM past the bottom edge
-    // here. NOTE: if the panel ever does overlap this bar's bottom again (a prior
-    // screenshot showed it happening once, cause unconfirmed — possibly a reveal-
-    // animation transient), this flush position would be the first thing to revisit.
-    draw_text(cr, &day, w / 2.0 - w / 4.5, 60.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, month, w / 2.03, 60.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &date, w / 2.03 - 40.0, 60.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &year, w / 2.03 + 40.0, 60.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    // not a generic font-wide ascent/descent guess). A prior pass here pushed the
+    // text down flush against this bar's own outer bottom edge (y=90), reading that
+    // as what "flush against the bar" meant — that overshot: the intent was flush
+    // against a line ~40 logical px above the screen's bottom border (roughly where
+    // this bar's bottom edge sits relative to this machine's KDE panel), not flush
+    // against the widget's own outer edge. main_y_top=17 puts "Sunday"/the date
+    // group — this row's tallest string, 25px of ink measured directly — at 17..42,
+    // a 48px gap above the bar's bottom edge at 90: comfortably past the 40px floor,
+    // with only a few px to spare above it rather than the ~5px an outer-edge-flush
+    // placement would leave.
+    draw_text(cr, &day, w / 2.0 - w / 4.5, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, month, w / 2.03, 17.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &date, w / 2.03 - 40.0, 17.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &year, w / 2.03 + 40.0, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
 
     let time_x = w / 2.0 + w / 6.82;
-    draw_text(cr, &hour_12, time_x, 60.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &hour_12, time_x, 17.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
     // The colon glyph is tiny compared to a digit (11px of ink vs. 20px, measured
     // directly) and sits differently within its own box, so it needs its own y_top —
     // reusing the digits' offset with a same flat delta (as the previous version did)
     // left it rendering a full line higher than the digits it's supposed to sit between.
-    // 64.5 centers the colon's own ink on the same line the digits' ink centers on:
+    // 21.5 centers the colon's own ink on the same line the digits' ink centers on:
     // (20 - 11) / 2 = 4.5 added to the main row's y_top.
-    draw_text(cr, colon, time_x + 2.0, 64.5, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &minute, time_x + 5.0, 60.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    // seconds/AM-PM: two 9px-tall lines stacked to fill the same 60..85 span as the
-    // main row, not just offset from it — 62/74 splits that 25px span as 2px above,
-    // 9px seconds, 3px gap, 9px PM, 2px below. Nudged 12 units left of the previous
-    // +97 (still short enough to clear the bar's slanted right edge with room to
-    // spare at this height, per a direct scan of the background art's own alpha
-    // boundary) so it reads a bit more tucked in rather than crowding that corner.
-    draw_text(cr, &second, time_x + 85.0, 62.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, am_pm, time_x + 85.0, 74.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, colon, time_x + 2.0, 21.5, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &minute, time_x + 5.0, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    // seconds/AM-PM: two 9px-tall lines stacked within the same 17..42 span as the
+    // main row rather than just offset from it — 19/31 splits that 25px span as 2px
+    // above, 9px seconds, 3px gap, 9px PM, 2px below, so neither line runs past the
+    // main row's own floor. Nudged 12 units left of the previous +97 (still short
+    // enough to clear the bar's slanted right edge with room to spare at this
+    // height, per a direct scan of the background art's own alpha boundary) so it
+    // reads a bit more tucked in rather than crowding that corner.
+    draw_text(cr, &second, time_x + 85.0, 19.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, am_pm, time_x + 85.0, 31.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
 }
 
 fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
