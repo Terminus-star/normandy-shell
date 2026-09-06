@@ -6,7 +6,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib, Application, ApplicationWindow, DrawingArea};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,6 +42,21 @@ const DRIVE_BUTTON_Y: f64 = 66.0;
 const DRIVE_BUTTON_SIZE: f64 = 31.0;
 const DRIVE_BUTTON_X: [f64; MAX_DRIVES] = [70.0, 107.0, 144.0, 181.0];
 
+// Network panel geometry, matching the original skin's own coordinates directly —
+// unlike the other panels, this background art's native size (300x130) is exactly
+// what's used on screen, no rescaling to reconcile against a differently-shaped
+// canvas, so there's no need to re-derive these from scratch.
+const NET_PANEL_W: i32 = 300;
+const NET_PANEL_H: i32 = 130;
+const NET_GRAPH_X: f64 = 15.0;
+const NET_GRAPH_Y: f64 = 45.0;
+const NET_GRAPH_W: f64 = 270.0;
+const NET_GRAPH_H: f64 = 56.0;
+// One sample per pixel of graph width, at the shared 1-second refresh rate (the
+// original ran its network meters twice as fast, Update=500 — not worth a second
+// timer just for finer graph resolution).
+const NET_HISTORY_LEN: usize = NET_GRAPH_W as usize;
+
 #[derive(Clone)]
 struct Assets {
     clock_bg: Pixbuf,
@@ -59,6 +74,8 @@ struct Assets {
     // between frames, and slicing it produced a "double icon" artifact. One real
     // asset drawn at two opacities is simpler and can't have that problem.
     storage_drive_button: Pixbuf,
+    network_bg: Pixbuf,
+    network_grid: Pixbuf,
 }
 
 impl Assets {
@@ -79,6 +96,8 @@ impl Assets {
                 load_pixbuf(dir.join("storage-logo-4.png")),
             ],
             storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
+            network_bg: load_pixbuf(dir.join("network-background.png")),
+            network_grid: load_pixbuf(dir.join("network-grid.png")),
         }
     }
 }
@@ -96,6 +115,10 @@ const COLOR_BAR: Rgb = Rgb(82, 226, 128);
 const COLOR_FONT: Rgb = Rgb(204, 255, 255);
 const COLOR_ROUND: Rgb = Rgb(71, 187, 228);
 const COLOR_DARK: Rgb = Rgb(5, 27, 52);
+// Network panel's upload/download line-graph colors. Upload reuses COLOR_ROUND —
+// the original skin's own Upload.png swatch and upload LineColor are that exact
+// blue (71,187,228) already, not a coincidence worth a separate constant for.
+const COLOR_DOWNLOAD: Rgb = Rgb(255, 156, 91);
 
 #[derive(Clone, Copy, Default)]
 struct CpuSnap {
@@ -107,6 +130,12 @@ struct CpuSnap {
 struct DiskSnap {
     read_sectors: u64,
     write_sectors: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NetSnap {
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
 #[derive(Clone, Default)]
@@ -164,6 +193,18 @@ struct Stats {
     /// by label (not index) so it stays attached to "PortableSSD" even if drives are
     /// detected in a different order or one is temporarily unplugged.
     logo_presets: HashMap<String, usize>,
+    download_bps: f64,
+    upload_bps: f64,
+    /// Rolling per-second samples for the scrolling graph, oldest first, capped at
+    /// NET_HISTORY_LEN (one sample per pixel of graph width).
+    download_history: VecDeque<f64>,
+    upload_history: VecDeque<f64>,
+    last_net: NetSnap,
+    /// False until the first refresh_network() call establishes a baseline. Without
+    /// this, that first call would compute rx_bytes_since_boot - 0 as if all of it
+    /// arrived in one second — the same trap refresh_cpu (via last_cpu.len()) and
+    /// refresh_storage (via last_disk.get()) already avoid for their own counters.
+    has_net_baseline: bool,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -189,6 +230,7 @@ impl Stats {
         self.cpu_ghz = read_cpu_ghz().unwrap_or(0.0);
         self.cpu_temp_c = read_cpu_temp_c();
         self.refresh_storage();
+        self.refresh_network();
     }
 
     fn refresh_cpu(&mut self) {
@@ -271,6 +313,33 @@ impl Stats {
 
         self.last_disk = diskstats;
         self.drives = drives;
+    }
+
+    fn refresh_network(&mut self) {
+        // Re-scanned every tick rather than cached once, so a newly-connected
+        // Ethernet cable gets summed in immediately, not just after a restart.
+        let interfaces = read_physical_interfaces();
+        let totals = read_net_totals(&interfaces);
+
+        // Same one-tick-is-one-second assumption as refresh_cpu/refresh_storage —
+        // except on the very first tick, where there's no prior sample to diff
+        // against yet (see has_net_baseline's doc comment).
+        if self.has_net_baseline {
+            self.download_bps = totals.rx_bytes.saturating_sub(self.last_net.rx_bytes) as f64;
+            self.upload_bps = totals.tx_bytes.saturating_sub(self.last_net.tx_bytes) as f64;
+        }
+        self.last_net = totals;
+        self.has_net_baseline = true;
+
+        push_history(&mut self.download_history, self.download_bps);
+        push_history(&mut self.upload_history, self.upload_bps);
+    }
+}
+
+fn push_history(history: &mut VecDeque<f64>, value: f64) {
+    history.push_back(value);
+    while history.len() > NET_HISTORY_LEN {
+        history.pop_front();
     }
 }
 
@@ -672,6 +741,46 @@ fn read_diskstats() -> HashMap<String, DiskSnap> {
     map
 }
 
+/// Real, hardware-backed network interfaces — /sys/class/net/<iface>/device exists
+/// only when there's an actual device behind the interface, so this naturally
+/// excludes loopback, docker bridges, veth pairs, and VPN tunnels (tailscale0,
+/// wireguard, ...) without needing to guess at name patterns for any of them.
+/// Re-scanned every refresh rather than cached, so plugging in Ethernet gets picked
+/// up and summed alongside Wi-Fi immediately.
+fn read_physical_interfaces() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().join("device").exists())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Summed RX/TX byte counters across the given interfaces, from /proc/net/dev.
+fn read_net_totals(interfaces: &[String]) -> NetSnap {
+    let mut totals = NetSnap::default();
+    let Ok(contents) = fs::read_to_string("/proc/net/dev") else {
+        return totals;
+    };
+
+    for line in contents.lines() {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if !interfaces.iter().any(|i| i == name.trim()) {
+            continue;
+        }
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let rx_bytes: u64 = fields.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let tx_bytes: u64 = fields.get(8).and_then(|v| v.parse().ok()).unwrap_or(0);
+        totals.rx_bytes += rx_bytes;
+        totals.tx_bytes += tx_bytes;
+    }
+    totals
+}
+
 /// Best-effort drive temperature via hwmon, mirroring read_cpu_temp_c's approach.
 /// NVMe controllers register an "nvme" hwmon chip; SATA/USB drives need the kernel's
 /// drivetemp module (often not loaded, and not all USB-SATA bridges even pass SMART
@@ -776,10 +885,12 @@ fn build_ui(app: &Application) {
     let bar_area = create_bar_window(app, Rc::clone(&assets), Rc::clone(&stats));
     let cpu_area = create_cpu_window(app, Rc::clone(&assets), Rc::clone(&stats));
     let storage_area = create_storage_window(app, Rc::clone(&assets), Rc::clone(&stats));
+    let network_area = create_network_window(app, Rc::clone(&assets), Rc::clone(&stats));
 
     let weak_bar = bar_area.downgrade();
     let weak_cpu = cpu_area.downgrade();
     let weak_storage = storage_area.downgrade();
+    let weak_network = network_area.downgrade();
     let stats_for_timer = Rc::clone(&stats);
 
     glib::timeout_add_seconds_local(1, move || {
@@ -791,6 +902,9 @@ fn build_ui(app: &Application) {
             area.queue_draw();
         }
         if let Some(area) = weak_storage.upgrade() {
+            area.queue_draw();
+        }
+        if let Some(area) = weak_network.upgrade() {
             area.queue_draw();
         }
         glib::ControlFlow::Continue
@@ -971,6 +1085,47 @@ fn create_storage_window(
     area.set_draw_func(move |_area, cr, _width, _height| {
         let stats = stats.borrow();
         draw_storage_panel(cr, &assets, &stats);
+    });
+
+    window.set_child(Some(&area));
+    window.present();
+    area
+}
+
+fn create_network_window(
+    app: &Application,
+    assets: Rc<Assets>,
+    stats: Rc<RefCell<Stats>>,
+) -> DrawingArea {
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Mass Effect HUD - Network")
+        .decorated(false)
+        .resizable(false)
+        .default_width(NET_PANEL_W)
+        .default_height(NET_PANEL_H)
+        .build();
+
+    window.add_css_class("mass-effect-hud");
+    window.init_layer_shell();
+    window.set_namespace(Some("mass-effect-hud-network"));
+    window.set_layer(Layer::Bottom);
+    window.set_keyboard_mode(KeyboardMode::None);
+    // Matches the original skin: top-left, unlike the other three panels/bar which
+    // all anchor to the bottom.
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Left, true);
+    window.set_margin(Edge::Top, 24);
+    window.set_margin(Edge::Left, 24);
+    window.set_exclusive_zone(0);
+
+    let area = DrawingArea::new();
+    area.add_css_class("mass-effect-hud-area");
+    area.set_content_width(NET_PANEL_W);
+    area.set_content_height(NET_PANEL_H);
+    area.set_draw_func(move |_area, cr, _width, _height| {
+        let stats = stats.borrow();
+        draw_network_panel(cr, &assets, &stats);
     });
 
     window.set_child(Some(&area));
@@ -1197,6 +1352,80 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // throughput for the drives this is likely to run against, so the bar mostly
     // reads as burst activity rather than sitting pinned at max.
     draw_bar(cr, 87.0, 184.0, 125.0, 17.0, (combined_bps / (200.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0));
+}
+
+/// Positions here come straight from the original's own NetWork.ini: unlike the
+/// other panels, this background art's native 300x130 size is used as-is, so the
+/// ini's coordinates already describe exactly this canvas — no rescaling to
+/// reconcile.
+fn draw_network_panel(cr: &Context, assets: &Assets, stats: &Stats) {
+    draw_scaled_pixbuf(cr, &assets.network_bg, 0.0, 0.0, NET_PANEL_W as f64, NET_PANEL_H as f64);
+    draw_scaled_pixbuf(cr, &assets.network_grid, NET_GRAPH_X, NET_GRAPH_Y, NET_GRAPH_W, NET_GRAPH_H);
+
+    let font = "Slider";
+
+    // Upload row, above the graph: swatch, then label, then value — matching the
+    // original's left-to-right order for this row specifically (Download's row
+    // below reverses it, matching the original there too).
+    draw_swatch(cr, 15.0, 16.0, 18.0, 12.0, COLOR_ROUND);
+    draw_text(cr, "Upload:", 40.0, 13.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_rate(stats.upload_bps), 285.0, 13.0, 12.0, Align::Right, font, COLOR_FONT, 1.0);
+
+    // Upload's line is drawn flipped (baseline at the top of the rect, dipping down
+    // as traffic increases) and download's normally (baseline at the bottom, rising
+    // up) — both in the same rect, exactly reproducing the original's overlapping
+    // two-sided waveform from two independent Line meters sharing one area.
+    draw_network_graph(cr, &stats.upload_history, COLOR_ROUND, true);
+    draw_network_graph(cr, &stats.download_history, COLOR_DOWNLOAD, false);
+
+    // Download row, below the graph: label, value, then swatch.
+    draw_text(cr, "Download:", 15.0, 106.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_rate(stats.download_bps), 195.0, 106.0, 12.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_swatch(cr, 205.0, 108.0, 18.0, 12.0, COLOR_DOWNLOAD);
+}
+
+fn draw_swatch(cr: &Context, x: f64, y: f64, w: f64, h: f64, color: Rgb) {
+    let _ = cr.save();
+    set_source(cr, color, 1.0);
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+fn draw_network_graph(cr: &Context, history: &VecDeque<f64>, color: Rgb, flip_from_top: bool) {
+    if history.len() < 2 {
+        return;
+    }
+    // Auto-scale to the current window's own peak, matching the original's
+    // Autoscale=1 — floored so near-idle traffic doesn't get blown up into looking
+    // like wild noise filling the whole graph height.
+    let max = history.iter().cloned().fold(0.0_f64, f64::max).max(4096.0);
+
+    let _ = cr.save();
+    set_source(cr, color, 0.9);
+    cr.set_line_width(1.5);
+
+    // New samples enter at the right; until history fills NET_HISTORY_LEN, the
+    // unused left portion is simply left blank rather than stretching the sparse
+    // early samples across the full width.
+    let step = NET_GRAPH_W / (NET_HISTORY_LEN.max(2) - 1) as f64;
+    let start_index = NET_HISTORY_LEN - history.len();
+    for (i, &value) in history.iter().enumerate() {
+        let fraction = (value / max).clamp(0.0, 1.0);
+        let x = NET_GRAPH_X + (start_index + i) as f64 * step;
+        let y = if flip_from_top {
+            NET_GRAPH_Y + fraction * NET_GRAPH_H
+        } else {
+            NET_GRAPH_Y + NET_GRAPH_H - fraction * NET_GRAPH_H
+        };
+        if i == 0 {
+            cr.move_to(x, y);
+        } else {
+            cr.line_to(x, y);
+        }
+    }
+    let _ = cr.stroke();
+    let _ = cr.restore();
 }
 
 fn draw_core_cluster(cr: &Context, assets: &Assets, stats: &Stats) {

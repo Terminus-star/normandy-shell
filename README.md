@@ -1,12 +1,13 @@
 # mass-effect-hud
 
-A first GTK4/Rust recreation of the uploaded Rainmeter Clock, RAM+CPU, and Hdd widgets.
+A first GTK4/Rust recreation of the uploaded Rainmeter Clock, RAM+CPU, Hdd, and net widgets.
 
-This is intentionally one lightweight process with three transparent layer-shell windows:
+This is intentionally one lightweight process with four transparent layer-shell windows:
 
 - a bottom clock/date bar stretched across the screen
 - a CPU/RAM/swap panel anchored above the bar at the bottom-right
 - a storage panel anchored above the bar at the bottom-left
+- a network upload/download panel anchored top-left, matching the original
 
 ## Install dependencies
 
@@ -44,3 +45,4 @@ The app is designed for Wayland compositors that support layer-shell. KDE Plasma
 - Only the first four CPU cores are drawn, matching the original Rainmeter skin.
 - Storage panel's drive-selector buttons (up to `MAX_DRIVES`, 4) are clickable to switch between detected drives, matching the original's Drive1/2/3 buttons. Each drive is named after its real filesystem label (read from `/dev/disk/by-label`, the same thing a partition manager or file manager's sidebar shows) rather than its mount path, since Linux has no equivalent of a Windows drive letter; an unlabeled root filesystem shows as "root". EFI system partitions are filtered out (matched by label, since there's no cheap way to read the GPT partition type GUID without a proper library) so they can't crowd out a real drive. Display order is a fixed personal preference (`DRIVE_ORDER`) rather than something derived generically — a machine with different drives falls back to encounter order. The drive-brand logo icon is clickable too: it cycles through 4 variants and remembers the choice per drive (persisted to `~/.config/mass-effect-hud/storage-logos.txt`), matching the original's per-drive HDD#LogoNumber.
 - Drive temperature only distinguishes NVMe (`nvme` hwmon chip) from everything else (`drivetemp` hwmon chip, often not loaded for USB/SATA drives) — with more than one drive of the same kind, it can't tell their sensors apart.
+- Network panel sums every interface backed by real hardware (`/sys/class/net/*/device` exists), so Wi-Fi and Ethernet combine automatically when both are up — it deliberately excludes loopback, docker bridges, and VPN tunnels (tailscale, wireguard, ...), since a tunnel's traffic already gets counted via whatever physical interface actually carries it. The graph history isn't persisted — it starts empty (blank left side, filling in as data arrives) on every restart.
