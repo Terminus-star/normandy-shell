@@ -1367,9 +1367,18 @@ fn draw_network_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // Upload row, above the graph: swatch, then label, then value — matching the
     // original's left-to-right order for this row specifically (Download's row
     // below reverses it, matching the original there too).
-    draw_swatch(cr, 15.0, 16.0, 18.0, 12.0, COLOR_ROUND);
-    draw_text(cr, "Upload:", 40.0, 13.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_rate(stats.upload_bps), 285.0, 13.0, 12.0, Align::Right, font, COLOR_FONT, 1.0);
+    //
+    // X/Y here are the original NetWork.ini's own values (icon X=100 Y=30, label
+    // X=140, value X=280), not a re-derived layout: this background art has a real
+    // transparent gap from y=8 to y=20 (confirmed by scanning alpha directly — not a
+    // border-brightness illusion like the CPU/storage panels' case, an actual hole),
+    // and the first attempt at this row (x=15, y=16) sat right inside it, so whatever
+    // was behind the widget showed through with no panel backing at all. The
+    // original's own Y=30 already clears that gap with margin (measured: alpha is
+    // reliably opaque again from y≈24) — worth trusting over a guessed position.
+    draw_swatch(cr, 100.0, 30.0, 18.0, 12.0, COLOR_ROUND);
+    draw_text(cr, "Upload:", 125.0, 28.0, 12.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format_rate(stats.upload_bps), 285.0, 28.0, 12.0, Align::Right, font, COLOR_FONT, 1.0);
 
     // Upload's line is drawn flipped (baseline at the top of the rect, dipping down
     // as traffic increases) and download's normally (baseline at the bottom, rising
