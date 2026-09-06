@@ -996,9 +996,11 @@ fn create_cpu_window(
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
     // Matches the original skin: CPU/RAM sits bottom-left, Storage bottom-right.
+    // No Left margin — flush against the true screen edge, same convention as the
+    // network panel's top-left corner. Only the Bottom margin stays, since that's
+    // what keeps this panel's own vertical position (above the clock bar) unchanged.
     window.set_anchor(Edge::Left, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_margin(Edge::Left, 24);
     window.set_exclusive_zone(0);
 
     let area = DrawingArea::new();
@@ -1036,9 +1038,9 @@ fn create_storage_window(
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
     // Matches the original skin: Storage sits bottom-right, CPU/RAM bottom-left.
+    // No Right margin — flush against the true screen edge, mirroring the CPU panel.
     window.set_anchor(Edge::Right, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_margin(Edge::Right, 24);
     window.set_exclusive_zone(0);
 
     let area = DrawingArea::new();
@@ -1116,8 +1118,11 @@ fn create_network_window(
     // against the true corner rather than offset by an arbitrary gap, so
     // exclusive_zone below is the only thing standing between this and a real
     // top-mounted system panel (which would reserve its own zone and push this
-    // down, the same way the clock bar already sits above this machine's KDE
-    // taskbar without needing to know that panel exists).
+    // down) — IF that panel actually reserves one. A live screenshot later showed
+    // this machine's own KDE panel (bottom, auto-hide) does not: it paints over the
+    // clock bar's lower half on reveal rather than pushing it up, so exclusive_zone
+    // avoidance can't be assumed to save this panel from an equivalent top panel
+    // either — see draw_clock_bar's text-position comment for the measured case.
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Left, true);
     window.set_exclusive_zone(0);
@@ -1171,28 +1176,37 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     let font = "Slider";
     let font_size = 29.0;
 
-    // y_top values below center the text block vertically in the 90px bar using the
-    // font's actual ascent/descent (27.0/7.0 at this size, measured directly — Cairo/
-    // FreeType metrics for "Slider" don't match the GDI+ metrics the original Rainmeter
-    // skin was tuned against, so its Y=10 comes in noticeably high once ported as-is):
-    // baseline = (BAR_HEIGHT + ascent - descent) / 2 = 55, and y_top = baseline + y_bearing
-    // (y_bearing measured as -20.0 for this font/size) = 35.
-    draw_text(cr, &day, w / 2.0 - w / 4.5, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, month, w / 2.03, 35.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &date, w / 2.03 - 40.0, 35.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &year, w / 2.03 + 40.0, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    // y_top values below sit the text block near the top of the 90px bar rather than
+    // dead center. A live screenshot showed this machine's KDE panel (auto-hide,
+    // reveals on hover) painting over the bottom ~40 logical px of this bar when it
+    // pops up — measured directly from that screenshot (its top edge landed at
+    // physical y=1520 of a 1600-tall, scale-2 output, i.e. logical y=760, 40px above
+    // the 800px-tall screen bottom our zero-margin bar is anchored to). That leaves
+    // only internal y<50 of this bar reliably clear, so the whole text block is
+    // shifted up from the vertically-centered baseline used previously (55, giving
+    // y_top=35 via baseline + y_bearing(-20.0)) to baseline=37 (y_top=17) — bottom
+    // ink lands at baseline+descent(7)=44, a 6px buffer above that y=50 line (a
+    // headless render measured actual ink bottom at 48 against a first, unpadded
+    // pass targeting 46 — descenders eat into a plain ascent/descent estimate, so
+    // this pass shaves another 2px off top of that for real margin) — so the full
+    // date/time reads clearly above the panel instead of being cut into by it.
+    draw_text(cr, &day, w / 2.0 - w / 4.5, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, month, w / 2.03, 17.0, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &date, w / 2.03 - 40.0, 17.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &year, w / 2.03 + 40.0, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
 
     let time_x = w / 2.0 + w / 6.82;
-    draw_text(cr, &hour_12, time_x, 35.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &hour_12, time_x, 17.0, font_size, Align::Right, font, COLOR_FONT, 1.0);
     // The colon glyph is tiny compared to a digit (11px of ink vs. 20px, measured
     // directly) and sits differently within its own box, so it needs its own y_top —
     // reusing the digits' offset with a same flat delta (as the previous version did)
     // left it rendering a full line higher than the digits it's supposed to sit between.
-    // 39.5 centers the colon's own ink on the same line the digits' ink centers on.
-    draw_text(cr, colon, time_x + 2.0, 39.5, font_size, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, &minute, time_x + 5.0, 35.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &second, time_x + 97.0, 38.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, am_pm, time_x + 97.0, 56.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    // 21.5 centers the colon's own ink on the same line the digits' ink centers on
+    // (same -18 shift applied to the main row's y_top, carried over unchanged).
+    draw_text(cr, colon, time_x + 2.0, 21.5, font_size, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, &minute, time_x + 5.0, 17.0, font_size, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &second, time_x + 97.0, 20.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    draw_text(cr, am_pm, time_x + 97.0, 38.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
 }
 
 fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
