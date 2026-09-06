@@ -1112,11 +1112,14 @@ fn create_network_window(
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
     // Matches the original skin: top-left, unlike the other three panels/bar which
-    // all anchor to the bottom.
+    // all anchor to the bottom. No margin here, same as create_bar_window — flush
+    // against the true corner rather than offset by an arbitrary gap, so
+    // exclusive_zone below is the only thing standing between this and a real
+    // top-mounted system panel (which would reserve its own zone and push this
+    // down, the same way the clock bar already sits above this machine's KDE
+    // taskbar without needing to know that panel exists).
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Left, true);
-    window.set_margin(Edge::Top, 24);
-    window.set_margin(Edge::Left, 24);
     window.set_exclusive_zone(0);
 
     let area = DrawingArea::new();
