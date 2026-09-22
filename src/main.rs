@@ -180,6 +180,15 @@ struct Stats {
     swap_total: u64,
     swap_used: u64,
     swap_percent: f64,
+    /// None (not just 0.0) when this machine has no GPU busy/temp sensor to read —
+    /// same "sensor may not exist" reasoning as cpu_temp_c, since a dual usage/temp
+    /// bar needs to render a partial/no-op fill rather than a confident 0% for
+    /// hardware it can't actually see.
+    gpu_percent: Option<f64>,
+    gpu_temp_c: Option<f64>,
+    vram_used: u64,
+    vram_total: u64,
+    power_watts: Option<f64>,
     last_cpu: Vec<CpuSnap>,
     drives: Vec<DriveStats>,
     last_disk: HashMap<String, DiskSnap>,
@@ -229,8 +238,18 @@ impl Stats {
         self.refresh_memory();
         self.cpu_ghz = read_cpu_ghz().unwrap_or(0.0);
         self.cpu_temp_c = read_cpu_temp_c();
+        self.refresh_gpu();
         self.refresh_storage();
         self.refresh_network();
+    }
+
+    fn refresh_gpu(&mut self) {
+        self.gpu_percent = read_gpu_usage_percent();
+        self.gpu_temp_c = read_gpu_temp_c();
+        let (used, total) = read_gpu_vram().unwrap_or((0, 0));
+        self.vram_used = used;
+        self.vram_total = total;
+        self.power_watts = read_power_watts();
     }
 
     fn refresh_cpu(&mut self) {
@@ -463,6 +482,132 @@ fn read_cpu_temp_c() -> Option<f64> {
     }
 
     fallback
+}
+
+/// The `device` symlink target for each real GPU under /sys/class/drm — filters out
+/// the connector subdirectories (`card1-DP-1`, `card1-eDP-1`, ...) that share the
+/// `card*` prefix but aren't GPU devices themselves: their names carry a `-` after
+/// the card number, a plain GPU's doesn't.
+fn drm_gpu_device_dirs() -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let rest = name.strip_prefix("card")?;
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let device = entry.path().join("device");
+            device.exists().then_some(device)
+        })
+        .collect()
+}
+
+/// AMD's `gpu_busy_percent` (amdgpu driver) — this machine's only GPU. A card without
+/// this file (most non-AMD drivers) is skipped rather than guessed at; there's no
+/// portable sysfs equivalent to fall back to the way read_cpu_temp_c can fall back to
+/// "some hwmon temp, even an unlabeled one" for CPU temperature.
+fn read_gpu_usage_percent() -> Option<f64> {
+    for device in drm_gpu_device_dirs() {
+        let Ok(raw) = fs::read_to_string(device.join("gpu_busy_percent")) else {
+            continue;
+        };
+        if let Ok(pct) = raw.trim().parse::<f64>() {
+            return Some(pct.clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
+/// (used, total) VRAM in bytes, from amdgpu's own `mem_info_vram_*` files — these
+/// already report bytes directly, unlike /proc/meminfo's kiB lines.
+fn read_gpu_vram() -> Option<(u64, u64)> {
+    for device in drm_gpu_device_dirs() {
+        let used = fs::read_to_string(device.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let total = fs::read_to_string(device.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let (Some(used), Some(total)) = (used, total) {
+            if total > 0 {
+                return Some((used, total));
+            }
+        }
+    }
+    None
+}
+
+/// Same hwmon-walking shape as read_cpu_temp_c, but matched against the GPU driver's
+/// own chip name/label instead — amdgpu labels its main sensor "edge" (die-edge
+/// temperature) rather than anything containing the word "gpu", so that's matched
+/// explicitly alongside the more obvious chip-name check.
+fn read_gpu_temp_c() -> Option<f64> {
+    let mut fallback: Option<f64> = None;
+
+    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
+    for dir in hwmon.flatten() {
+        let base = dir.path();
+        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
+        let likely_gpu_chip = chip_name.contains("amdgpu") || chip_name.contains("nouveau") || chip_name.contains("nvidia");
+
+        for i in 1..=16 {
+            let input_path = base.join(format!("temp{i}_input"));
+            let Ok(raw) = fs::read_to_string(&input_path) else {
+                continue;
+            };
+            let Ok(milli_c) = raw.trim().parse::<f64>() else {
+                continue;
+            };
+            let c = milli_c / 1000.0;
+            if !(0.0..=130.0).contains(&c) {
+                continue;
+            }
+
+            let label = fs::read_to_string(base.join(format!("temp{i}_label")))
+                .unwrap_or_default()
+                .to_lowercase();
+
+            let likely_gpu = likely_gpu_chip
+                && (label.contains("edge") || label.contains("gpu") || label.contains("junction") || label.is_empty());
+
+            if likely_gpu {
+                return Some(c);
+            }
+            if likely_gpu_chip {
+                fallback = fallback.or(Some(c));
+            }
+        }
+    }
+
+    fallback
+}
+
+/// Battery discharge rate from whichever hwmon chip reports itself as a battery
+/// (`BAT0`, `BAT1`, ...) — the same sensor KDE's own system-monitor plasmoid reads
+/// (`lmsensors/BAT0-acpi-0/power1`, confirmed in this machine's own applet config).
+/// Reads as 0 while on AC power with the battery neither charging nor discharging —
+/// that's a real reading, not a missing one, so this returns Some(0.0) rather than
+/// None in that case; only an unreadable/absent sensor returns None.
+fn read_power_watts() -> Option<f64> {
+    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
+    for dir in hwmon.flatten() {
+        let base = dir.path();
+        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
+        if !chip_name.starts_with("bat") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(base.join("power1_input")) {
+            if let Ok(micro_w) = raw.trim().parse::<f64>() {
+                return Some(micro_w / 1_000_000.0);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -1230,11 +1375,9 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_text(cr, "CPU:", 20.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
     draw_text(cr, "CPU Speed:", 150.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, "Total RAM:", 150.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Total Swap:", 150.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     draw_text(cr, &format!("{:.2} Ghz", stats.cpu_ghz), 198.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, &format_bytes(stats.mem_total), 198.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(stats.swap_total), 198.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     draw_core_cluster(cr, assets, stats);
 
@@ -1246,23 +1389,64 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // storage panel, the tighter of the two — both panels share these Y values so
     // they read as one family). The previous pass enlarged these rows enough to run
     // the last bar to y=224, well past that line, into the border itself.
+    //
+    // Row LABELS below (the draw_text calls at x=22) are deliberately left exactly as
+    // they were — still reading "CPU Temperature"/"Physical Memory"/"Virtual Memory"
+    // even though the bar drawn under each one no longer matches 1:1. That mismatch
+    // is intentional for now: relabeling is its own follow-up pass. The old per-row
+    // single-value readout (the "80 C"/"48%" style text that used to sit above each
+    // bar) is dropped instead of left stale, since each bar here now represents two
+    // (or three) quantities at once — a single leftover number next to a dual-color
+    // bar would misleadingly suggest it's still describing just one of them.
     draw_text(cr, "CPU Temperature", 22.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    let temp_c = stats.cpu_temp_c.unwrap_or(0.0);
-    let temp_label = if stats.cpu_temp_c.is_some() {
-        format!("{temp_c:.0} C")
-    } else {
-        "N/A".to_string()
-    };
-    draw_text(cr, &temp_label, 68.0, 120.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 120.0, 125.0, 17.0, (temp_c / 100.0).clamp(0.0, 1.0));
+    // Row 1 (was CPU Temperature's bar): CPU usage on top (green), GPU usage on
+    // bottom (orange) — "offset the first bar to become the 2nd bar" instruction:
+    // this new dual usage bar takes over the row the temperature bar used to occupy.
+    draw_dual_bar(
+        cr, 72.0, 120.0, 125.0, 17.0,
+        (stats.cpu_percent / 100.0).clamp(0.0, 1.0), COLOR_BAR,
+        (stats.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), COLOR_DOWNLOAD,
+    );
 
     draw_text(cr, "Physical Memory", 22.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.mem_percent), 68.0, 152.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 152.0, 125.0, 17.0, (stats.mem_percent / 100.0).clamp(0.0, 1.0));
+    // Row 2 (was Physical Memory's bar): the temperature bar, offset down from row 1
+    // — CPU temp on top (green), GPU temp on bottom (orange), same /100 scale the
+    // original single temp bar used.
+    draw_dual_bar(
+        cr, 72.0, 152.0, 125.0, 17.0,
+        (stats.cpu_temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), COLOR_BAR,
+        (stats.gpu_temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), COLOR_DOWNLOAD,
+    );
 
     draw_text(cr, "Virtual Memory", 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.0}%", stats.swap_percent), 68.0, 184.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 72.0, 184.0, 125.0, 17.0, (stats.swap_percent / 100.0).clamp(0.0, 1.0));
+    // Row 3: Physical Memory's and Virtual Memory's old bars merged into one —
+    // horizontal chunks of VRAM used | RAM used | (RAM free, left as unpainted dark
+    // track — the same "unfilled = COLOR_DARK background" convention draw_bar already
+    // uses for the portion past its value, so "unused" doesn't need a 3rd explicit
+    // color). Chunk widths are proportional to actual bytes, not three equal thirds:
+    // vram_used and mem_used/mem_total are different scales, so they're normalized
+    // against one shared total (vram_used + mem_total, since mem_total already
+    // accounts for both mem_used and its own free remainder) rather than compared
+    // independently.
+    let combined_total = (stats.vram_used + stats.mem_total).max(1) as f64;
+    let vram_frac = stats.vram_used as f64 / combined_total;
+    let ram_used_frac = stats.mem_used as f64 / combined_total;
+    draw_segmented_bar(
+        cr, 72.0, 184.0, 125.0, 17.0,
+        &[(vram_frac, COLOR_ROUND), (ram_used_frac, COLOR_BAR)],
+    );
+
+    // Power Drain relocates here, replacing the "Total Swap" line that used to sit in
+    // the top info block (removed above) — moved to the very bottom of the panel
+    // rather than just swapped in place, per the request. Sized/positioned to match
+    // that same top block's label/value column layout (x=150/198, size 10) for visual
+    // consistency, sitting just above the y≈210 border measured above.
+    let power_label = match stats.power_watts {
+        Some(w) => format!("{w:.1} W"),
+        None => "N/A".to_string(),
+    };
+    draw_text(cr, "Power Drain:", 150.0, 200.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &power_label, 198.0, 200.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 }
 
 /// Which drive-selector button (if any) contains the point (x, y) in panel-local
@@ -1506,6 +1690,79 @@ fn draw_bar(cr: &Context, x: f64, y: f64, w: f64, h: f64, value: f64) {
     set_source(cr, COLOR_BAR, 1.0);
     cr.rectangle(x + 2.0, y + 2.0, (w - 4.0) * value, h - 4.0);
     let _ = cr.fill();
+
+    let _ = cr.restore();
+}
+
+/// Same outer frame/track as draw_bar, but the inner area is split into two stacked
+/// horizontal halves — each its own independent 0.0..1.0 fill and color, rather than
+/// one shared value. Used to show a CPU stat and its GPU counterpart (usage, temp) in
+/// the same footprint a single-metric bar used to occupy, instead of giving the GPU
+/// side of the panel its own separate row.
+fn draw_dual_bar(
+    cr: &Context,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    top_value: f64,
+    top_color: Rgb,
+    bottom_value: f64,
+    bottom_color: Rgb,
+) {
+    let _ = cr.save();
+
+    set_source(cr, COLOR_FONT, 0.35);
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+
+    set_source(cr, COLOR_DARK, 1.0);
+    cr.rectangle(x + 2.0, y + 2.0, w - 4.0, h - 4.0);
+    let _ = cr.fill();
+
+    let inner_w = w - 4.0;
+    let inner_h = h - 4.0;
+    let half_h = inner_h / 2.0;
+
+    set_source(cr, top_color, 1.0);
+    cr.rectangle(x + 2.0, y + 2.0, inner_w * top_value.clamp(0.0, 1.0), half_h);
+    let _ = cr.fill();
+
+    set_source(cr, bottom_color, 1.0);
+    cr.rectangle(x + 2.0, y + 2.0 + half_h, inner_w * bottom_value.clamp(0.0, 1.0), inner_h - half_h);
+    let _ = cr.fill();
+
+    let _ = cr.restore();
+}
+
+/// Same outer frame/track as draw_bar, but instead of one value filling from the
+/// left, the inner area is divided into contiguous side-by-side chunks — each
+/// `(fraction_of_width, color)` pair in `segments`, drawn left to right. Used for the
+/// merged memory bar (VRAM used | RAM used | RAM free), which isn't "how full is this
+/// one thing" but "how is this budget split three ways" — fractions are expected to
+/// sum to <= 1.0 (the caller normalizes against a combined total), any remainder is
+/// just unpainted track.
+fn draw_segmented_bar(cr: &Context, x: f64, y: f64, w: f64, h: f64, segments: &[(f64, Rgb)]) {
+    let _ = cr.save();
+
+    set_source(cr, COLOR_FONT, 0.35);
+    cr.rectangle(x, y, w, h);
+    let _ = cr.fill();
+
+    set_source(cr, COLOR_DARK, 1.0);
+    cr.rectangle(x + 2.0, y + 2.0, w - 4.0, h - 4.0);
+    let _ = cr.fill();
+
+    let inner_w = w - 4.0;
+    let inner_h = h - 4.0;
+    let mut cursor_x = x + 2.0;
+    for &(fraction, color) in segments {
+        let seg_w = inner_w * fraction.clamp(0.0, 1.0);
+        set_source(cr, color, 1.0);
+        cr.rectangle(cursor_x, y + 2.0, seg_w, inner_h);
+        let _ = cr.fill();
+        cursor_x += seg_w;
+    }
 
     let _ = cr.restore();
 }
