@@ -1375,9 +1375,18 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     draw_text(cr, "CPU:", 20.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
     draw_text(cr, "CPU Speed:", 150.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, "Total RAM:", 150.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    // Power Drain sits right under Total RAM — the slot "Total Swap" used to occupy
+    // before the CPU/GPU-bars pass moved it to the panel's bottom; moved back up here
+    // per request, same column layout (x=150/198, size 10) as its two neighbors.
+    draw_text(cr, "Power Drain:", 150.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     draw_text(cr, &format!("{:.2} Ghz", stats.cpu_ghz), 198.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
     draw_text(cr, &format_bytes(stats.mem_total), 198.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    let power_label = match stats.power_watts {
+        Some(w) => format!("{w:.1} W"),
+        None => "N/A".to_string(),
+    };
+    draw_text(cr, &power_label, 198.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
     draw_core_cluster(cr, assets, stats);
 
@@ -1390,15 +1399,22 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // they read as one family). The previous pass enlarged these rows enough to run
     // the last bar to y=224, well past that line, into the border itself.
     //
-    // Row LABELS below (the draw_text calls at x=22) are deliberately left exactly as
-    // they were — still reading "CPU Temperature"/"Physical Memory"/"Virtual Memory"
-    // even though the bar drawn under each one no longer matches 1:1. That mismatch
-    // is intentional for now: relabeling is its own follow-up pass. The old per-row
-    // single-value readout (the "80 C"/"48%" style text that used to sit above each
-    // bar) is dropped instead of left stale, since each bar here now represents two
-    // (or three) quantities at once — a single leftover number next to a dual-color
-    // bar would misleadingly suggest it's still describing just one of them.
-    draw_text(cr, "CPU Temperature", 22.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    // Labels now describe each row's actual dual/segmented content, on their own
+    // full-width line same as the original single-metric labels — putting a value
+    // readout on this same line (an earlier version of this change tried that)
+    // collided with the label text itself: "CPU/GPU Temperature (°C)" alone is
+    // 143px wide at size 11, already reaching past x=165. Colored value readouts
+    // stay where the original single-value readout used to sit instead — the narrow
+    // gap between the label column and the bar's own left edge (x=72) — but stacked
+    // vertically, one per bar half, rather than a single centered line: top value
+    // (green, or this row's first segment color) aligned with the bar's top half,
+    // bottom value (orange, or second segment color) aligned with its bottom half.
+    // That mirrors the bar's own split instead of competing with the label for
+    // horizontal room, and a 4-5 char number (worst case "100.0", 29px at size 11)
+    // fits the ~46px gap easily even before shrinking to size 8 for two stacked lines.
+    draw_text(cr, "CPU/GPU Usage (%)", 22.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.cpu_percent), 68.0, 122.0, 8.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.gpu_percent.unwrap_or(0.0)), 68.0, 131.0, 8.0, Align::Right, font, COLOR_DOWNLOAD, 1.0);
     // Row 1 (was CPU Temperature's bar): CPU usage on top (green), GPU usage on
     // bottom (orange) — "offset the first bar to become the 2nd bar" instruction:
     // this new dual usage bar takes over the row the temperature bar used to occupy.
@@ -1408,7 +1424,9 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         (stats.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), COLOR_DOWNLOAD,
     );
 
-    draw_text(cr, "Physical Memory", 22.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, "CPU/GPU Temperature (\u{b0}C)", 22.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.cpu_temp_c.unwrap_or(0.0)), 68.0, 154.0, 8.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.gpu_temp_c.unwrap_or(0.0)), 68.0, 163.0, 8.0, Align::Right, font, COLOR_DOWNLOAD, 1.0);
     // Row 2 (was Physical Memory's bar): the temperature bar, offset down from row 1
     // — CPU temp on top (green), GPU temp on bottom (orange), same /100 scale the
     // original single temp bar used.
@@ -1418,7 +1436,6 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         (stats.gpu_temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0), COLOR_DOWNLOAD,
     );
 
-    draw_text(cr, "Virtual Memory", 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     // Row 3: Physical Memory's and Virtual Memory's old bars merged into one —
     // horizontal chunks of VRAM used | RAM used | (RAM free, left as unpainted dark
     // track — the same "unfilled = COLOR_DARK background" convention draw_bar already
@@ -1427,7 +1444,15 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // vram_used and mem_used/mem_total are different scales, so they're normalized
     // against one shared total (vram_used + mem_total, since mem_total already
     // accounts for both mem_used and its own free remainder) rather than compared
-    // independently.
+    // independently. The two readouts reuse this row's own segment colors (cyan for
+    // VRAM, green for RAM used) rather than the green/orange CPU/GPU pairing rows 1-2
+    // use, since this row isn't a CPU-vs-GPU split — it's GiB, not GHz-scaled bytes
+    // (format_bytes's own "GB" suffix is skipped here since the label already states
+    // the unit and format_bytes doesn't match GiB's exact 1024^3 wording anyway).
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    draw_text(cr, "Memory Usage (GiB)", 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.vram_used as f64 / GIB), 68.0, 186.0, 8.0, Align::Right, font, COLOR_ROUND, 1.0);
+    draw_text(cr, &format!("{:.1}", stats.mem_used as f64 / GIB), 68.0, 195.0, 8.0, Align::Right, font, COLOR_BAR, 1.0);
     let combined_total = (stats.vram_used + stats.mem_total).max(1) as f64;
     let vram_frac = stats.vram_used as f64 / combined_total;
     let ram_used_frac = stats.mem_used as f64 / combined_total;
@@ -1435,18 +1460,6 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         cr, 72.0, 184.0, 125.0, 17.0,
         &[(vram_frac, COLOR_ROUND), (ram_used_frac, COLOR_BAR)],
     );
-
-    // Power Drain relocates here, replacing the "Total Swap" line that used to sit in
-    // the top info block (removed above) — moved to the very bottom of the panel
-    // rather than just swapped in place, per the request. Sized/positioned to match
-    // that same top block's label/value column layout (x=150/198, size 10) for visual
-    // consistency, sitting just above the y≈210 border measured above.
-    let power_label = match stats.power_watts {
-        Some(w) => format!("{w:.1} W"),
-        None => "N/A".to_string(),
-    };
-    draw_text(cr, "Power Drain:", 150.0, 200.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &power_label, 198.0, 200.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 }
 
 /// Which drive-selector button (if any) contains the point (x, y) in panel-local
