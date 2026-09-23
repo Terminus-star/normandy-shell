@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Convert a Windows cursor scheme (.cur/.ani) into an Xcursor theme.
+
+Usage: win2xcursor.py <windows-cursor-dir> <output-theme-dir> <theme-name>
+
+Reads each Windows role's file straight from the ROLE_FILES table below, decodes every
+frame at every size it ships (Windows packs 32px and 48px), and writes one Xcursor
+file per role plus symlinks for the other X11/CSS names that role should answer to.
+Needs only Pillow. Not a general-purpose converter: the role->file table is the
+Windows 11 default filenames (busy.ani, link.ani, ...).
+"""
+import io
+import os
+import struct
+import sys
+
+from PIL import Image
+
+# Windows role -> file in the cursor dir.
+ROLE_FILES = {
+    "arrow": "mass-effect-3-arrow.cur",
+    "help": "help.ani",
+    "appstarting": "work.ani",
+    "wait": "busy.ani",
+    "crosshair": "precision.cur",
+    "ibeam": "text.ani",
+    "no": "unav.cur",
+    "sizens": "vertical.ani",
+    "sizewe": "horizontal.ani",
+    "sizenwse": "resize1.ani",
+    "sizenesw": "resize2.ani",
+    "sizeall": "move.ani",
+    "uparrow": "alter.cur",
+    "hand": "link.ani",
+}
+
+# Role -> X11/CSS cursor names (first is the real file, the rest are symlinks).
+ROLE_NAMES = {
+    "arrow": ["default", "left_ptr", "arrow", "top_left_arrow"],
+    "help": ["help", "question_arrow", "whats_this", "left_ptr_help"],
+    "appstarting": ["progress", "left_ptr_watch", "half-busy"],
+    "wait": ["wait", "watch"],
+    "crosshair": ["crosshair", "cross", "tcross", "cross_reverse", "diamond_cross", "cell"],
+    "ibeam": ["text", "xterm", "ibeam"],
+    "no": ["not-allowed", "crossed_circle", "forbidden", "no-drop", "circle", "dnd-none"],
+    "sizens": ["ns-resize", "n-resize", "s-resize", "top_side", "bottom_side",
+               "sb_v_double_arrow", "v_double_arrow", "row-resize", "size_ver", "split_v"],
+    "sizewe": ["ew-resize", "e-resize", "w-resize", "left_side", "right_side",
+               "sb_h_double_arrow", "h_double_arrow", "col-resize", "size_hor", "split_h"],
+    "sizenwse": ["nwse-resize", "nw-resize", "se-resize", "top_left_corner",
+                 "bottom_right_corner", "size_fdiag", "bd_double_arrow"],
+    "sizenesw": ["nesw-resize", "ne-resize", "sw-resize", "top_right_corner",
+                 "bottom_left_corner", "size_bdiag", "fd_double_arrow"],
+    "sizeall": ["all-scroll", "fleur", "move", "size_all", "grab", "grabbing",
+                "dnd-move", "pointer-move"],
+    "uparrow": ["up-arrow", "center_ptr"],
+    "hand": ["pointer", "hand2", "hand1", "hand", "pointing_hand", "link", "alias",
+             "dnd-link"],
+}
+
+JIFFY_MS = 1000.0 / 60.0
+XCURSOR_IMAGE_TYPE = 0xFFFD0002
+# Windows ships 32 and 48; the 2x nearest-neighbour copies (64, 96) keep pixel-art
+# edges crisp on HiDPI without blurring, and match the sizes existing themes here use.
+UPSCALES = {32: 64, 48: 96}
+
+
+def parse_cur(data):
+    """{width: (RGBA image, hotspot_x, hotspot_y)} for one .cur blob."""
+    _, _, count = struct.unpack("<HHH", data[:6])
+    ico = Image.open(io.BytesIO(data[:2] + b"\x01\x00" + data[4:]))  # PIL only reads ICO
+    out = {}
+    for i in range(count):
+        w, h, _c, _r, hx, hy, _size, _off = struct.unpack("<BBBBHHII", data[6 + 16 * i:22 + 16 * i])
+        w, h = w or 256, h or 256
+        out[w] = (ico.ico.getimage((w, h)).convert("RGBA"), hx, hy)
+    return out
+
+
+def parse_ani(data):
+    """(frames as .cur blobs, per-step (frame_index, delay_ms) list)."""
+    assert data[:4] == b"RIFF" and data[8:12] == b"ACON"
+    pos, frames, header, rates, seq = 12, [], None, None, None
+    while pos < len(data) - 8:
+        cid, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        chunk = data[pos + 8:pos + 8 + size]
+        if cid == b"anih":
+            header = struct.unpack("<9I", chunk[:36])
+        elif cid == b"rate":
+            rates = struct.unpack("<%dI" % (size // 4), chunk)
+        elif cid == b"seq ":
+            seq = struct.unpack("<%dI" % (size // 4), chunk)
+        elif cid == b"LIST" and chunk[:4] == b"fram":
+            p = 4
+            while p < len(chunk) - 8:
+                sub, ssize = chunk[p:p + 4], struct.unpack("<I", chunk[p + 4:p + 8])[0]
+                if sub == b"icon":
+                    frames.append(chunk[p + 8:p + 8 + ssize])
+                p += 8 + ssize + (ssize & 1)
+        pos += 8 + size + (size & 1)
+    n_frames, n_steps, default_jif = header[1], header[2], header[7]
+    steps = []
+    for s in range(n_steps):
+        idx = seq[s] if seq else s
+        jif = rates[s] if rates else default_jif
+        steps.append((idx, max(1, round(jif * JIFFY_MS))))
+    assert len(frames) == n_frames
+    return frames, steps
+
+
+def premultiplied_argb(img):
+    px = img.load()
+    w, h = img.size
+    out = bytearray()
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            out += struct.pack("<I", (a << 24) | ((r * a + 127) // 255) << 16
+                               | ((g * a + 127) // 255) << 8 | ((b * a + 127) // 255))
+    return bytes(out)
+
+
+def build_xcursor(frames_by_size):
+    """frames_by_size: {nominal: [(img, hx, hy, delay_ms), ...]} -> Xcursor bytes."""
+    chunks = []
+    for nominal in sorted(frames_by_size):
+        for img, hx, hy, delay in frames_by_size[nominal]:
+            w, h = img.size
+            head = struct.pack("<IIIIIIIII", 36, XCURSOR_IMAGE_TYPE, nominal, 1, w, h, hx, hy, delay)
+            chunks.append((nominal, head + premultiplied_argb(img)))
+    toc_end = 16 + 12 * len(chunks)
+    toc, body, off = b"", b"", toc_end
+    for nominal, blob in chunks:
+        toc += struct.pack("<III", XCURSOR_IMAGE_TYPE, nominal, off)
+        body += blob
+        off += len(blob)
+    return struct.pack("<4sIII", b"Xcur", 16, 0x10000, len(chunks)) + toc + body
+
+
+def frames_for(path):
+    """{nominal size: [(img, hx, hy, delay_ms), ...]} including the 2x upscales."""
+    data = open(path, "rb").read()
+    if path.lower().endswith(".cur"):
+        per_frame, steps = [parse_cur(data)], [(0, 100)]
+    else:
+        blobs, steps = parse_ani(data)
+        per_frame = [parse_cur(b) for b in blobs]
+    result = {}
+    for step_idx, delay in steps:
+        for width, (img, hx, hy) in per_frame[step_idx].items():
+            nominal = 32 if width <= 32 else 48  # link.ani is 31/47px: same nominal slots
+            result.setdefault(nominal, []).append((img, hx, hy, delay))
+    for src, dst in UPSCALES.items():
+        if src in result:
+            result[dst] = [(im.resize((im.width * 2, im.height * 2), Image.NEAREST), hx * 2, hy * 2, d)
+                           for im, hx, hy, d in result[src]]
+    return result
+
+
+def main(src_dir, out_dir, theme_name):
+    cursors = os.path.join(out_dir, "cursors")
+    os.makedirs(cursors, exist_ok=True)
+    for role, fname in ROLE_FILES.items():
+        names = ROLE_NAMES[role]
+        blob = build_xcursor(frames_for(os.path.join(src_dir, fname)))
+        real = os.path.join(cursors, names[0])
+        with open(real, "wb") as f:
+            f.write(blob)
+        for alias in names[1:]:
+            link = os.path.join(cursors, alias)
+            if os.path.lexists(link):
+                os.remove(link)
+            os.symlink(names[0], link)
+        print(f"{role:12s} {fname:26s} -> {names[0]} (+{len(names) - 1} aliases, {len(blob) // 1024} KB)")
+    with open(os.path.join(out_dir, "index.theme"), "w") as f:
+        f.write(f"[Icon Theme]\nName={theme_name}\n"
+                "Comment=Ported from the Windows \"ME3\" cursor scheme\n"
+                "Inherits=breeze_cursors\n")
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])
