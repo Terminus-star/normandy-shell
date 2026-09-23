@@ -166,8 +166,28 @@ struct DriveStats {
     temp_c: Option<f64>,
 }
 
+/// Sensor file paths found once by the find_* discovery walks and then reused every tick.
+/// Rediscovering them each second was the HUD's whole CPU cost: the walk reads every
+/// hwmon chip's temperature files, and a few chips on this machine are slow to read
+/// (Wi-Fi ~2.6ms, each NVMe temp ~1.3ms per read) while the sensors actually wanted
+/// (amdgpu, k10temp, battery, gpu_busy_percent) take ~0.015-0.04ms. A path that stops
+/// reading (module reload, device removed) is dropped and rediscovered; a sensor that
+/// was never found is retried only every SENSOR_RESCAN_TICKS ticks, so a machine
+/// without one doesn't pay for a full walk every second either.
+#[derive(Default)]
+struct SensorPaths {
+    cpu_temp: Option<PathBuf>,
+    gpu_temp: Option<PathBuf>,
+    gpu_device: Option<PathBuf>,
+    power: Option<PathBuf>,
+    resolve_in: u32,
+}
+
+const SENSOR_RESCAN_TICKS: u32 = 60;
+
 #[derive(Default)]
 struct Stats {
+    sensors: SensorPaths,
     cpu_vendor: CpuVendor,
     cpu_count: usize,
     cpu_percent: f64,
@@ -237,19 +257,52 @@ impl Stats {
         self.refresh_cpu();
         self.refresh_memory();
         self.cpu_ghz = read_cpu_ghz().unwrap_or(0.0);
-        self.cpu_temp_c = read_cpu_temp_c();
-        self.refresh_gpu();
+        self.refresh_sensors();
         self.refresh_storage();
         self.refresh_network();
     }
 
-    fn refresh_gpu(&mut self) {
-        self.gpu_percent = read_gpu_usage_percent();
-        self.gpu_temp_c = read_gpu_temp_c();
-        let (used, total) = read_gpu_vram().unwrap_or((0, 0));
+    /// CPU/GPU temperature, GPU usage/VRAM and battery power, read from the paths cached
+    /// in self.sensors (see SensorPaths for why they're cached, not rediscovered).
+    fn refresh_sensors(&mut self) {
+        let s = &mut self.sensors;
+
+        if s.cpu_temp.is_none() || s.gpu_temp.is_none() || s.gpu_device.is_none() || s.power.is_none() {
+            if s.resolve_in == 0 {
+                if s.cpu_temp.is_none() {
+                    s.cpu_temp = find_cpu_temp_path();
+                }
+                if s.gpu_temp.is_none() {
+                    s.gpu_temp = find_gpu_temp_path();
+                }
+                if s.gpu_device.is_none() {
+                    s.gpu_device = find_gpu_device();
+                }
+                if s.power.is_none() {
+                    s.power = find_power_path();
+                }
+                s.resolve_in = SENSOR_RESCAN_TICKS;
+            } else {
+                s.resolve_in -= 1;
+            }
+        }
+
+        self.cpu_temp_c = read_or_drop(&mut s.cpu_temp, &mut s.resolve_in, |p| read_temp_c(p));
+        self.gpu_temp_c = read_or_drop(&mut s.gpu_temp, &mut s.resolve_in, |p| read_temp_c(p));
+        self.power_watts = read_or_drop(&mut s.power, &mut s.resolve_in, |p| read_power_watts(p));
+
+        let (percent, vram) = match s.gpu_device.as_deref() {
+            Some(dev) => (read_gpu_usage_percent(dev), read_gpu_vram(dev)),
+            None => (None, None),
+        };
+        if s.gpu_device.is_some() && percent.is_none() && vram.is_none() {
+            s.gpu_device = None;
+            s.resolve_in = 0;
+        }
+        self.gpu_percent = percent;
+        let (used, total) = vram.unwrap_or((0, 0));
         self.vram_used = used;
         self.vram_total = total;
-        self.power_watts = read_power_watts();
     }
 
     fn refresh_cpu(&mut self) {
@@ -441,8 +494,13 @@ fn read_cpu_ghz() -> Option<f64> {
     None
 }
 
-fn read_cpu_temp_c() -> Option<f64> {
-    let mut fallback: Option<f64> = None;
+/// Which hwmon temp file holds the CPU temperature. Walks every chip, and reading each
+/// candidate's value is what makes this expensive on some machines (measured here: the
+/// Wi-Fi chip's temp1_input alone costs ~2.6ms per read, each NVMe temp ~1.3ms) —
+/// so this runs once (and again only if a cached path stops working, see
+/// SensorPaths), and every later tick reads just the one file it found via read_temp_c.
+fn find_cpu_temp_path() -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
 
     let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
     for dir in hwmon.flatten() {
@@ -475,13 +533,32 @@ fn read_cpu_temp_c() -> Option<f64> {
                 || label.contains("cpu");
 
             if likely_cpu {
-                return Some(c);
+                return Some(input_path);
             }
-            fallback = fallback.or(Some(c));
+            fallback = fallback.or(Some(input_path));
         }
     }
 
     fallback
+}
+
+/// Reads through a cached sensor path; if the read fails, drops the path and asks for an
+/// immediate rediscovery next tick (resolve_in = 0) instead of failing forever.
+fn read_or_drop<T>(slot: &mut Option<PathBuf>, resolve_in: &mut u32, read: impl Fn(&Path) -> Option<T>) -> Option<T> {
+    let value = read(slot.as_deref()?);
+    if value.is_none() {
+        *slot = None;
+        *resolve_in = 0;
+    }
+    value
+}
+
+/// Reads one hwmon temp file (millidegrees C), rejecting out-of-range junk the same way
+/// the discovery walk does.
+fn read_temp_c(path: &Path) -> Option<f64> {
+    let milli_c: f64 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    let c = milli_c / 1000.0;
+    (0.0..=130.0).contains(&c).then_some(c)
 }
 
 /// The `device` symlink target for each real GPU under /sys/class/drm — filters out
@@ -511,43 +588,31 @@ fn drm_gpu_device_dirs() -> Vec<PathBuf> {
 /// this file (most non-AMD drivers) is skipped rather than guessed at; there's no
 /// portable sysfs equivalent to fall back to the way read_cpu_temp_c can fall back to
 /// "some hwmon temp, even an unlabeled one" for CPU temperature.
-fn read_gpu_usage_percent() -> Option<f64> {
-    for device in drm_gpu_device_dirs() {
-        let Ok(raw) = fs::read_to_string(device.join("gpu_busy_percent")) else {
-            continue;
-        };
-        if let Ok(pct) = raw.trim().parse::<f64>() {
-            return Some(pct.clamp(0.0, 100.0));
-        }
-    }
-    None
+fn find_gpu_device() -> Option<PathBuf> {
+    drm_gpu_device_dirs()
+        .into_iter()
+        .find(|device| device.join("gpu_busy_percent").exists())
+}
+
+fn read_gpu_usage_percent(device: &Path) -> Option<f64> {
+    let pct: f64 = fs::read_to_string(device.join("gpu_busy_percent")).ok()?.trim().parse().ok()?;
+    Some(pct.clamp(0.0, 100.0))
 }
 
 /// (used, total) VRAM in bytes, from amdgpu's own `mem_info_vram_*` files — these
 /// already report bytes directly, unlike /proc/meminfo's kiB lines.
-fn read_gpu_vram() -> Option<(u64, u64)> {
-    for device in drm_gpu_device_dirs() {
-        let used = fs::read_to_string(device.join("mem_info_vram_used"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        let total = fs::read_to_string(device.join("mem_info_vram_total"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        if let (Some(used), Some(total)) = (used, total) {
-            if total > 0 {
-                return Some((used, total));
-            }
-        }
-    }
-    None
+fn read_gpu_vram(device: &Path) -> Option<(u64, u64)> {
+    let used: u64 = fs::read_to_string(device.join("mem_info_vram_used")).ok()?.trim().parse().ok()?;
+    let total: u64 = fs::read_to_string(device.join("mem_info_vram_total")).ok()?.trim().parse().ok()?;
+    (total > 0).then_some((used, total))
 }
 
 /// Same hwmon-walking shape as read_cpu_temp_c, but matched against the GPU driver's
 /// own chip name/label instead — amdgpu labels its main sensor "edge" (die-edge
 /// temperature) rather than anything containing the word "gpu", so that's matched
 /// explicitly alongside the more obvious chip-name check.
-fn read_gpu_temp_c() -> Option<f64> {
-    let mut fallback: Option<f64> = None;
+fn find_gpu_temp_path() -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
 
     let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
     for dir in hwmon.flatten() {
@@ -576,10 +641,10 @@ fn read_gpu_temp_c() -> Option<f64> {
                 && (label.contains("edge") || label.contains("gpu") || label.contains("junction") || label.is_empty());
 
             if likely_gpu {
-                return Some(c);
+                return Some(input_path);
             }
             if likely_gpu_chip {
-                fallback = fallback.or(Some(c));
+                fallback = fallback.or(Some(input_path));
             }
         }
     }
@@ -593,7 +658,7 @@ fn read_gpu_temp_c() -> Option<f64> {
 /// Reads as 0 while on AC power with the battery neither charging nor discharging —
 /// that's a real reading, not a missing one, so this returns Some(0.0) rather than
 /// None in that case; only an unreadable/absent sensor returns None.
-fn read_power_watts() -> Option<f64> {
+fn find_power_path() -> Option<PathBuf> {
     let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
     for dir in hwmon.flatten() {
         let base = dir.path();
@@ -601,13 +666,17 @@ fn read_power_watts() -> Option<f64> {
         if !chip_name.starts_with("bat") {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(base.join("power1_input")) {
-            if let Ok(micro_w) = raw.trim().parse::<f64>() {
-                return Some(micro_w / 1_000_000.0);
-            }
+        let path = base.join("power1_input");
+        if path.exists() {
+            return Some(path);
         }
     }
     None
+}
+
+fn read_power_watts(path: &Path) -> Option<f64> {
+    let micro_w: f64 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
+    Some(micro_w / 1_000_000.0)
 }
 
 #[derive(Default)]
@@ -1784,11 +1853,48 @@ fn draw_scaled_pixbuf(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64, h: 
     draw_scaled_pixbuf_alpha(cr, pixbuf, x, y, w, h, 1.0);
 }
 
+thread_local! {
+    /// Pixbuf (by identity) + target pixel size -> that pixbuf already scaled to that size
+    /// and converted to a Cairo surface. See draw_scaled_pixbuf_alpha for why.
+    static SCALED_SURFACES: RefCell<HashMap<(usize, i32, i32), gtk::cairo::ImageSurface>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The pixbuf scaled to exactly `pw` x `ph` device pixels, as a Cairo surface, built once
+/// per (pixbuf, size) and reused on every later frame.
+fn scaled_surface(pixbuf: &Pixbuf, pw: i32, ph: i32) -> Option<gtk::cairo::ImageSurface> {
+    let key = (pixbuf.as_ptr() as usize, pw, ph);
+    if let Some(hit) = SCALED_SURFACES.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(hit);
+    }
+    let scaled = pixbuf.scale_simple(pw, ph, gdk_pixbuf::InterpType::Bilinear)?;
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph).ok()?;
+    {
+        let cr = Context::new(&surface).ok()?;
+        cr.set_source_pixbuf(&scaled, 0.0, 0.0);
+        let _ = cr.paint();
+    }
+    SCALED_SURFACES.with(|c| c.borrow_mut().insert(key, surface.clone()));
+    Some(surface)
+}
+
+/// Draws `pixbuf` into the logical rect (x, y, w, h). The previous version scaled the
+/// pixbuf with cr.scale() and painted it via set_source_pixbuf on EVERY frame — which
+/// makes Cairo convert the whole pixbuf to a fresh surface and resample it from its
+/// full source size each time (the clock bar's background is 1679x122 drawn at ~1280x90).
+/// GTK4 only records a DrawingArea's draw function and replays it later, so that work
+/// never showed up when timing the draw function itself, but it is where the redraw
+/// CPU went: this now resamples once per size, and each frame is a plain blit.
 fn draw_scaled_pixbuf_alpha(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64, h: f64, alpha: f64) {
+    let (sx, sy) = cr.target().device_scale();
+    let pw = (w * sx).round().max(1.0) as i32;
+    let ph = (h * sy).round().max(1.0) as i32;
+    let Some(surface) = scaled_surface(pixbuf, pw, ph) else {
+        return;
+    };
+    surface.set_device_scale(sx, sy);
     let _ = cr.save();
-    cr.translate(x, y);
-    cr.scale(w / pixbuf.width() as f64, h / pixbuf.height() as f64);
-    cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+    let _ = cr.set_source_surface(&surface, x, y);
     let _ = cr.paint_with_alpha(alpha);
     let _ = cr.restore();
 }
