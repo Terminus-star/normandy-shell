@@ -60,20 +60,51 @@ ROLE_NAMES = {
 
 JIFFY_MS = 1000.0 / 60.0
 XCURSOR_IMAGE_TYPE = 0xFFFD0002
-# Windows ships 32 and 48; the 2x nearest-neighbour copies (64, 96) keep pixel-art
-# edges crisp on HiDPI without blurring, and match the sizes existing themes here use.
-UPSCALES = {32: 64, 48: 96}
+# Windows ships 32 and 48. The larger nominal sizes (64, 96 - the ones HiDPI desktops
+# ask for, and what other themes here carry) are resampled from the 48px source with
+# Lanczos. The art is soft anti-aliased artwork with a translucent edge/shadow, not hard
+# pixel art, so nearest-neighbour scaling looks blocky.
+RESAMPLED_SIZES = (64, 96)
+RESAMPLE_SOURCE = 48
+
+
+def decode_dib(blob):
+    """RGBA image from one cursor image entry (a DIB, or an embedded PNG).
+
+    Decoded by hand rather than through Pillow's ICO plugin: that plugin builds
+    transparency from the 1-bit AND mask, which flattens a 32-bit cursor's soft
+    anti-aliased edges and drop shadow to fully opaque/fully transparent. The
+    real alpha lives in the BGRA pixels' 4th byte.
+    """
+    if blob[:8] == b"\x89PNG\r\n\x1a\n":
+        return Image.open(io.BytesIO(blob)).convert("RGBA")
+    header_size, width, height2, _planes, bpp, compression = struct.unpack("<IiiHHI", blob[:20])
+    height = height2 // 2  # DIB height counts the pixels plus the AND mask
+    if bpp != 32 or compression != 0:
+        raise ValueError(f"unsupported cursor DIB: {bpp}bpp, compression {compression}")
+    pixels_end = header_size + width * height * 4
+    img = Image.frombuffer("RGBA", (width, height), blob[header_size:pixels_end], "raw", "BGRA", 0, -1)
+    if img.getchannel("A").getextrema() == (0, 0):
+        # Legacy cursors with no alpha at all: fall back to the AND mask (1 = transparent).
+        stride = ((width + 31) // 32) * 4
+        mask = blob[pixels_end:pixels_end + stride * height]
+        px = img.load()
+        for y in range(height):
+            row = mask[(height - 1 - y) * stride:(height - y) * stride]
+            for x in range(width):
+                opaque = not (row[x >> 3] >> (7 - (x & 7))) & 1
+                r, g, b, _ = px[x, y]
+                px[x, y] = (r, g, b, 255 if opaque else 0)
+    return img
 
 
 def parse_cur(data):
     """{width: (RGBA image, hotspot_x, hotspot_y)} for one .cur blob."""
     _, _, count = struct.unpack("<HHH", data[:6])
-    ico = Image.open(io.BytesIO(data[:2] + b"\x01\x00" + data[4:]))  # PIL only reads ICO
     out = {}
     for i in range(count):
-        w, h, _c, _r, hx, hy, _size, _off = struct.unpack("<BBBBHHII", data[6 + 16 * i:22 + 16 * i])
-        w, h = w or 256, h or 256
-        out[w] = (ico.ico.getimage((w, h)).convert("RGBA"), hx, hy)
+        w, _h, _c, _r, hx, hy, size, off = struct.unpack("<BBBBHHII", data[6 + 16 * i:22 + 16 * i])
+        out[w or 256] = (decode_dib(data[off:off + size]), hx, hy)
     return out
 
 
@@ -138,7 +169,7 @@ def build_xcursor(frames_by_size):
 
 
 def frames_for(path):
-    """{nominal size: [(img, hx, hy, delay_ms), ...]} including the 2x upscales."""
+    """{nominal size: [(img, hx, hy, delay_ms), ...]} including the resampled sizes."""
     data = open(path, "rb").read()
     if path.lower().endswith(".cur"):
         per_frame, steps = [parse_cur(data)], [(0, 100)]
@@ -150,10 +181,14 @@ def frames_for(path):
         for width, (img, hx, hy) in per_frame[step_idx].items():
             nominal = 32 if width <= 32 else 48  # link.ani is 31/47px: same nominal slots
             result.setdefault(nominal, []).append((img, hx, hy, delay))
-    for src, dst in UPSCALES.items():
-        if src in result:
-            result[dst] = [(im.resize((im.width * 2, im.height * 2), Image.NEAREST), hx * 2, hy * 2, d)
-                           for im, hx, hy, d in result[src]]
+    if RESAMPLE_SOURCE in result:
+        for target in RESAMPLED_SIZES:
+            factor = target / RESAMPLE_SOURCE
+            result[target] = [
+                (im.resize((round(im.width * factor), round(im.height * factor)), Image.LANCZOS),
+                 round(hx * factor), round(hy * factor), d)
+                for im, hx, hy, d in result[RESAMPLE_SOURCE]
+            ]
     return result
 
 
