@@ -14,6 +14,14 @@ use std::rc::Rc;
 const APP_ID: &str = "io.github.terminus_star.MassEffectHud";
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
+// Layer-shell exclusive zone for every HUD window. 0 means "stay clear of whatever space
+// other surfaces have reserved", which pushes the whole HUD upward whenever the desktop
+// panel is pinned (always visible) and lets it drop back when the panel auto-hides. -1
+// means "ignore other surfaces' zones and sit against the true output edge", so the HUD
+// never moves when the panel does. The cost is that a visible bottom panel overlaps the
+// clock bar's lowest ~40px, which draw_clock_bar's text placement already accounts for.
+const EXCLUSIVE_ZONE: i32 = -1;
+
 const BAR_HEIGHT: i32 = 90;
 const CPU_PANEL_W: i32 = 235;
 const CPU_PANEL_H: i32 = 230;
@@ -1174,7 +1182,7 @@ fn create_bar_window(
     window.set_anchor(Edge::Bottom, true);
     window.set_anchor(Edge::Left, true);
     window.set_anchor(Edge::Right, true);
-    window.set_exclusive_zone(0);
+    window.set_exclusive_zone(EXCLUSIVE_ZONE);
 
     let area = DrawingArea::new();
     area.add_css_class("mass-effect-hud-area");
@@ -1215,7 +1223,7 @@ fn create_cpu_window(
     // what keeps this panel's own vertical position (above the clock bar) unchanged.
     window.set_anchor(Edge::Left, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_exclusive_zone(0);
+    window.set_exclusive_zone(EXCLUSIVE_ZONE);
 
     let area = DrawingArea::new();
     area.add_css_class("mass-effect-hud-area");
@@ -1255,7 +1263,7 @@ fn create_storage_window(
     // No Right margin — flush against the true screen edge, mirroring the CPU panel.
     window.set_anchor(Edge::Right, true);
     window.set_margin(Edge::Bottom, BAR_HEIGHT + 12);
-    window.set_exclusive_zone(0);
+    window.set_exclusive_zone(EXCLUSIVE_ZONE);
 
     let area = DrawingArea::new();
     area.add_css_class("mass-effect-hud-area");
@@ -1329,15 +1337,12 @@ fn create_network_window(
     window.set_keyboard_mode(KeyboardMode::None);
     // Matches the original skin: top-left, unlike the other three panels/bar which
     // all anchor to the bottom. No margin here, same as create_bar_window — flush
-    // against the true corner rather than offset by an arbitrary gap, so
-    // exclusive_zone below is the only thing standing between this and a real
-    // top-mounted system panel (which would reserve its own zone and push this
-    // down). Whether that actually happens turned out to need real measurement
-    // rather than assumption either way — see draw_clock_bar's comment for what was
-    // measured against this machine's own bottom panel.
+    // against the true corner rather than offset by an arbitrary gap. Like the other
+    // windows it ignores other surfaces' exclusive zones (EXCLUSIVE_ZONE), so a top
+    // panel would overlap it instead of pushing it down.
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Left, true);
-    window.set_exclusive_zone(0);
+    window.set_exclusive_zone(EXCLUSIVE_ZONE);
 
     let area = DrawingArea::new();
     area.add_css_class("mass-effect-hud-area");
@@ -1393,9 +1398,10 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     // not a generic font-wide ascent/descent guess). A prior pass here pushed the
     // text down flush against this bar's own outer bottom edge (y=90), reading that
     // as what "flush against the bar" meant — that overshot: the intent was flush
-    // against a line ~40 logical px above the screen's bottom border (roughly where
-    // this bar's bottom edge sits relative to this machine's KDE panel), not flush
-    // against the widget's own outer edge. main_y_top=17 puts "Sunday"/the date
+    // against a line ~40 logical px above the screen's bottom border (where a visible
+    // 40px KDE panel's top edge cuts into this bar, since the bar ignores panel zones
+    // — see EXCLUSIVE_ZONE), not flush against the widget's own outer edge.
+    // main_y_top=17 puts "Sunday"/the date
     // group — this row's tallest string, 25px of ink measured directly — at 17..42,
     // a 48px gap above the bar's bottom edge at 90: comfortably past the 40px floor,
     // with only a few px to spare above it rather than the ~5px an outer-edge-flush
