@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Fork the installed YAMIS icon theme into gradient-based Citadel and Omega variants.
+
+    gen_icons.py <out-dir>            write <out-dir>/YAMIS-Citadel and <out-dir>/YAMIS-Omega
+    gen_icons.py <out-dir> --install  also copy them into ~/.local/share/icons (nothing is activated)
+
+YAMIS (yet-another-monochrome-icon-set, by Dirn) is GPL-3.0, so this is read from the installed copy
+at generation time and the result is never stored in this repo. The forks keep its LICENSE, Authors
+and changelog and add a NOTICE describing the change.
+
+How the recolour works. YAMIS icons are one flat colour: every shape is filled/stroked with
+`currentColor`, which KDE swaps for the scheme's text colour. Here every such fill and stroke is
+replaced by ONE vertical gradient per icon (light at the top, palette colour at the bottom).
+
+A plain per-shape gradient would be wrong: horizontal lines have a zero-height box and vanish, and
+every small shape would get its own gradient. So the gradient is defined in the icon's root
+coordinate space, and each shape gets a copy whose gradientTransform is the inverse of the shape's
+own cumulative transform, which keeps it locked to the icon whatever groups it sits in. Shapes whose
+space cannot be resolved (inside <defs>, patterns, markers, or with an unparseable transform) get a
+solid mid-gradient colour instead, and are counted.
+
+Icons that already carry their own colours (app logos) are left as they are.
+"""
+import math
+import os
+import re
+import shutil
+import sys
+
+from lxml import etree
+
+from gen_theme import THEMES, contrast, hexs, mix, rgb, surfaces
+
+SRC = os.path.expanduser("~/.local/share/icons/YAMIS")
+SVG = "http://www.w3.org/2000/svg"
+q = lambda tag: f"{{{SVG}}}{tag}"
+MARK = "NOTICE-MassEffect.md"
+UNITS = {"": 1.0, "px": 1.0, "mm": 96 / 25.4, "cm": 96 / 2.54, "in": 96.0, "pt": 96 / 72, "pc": 16.0}
+UNRESOLVABLE = {"defs", "pattern", "marker", "symbol", "mask", "clipPath"}
+
+IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def mmul(A, B):
+    a1, b1, c1, d1, e1, f1 = A
+    a2, b2, c2, d2, e2, f2 = B
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2, a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1)
+
+
+def minv(M):
+    a, b, c, d, e, f = M
+    det = a * d - b * c
+    if abs(det) < 1e-12:
+        return None
+    return (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
+
+
+def parse_transform(text):
+    """SVG transform list -> matrix, or None if anything in it is unsupported."""
+    M = IDENT
+    pos = 0
+    text = text.strip()
+    for m in re.finditer(r"\s*,?\s*([a-zA-Z]+)\s*\(([^)]*)\)", text):
+        if m.start() != pos and text[pos:m.start()].strip(" ,"):
+            return None
+        pos = m.end()
+        name = m.group(1)
+        try:
+            v = [float(x) for x in re.split(r"[\s,]+", m.group(2).strip()) if x]
+        except ValueError:
+            return None
+        if name == "translate" and len(v) in (1, 2):
+            N = (1, 0, 0, 1, v[0], v[1] if len(v) == 2 else 0.0)
+        elif name == "scale" and len(v) in (1, 2):
+            N = (v[0], 0, 0, v[1] if len(v) == 2 else v[0], 0, 0)
+        elif name == "matrix" and len(v) == 6:
+            N = tuple(v)
+        elif name == "rotate" and len(v) in (1, 3):
+            r = math.radians(v[0])
+            R = (math.cos(r), math.sin(r), -math.sin(r), math.cos(r), 0, 0)
+            N = R if len(v) == 1 else mmul(mmul((1, 0, 0, 1, v[1], v[2]), R), (1, 0, 0, 1, -v[1], -v[2]))
+        elif name == "skewX" and len(v) == 1:
+            N = (1, 0, math.tan(math.radians(v[0])), 1, 0, 0)
+        elif name == "skewY" and len(v) == 1:
+            N = (1, math.tan(math.radians(v[0])), 0, 1, 0, 0)
+        else:
+            return None
+        M = mmul(M, N)
+    if text[pos:].strip(" ,"):
+        return None
+    return M
+
+
+def length(value):
+    m = re.match(r"\s*([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\s*([a-z%]*)", value or "")
+    if not m or m.group(2) not in UNITS:
+        return None
+    return float(m.group(1)) * UNITS[m.group(2)]
+
+
+def root_box(root):
+    """(x, y, w, h) of the root user space, or None when it cannot be worked out."""
+    vb = root.get("viewBox")
+    if vb:
+        try:
+            x, y, w, h = [float(n) for n in re.split(r"[\s,]+", vb.strip())]
+            return (x, y, w, h) if w > 0 and h > 0 else None
+        except ValueError:
+            return None
+    w, h = length(root.get("width")), length(root.get("height"))
+    return (0.0, 0.0, w, h) if w and h else None
+
+
+def ctm(el, root):
+    """Cumulative transform from el's own user space up to the root's (None if unresolvable)."""
+    M = IDENT
+    node = el
+    while node is not None and node is not root:
+        if etree.QName(node).localname in UNRESOLVABLE:
+            return None
+        t = node.get("transform")
+        if t:
+            T = parse_transform(t)
+            if T is None:
+                return None
+            M = mmul(T, M)
+        node = node.getparent()
+    return M
+
+
+def family(el):
+    node = el
+    while node is not None:
+        if "ColorScheme-Highlight" in (node.get("class") or ""):
+            return "hi"
+        node = node.getparent()
+    return "text"
+
+
+PAINT = re.compile(r"(fill|stroke)(\s*:\s*)currentColor")
+
+
+def transform_icon(data, pal):
+    """Returns (new_bytes or None if nothing to do, stats)."""
+    root = etree.fromstring(data)
+    box = root_box(root)
+    targets = []
+    for el in root.iter():
+        if not isinstance(el.tag, str):
+            continue
+        st = el.get("style") or ""
+        if "currentColor" in st and PAINT.search(st):
+            targets.append(el)
+        elif el.get("fill") == "currentColor" or el.get("stroke") == "currentColor":
+            targets.append(el)
+    stats = {"gradient": 0, "solid": 0}
+    if not targets:
+        return None, stats
+
+    defs = root.find(q("defs"))
+    if defs is None:
+        defs = etree.Element(q("defs"))
+        root.insert(0, defs)
+    made = {}
+
+    def gradient_for(fam, M):
+        key = (fam, tuple(round(v, 6) for v in M))
+        if key in made:
+            return made[key]
+        top, bottom = (pal["icon_top"], pal["icon_bottom"]) if fam == "text" else (pal["icon_hi_top"], pal["icon_hi_bottom"])
+        gid = f"me-g{len(made)}"
+        x, y, w, h = box
+        g = etree.SubElement(defs, q("linearGradient"), {
+            "id": gid, "gradientUnits": "userSpaceOnUse",
+            "x1": f"{x:.4f}", "y1": f"{y:.4f}", "x2": f"{x:.4f}", "y2": f"{y + h:.4f}"})
+        if M != IDENT:
+            inv = minv(M)
+            g.set("gradientTransform", "matrix(" + " ".join(f"{v:.6f}" for v in inv) + ")")
+        etree.SubElement(g, q("stop"), {"offset": "0", "stop-color": top})
+        etree.SubElement(g, q("stop"), {"offset": "1", "stop-color": bottom})
+        made[key] = f"url(#{gid})"
+        return made[key]
+
+    for el in targets:
+        fam = family(el)
+        paint = None
+        if box is not None:
+            M = ctm(el, root)
+            if M is not None and minv(M) is not None:
+                paint = gradient_for(fam, M)
+                stats["gradient"] += 1
+        if paint is None:
+            top, bottom = (pal["icon_top"], pal["icon_bottom"]) if fam == "text" else (pal["icon_hi_top"], pal["icon_hi_bottom"])
+            paint = hexs(mix(rgb(top), rgb(bottom), 0.4))
+            stats["solid"] += 1
+        st = el.get("style")
+        if st and PAINT.search(st):
+            el.set("style", PAINT.sub(lambda m: f"{m.group(1)}{m.group(2)}{paint}", st))
+        for attr in ("fill", "stroke"):
+            if el.get(attr) == "currentColor":
+                el.set(attr, paint)
+
+    # Keep the embedded colour-scheme stylesheet in step with the variant, for anything left on currentColor.
+    for style in root.iter(q("style")):
+        if style.get("id") == "current-color-scheme" and style.text:
+            style.text = style.text.replace("#d8dee9", pal["icon_top"]).replace("#3b4252", pal["icon_hi_bottom"])
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8"), stats
+
+
+def check_icon_contrast(pal):
+    """Non-text contrast (3:1) of each gradient end against the surfaces the icons sit on."""
+    s = surfaces(pal)
+    grounds = {"window top": pal["win_top"], "window bottom": pal["win_bottom"], "panel": pal["panel"],
+               "view": pal["view"], "button (normal, top)": s["button"]["normal"]["top"],
+               "button (normal, bottom)": s["button"]["normal"]["bottom"], "hovered button (top)": s["button"]["focused"]["top"]}
+    rows = []
+    for end in ("icon_top", "icon_bottom", "icon_hi_top", "icon_hi_bottom"):
+        for gname, g in grounds.items():
+            rows.append((f"{end} on {gname}", contrast(rgb(pal[end]), rgb(g)), 3.0))
+    return rows
+
+
+def build(name, pal, out_dir):
+    dest = os.path.join(out_dir, name)
+    if os.path.exists(dest):
+        shutil.rmtree(dest)
+    totals = {"svg": 0, "converted": 0, "untouched": 0, "gradient shapes": 0, "solid fallback shapes": 0,
+              "symlinks": 0, "other files": 0}
+    for dp, dn, fn in os.walk(SRC):
+        rel = os.path.relpath(dp, SRC)
+        out = os.path.normpath(os.path.join(dest, rel))
+        os.makedirs(out, exist_ok=True)
+        for d in dn:
+            p = os.path.join(dp, d)
+            if os.path.islink(p):
+                os.symlink(os.readlink(p), os.path.join(out, d))
+                totals["symlinks"] += 1
+        for f in fn:
+            src, dst = os.path.join(dp, f), os.path.join(out, f)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dst)
+                totals["symlinks"] += 1
+            elif f.endswith(".svg"):
+                totals["svg"] += 1
+                new, st = transform_icon(open(src, "rb").read(), pal)
+                if new is None:
+                    shutil.copyfile(src, dst)
+                    totals["untouched"] += 1
+                else:
+                    open(dst, "wb").write(new)
+                    totals["converted"] += 1
+                    totals["gradient shapes"] += st["gradient"]
+                    totals["solid fallback shapes"] += st["solid"]
+            elif f == "index.theme":
+                text = open(src, encoding="utf-8").read()
+                text = re.sub(r"^Name=.*$", f"Name={name.replace('-', ' ')}", text, count=1, flags=re.M)
+                text = re.sub(r"^Comment=.*$", f"Comment=Gradient fork of YAMIS by dirn, {pal['title']} palette", text, count=1, flags=re.M)
+                text = re.sub(r"^FollowsColorScheme=.*$", "FollowsColorScheme=false", text, flags=re.M)
+                open(dst, "w", encoding="utf-8").write(text)
+            else:
+                shutil.copyfile(src, dst)
+                totals["other files"] += 1
+    with open(os.path.join(dest, MARK), "w", encoding="utf-8") as fh:
+        fh.write(f"# {name}\n\nModified fork of **YAMIS** (yet-another-monochrome-icon-set) by Dirn, "
+                 "https://bitbucket.org/dirn-typo/yet-another-monochrome-icon-set, licensed GPL-3.0 "
+                 "(see LICENSE, Authors and changelog, kept unchanged).\n\n"
+                 f"Change: every `currentColor` fill and stroke is replaced by a vertical gradient in the "
+                 f"{pal['title']} palette ({pal['icon_top']} to {pal['icon_bottom']}; accent parts "
+                 f"{pal['icon_hi_top']} to {pal['icon_hi_bottom']}), generated by `theme/gen_icons.py` in the "
+                 "mass-effect-hud project. Icons that carry their own colours are unchanged. "
+                 "This variant is designed for dark surfaces.\n")
+    return dest, totals
+
+
+def main():
+    if not os.path.isdir(SRC):
+        raise SystemExit(f"{SRC} not found: install YAMIS first")
+    out = sys.argv[1]
+    failed = False
+    for key, pal in THEMES.items():
+        name = f"YAMIS-{pal['name']}"
+        dest, totals = build(name, pal, out)
+        print(f"{name}: " + ", ".join(f"{v} {k}" for k, v in totals.items()))
+        for label, ratio, need in check_icon_contrast(pal):
+            if ratio < need:
+                failed = True
+                print(f"   LOW {ratio:4.2f}:1 (need {need})  {label}")
+        if "--install" in sys.argv:
+            home = os.path.expanduser("~/.local/share/icons")
+            target = os.path.join(home, name)
+            if os.path.exists(target) and not os.path.exists(os.path.join(target, MARK)):
+                raise SystemExit(f"{target} exists and is not one of these forks: not overwriting")
+            if os.path.exists(target):
+                shutil.rmtree(target)
+            shutil.copytree(dest, target, symlinks=True)
+            print(f"   installed -> {target} (nothing activated)")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

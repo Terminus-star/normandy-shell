@@ -31,14 +31,15 @@ THEMES = {
     "me1": {
         "name": "Citadel", "title": "Mass Effect Citadel",
         "bg": "#060D18", "panel": "#0B1A2E", "panel2": "#0F2540", "view": "#08162A", "view_alt": "#0B1D33",
-        "line": "#1F5C7C", "ink": "#DDF3FF", "muted": "#86A9C4", "accent": "#FF9241", "accent_dim": "#B8621E",
+        "line": "#1F5C7C", "ink": "#A9DCF7", "muted": "#6FA2C4", "accent": "#FF9241", "accent_dim": "#B8621E",
         "focus": "#4DB3E6", "link": "#4DB3E6", "visited": "#B39DFF",
         "ok": "#52E280", "danger": "#FF6B5E", "warn": "#F9CA44", "on_accent": "#060D18",
         "win_top": "#09162A", "win_bottom": "#0F2848",
+        "icon_top": "#BDE6FB", "icon_bottom": "#4DB3E6", "icon_hi_top": "#FFC48F", "icon_hi_bottom": "#FF9241",
         "ramp": [(0, "#000000"), (16, "#050C17"), (30, "#07111F"), (46, "#08162A"), (61, "#0B1A2E"),
-                 (85, "#0F2540"), (100, "#1F5C7C"), (125, "#3F86A8"), (165, "#86A9C4"), (200, "#B9D7E8"),
-                 (230, "#DDF3FF"), (255, "#F4FBFF"), ],
-        "focus_hs": (200, 0.78), "select_hs": (26, 0.95),
+                 (85, "#0F2540"), (100, "#1F5C7C"), (125, "#3F86A8"), (165, "#6FA2C4"), (200, "#93C4E3"),
+                 (230, "#A9DCF7"), (255, "#C4E8FB"), ],
+        "focus_hs": (200, 0.78), "select_hs": (26, 0.95), "focus_l": 0.78,
     },
     "me2": {
         "name": "Omega", "title": "Mass Effect Omega",
@@ -47,6 +48,7 @@ THEMES = {
         "focus": "#C98A4E", "link": "#E0A15E", "visited": "#B39DFF",
         "ok": "#A2E75D", "danger": "#FF6B5E", "warn": "#F9CA44", "on_accent": "#120A05",
         "win_top": "#1F1209", "win_bottom": "#33200F",
+        "icon_top": "#FBEFDF", "icon_bottom": "#C98A4E", "icon_hi_top": "#C9F28F", "icon_hi_bottom": "#A2E75D",
         "ramp": [(0, "#000000"), (16, "#0C0703"), (30, "#120A05"), (46, "#1A0F07"), (61, "#24140A"),
                  (85, "#33200F"), (100, "#7E4F2B"), (125, "#A5723F"), (165, "#BC9A7A"), (200, "#DCC4A8"),
                  (230, "#F6E7D4"), (255, "#FFF6EA"), ],
@@ -174,7 +176,7 @@ def make_mapper(t):
             return hexs(gray(0.299 * r + 0.587 * g + 0.114 * b))
         if 190 <= hh <= 206:
             stats["focus"] += 1
-            return hexs(hls(r, g, b, fh, l * 0.9, fs))  # a touch darker so light text holds up on menu highlights
+            return hexs(hls(r, g, b, fh, l * t.get("focus_l", 0.9), fs))  # darker so light text holds up on menu highlights
         if 207 <= hh <= 225:
             stats["select"] += 1
             return hexs(hls(r, g, b, sh, 0.50 + (l - 0.29) * 0.6, ss))
