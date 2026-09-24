@@ -31,14 +31,14 @@ THEMES = {
     "me1": {
         "name": "Citadel", "title": "Mass Effect Citadel",
         "bg": "#060D18", "panel": "#0B1A2E", "panel2": "#0F2540", "view": "#08162A", "view_alt": "#0B1D33",
-        "line": "#1F5C7C", "ink": "#A9DCF7", "muted": "#6FA2C4", "accent": "#FF9241", "accent_dim": "#B8621E",
+        "line": "#1F5C7C", "ink": "#CCFFFF", "muted": "#7CB5C6", "accent": "#FF9241", "accent_dim": "#B8621E",
         "focus": "#4DB3E6", "link": "#4DB3E6", "visited": "#B39DFF",
         "ok": "#52E280", "danger": "#FF6B5E", "warn": "#F9CA44", "on_accent": "#060D18",
         "win_top": "#09162A", "win_bottom": "#0F2848",
-        "icon_top": "#BDE6FB", "icon_bottom": "#4DB3E6", "icon_hi_top": "#FFC48F", "icon_hi_bottom": "#FF9241",
+        "icon_top": "#CCFFFF", "icon_bottom": "#4DB3E6", "icon_hi_top": "#FFC48F", "icon_hi_bottom": "#FF9241",
         "ramp": [(0, "#000000"), (16, "#050C17"), (30, "#07111F"), (46, "#08162A"), (61, "#0B1A2E"),
-                 (85, "#0F2540"), (100, "#1F5C7C"), (125, "#3F86A8"), (165, "#6FA2C4"), (200, "#93C4E3"),
-                 (230, "#A9DCF7"), (255, "#C4E8FB"), ],
+                 (85, "#0F2540"), (100, "#1F5C7C"), (125, "#3F86A8"), (165, "#7CB5C6"), (200, "#A2DDE8"),
+                 (230, "#CCFFFF"), (255, "#E8FFFF"), ],
         "focus_hs": (200, 0.78), "select_hs": (26, 0.95), "focus_l": 0.78,
     },
     "me2": {

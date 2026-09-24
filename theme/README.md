@@ -4,7 +4,7 @@ Two matching themes, generated from one palette in `gen_theme.py`:
 
 | Theme | Look | Selection | Focus |
 |---|---|---|---|
-| **Mass Effect Citadel** (ME1) | navy ground, cyan borders, light-blue text | orange | cyan |
+| **Mass Effect Citadel** (ME1) | navy ground, cyan borders, HUD-cyan text | orange | cyan |
 | **Mass Effect Omega** (ME2) | dark brown ground, bronze borders, cream text | lime | amber |
 
 Each is a **KDE color scheme** (Plasma, window title bars, Qt apps that use the system palette),
@@ -12,8 +12,10 @@ a **Kvantum theme** (the actual widget shapes and fills in Qt apps) and a **grad
 You need the first two together: Kvantum draws the widgets, but title bars and Plasma itself take
 their colors from the color scheme.
 
-Citadel's text is a light blue (`#A9DCF7`), not white, and the light end of its icon gradient and
-Kvantum grey ramp follow it. Omega's text is a warm cream.
+Citadel's text is `#CCFFFF`, the same light cyan the HUD widgets use (`COLOR_FONT` in
+`src/main.rs`), not white; the light end of its icon gradient and Kvantum grey ramp follow it. The
+HUD's green value colour (`#52E280`) is already the theme's positive colour. Omega's text is a warm
+cream, since cyan text would clash with its brown ground.
 
 ## Install
 
@@ -64,7 +66,7 @@ A fork of the installed **YAMIS** icon pack (by Dirn, GPL-3.0, read from
 `~/.local/share/icons/YAMIS` and not stored in this repo; the forks keep its LICENSE, Authors and
 changelog and add a NOTICE). YAMIS icons are one flat colour, every shape filled or stroked with
 `currentColor`. Here each such fill and stroke becomes **one vertical gradient per icon**: light at
-the top, the palette colour at the bottom (Citadel `#BDE6FB` to `#4DB3E6`, Omega cream to amber),
+the top, the palette colour at the bottom (Citadel `#CCFFFF` to `#4DB3E6`, Omega cream to amber),
 with the few accent-class parts in orange or lime.
 
 The gradient is defined in the icon's own coordinate space and each shape gets a copy whose
