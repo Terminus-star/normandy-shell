@@ -33,16 +33,26 @@ To go back, run the same two commands with your previous color scheme and Kvantu
 
 ## How the Kvantum theme is made
 
-It is the system's **KvFlat** theme recoloured, read from `/usr/share/Kvantum/KvFlat/` when you
-generate, and not stored in this repo (KvFlat is GPL, by Tsu Jan; the recolour is derived from it).
-KvFlat's SVG uses only neutral greys plus two blues, so the generator maps greys onto the theme's
-ground ramp, the focus blue onto the focus colour, and the selection blue onto the selection colour,
-keeping lightness so every hover, pressed and disabled state keeps its relative contrast.
+It is the system's **KvFlat** theme, read from `/usr/share/Kvantum/KvFlat/` when you generate and
+not stored in this repo (KvFlat is GPL, by Tsu Jan; the result is derived from it). Two steps:
+
+1. **Recolour.** KvFlat's SVG uses only neutral greys plus two blues, so greys map onto the theme's
+   ground ramp, the focus blue onto the focus colour, and the selection blue onto the selection
+   colour, keeping lightness so hover, pressed and disabled states keep their relative contrast.
+2. **Chamfer and gradient.** The button, tool button, text field and plain-frame elements are removed
+   and rebuilt under the same ids, with the top-left and bottom-right corners cut (the shape of the
+   panels in the Shell Draft) and a subtle top-to-bottom gradient fill. The window background is a
+   gradient tile Kvantum stretches over each window. The generator fails if any reference inside
+   the SVG is left dangling. The cut is 6 px and equals the frame width (`CHAMFER`), which is what
+   lets it fit Kvantum's nine-piece frame scheme.
+
+The generator also checks contrast at both ends of every gradient and for text on every state it
+rebuilt (62 checks across the two themes, all pass), and rejects the build below 4.5:1.
 
 ## Not done yet
 
-- **Chamfered corners.** The shell's signature cut-corner frame needs its own SVG elements
-  (frames, buttons, inputs); KvFlat only has rounded and square shapes. This is the next step.
+- **Still KvFlat's shapes:** tabs, menus, tooltips, group boxes, scrollbars, sliders, check and radio
+  boxes, list rows. They are recoloured but not chamfered or gradient-filled.
 - **Plasma desktop theme** (panel, widgets), **window decorations**, **icons**, **GTK apps**.
 - A Look-and-Feel package that bundles all of it (color scheme, cursor, wallpaper) so one click
   applies everything. Kvantum's theme still has to be set with `kvantummanager`.

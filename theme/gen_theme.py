@@ -8,15 +8,19 @@ Outputs, per theme (me1 = Citadel blue, me2 = Omega amber):
     color-schemes/MassEffect<Name>.colors
     Kvantum/MassEffect<Name>/MassEffect<Name>.{kvconfig,svg}
 
-The Kvantum SVG and config are made by recolouring the system's KvFlat theme, so they are read
-from /usr/share/Kvantum at generation time and never stored in this repo: KvFlat is GPL and
-its author is Tsu Jan. Installing does not activate anything.
+The Kvantum SVG and config are made from the system's KvFlat theme: recoloured, then its button,
+tool button, text field and frame elements are rebuilt with chamfered corners and gradient fills
+and the window gets a gradient background. They are read from /usr/share/Kvantum at generation
+time and never stored in this repo: KvFlat is GPL and its author is Tsu Jan. Installing does not
+activate anything.
 """
 import colorsys
 import os
 import re
 import shutil
 import sys
+
+from lxml import etree
 
 KVFLAT = "/usr/share/Kvantum/KvFlat/"
 
@@ -30,6 +34,7 @@ THEMES = {
         "line": "#1F5C7C", "ink": "#DDF3FF", "muted": "#86A9C4", "accent": "#FF9241", "accent_dim": "#B8621E",
         "focus": "#4DB3E6", "link": "#4DB3E6", "visited": "#B39DFF",
         "ok": "#52E280", "danger": "#FF6B5E", "warn": "#F9CA44", "on_accent": "#060D18",
+        "win_top": "#09162A", "win_bottom": "#0F2848",
         "ramp": [(0, "#000000"), (16, "#050C17"), (30, "#07111F"), (46, "#08162A"), (61, "#0B1A2E"),
                  (85, "#0F2540"), (100, "#1F5C7C"), (125, "#3F86A8"), (165, "#86A9C4"), (200, "#B9D7E8"),
                  (230, "#DDF3FF"), (255, "#F4FBFF"), ],
@@ -41,6 +46,7 @@ THEMES = {
         "line": "#7E4F2B", "ink": "#F6E7D4", "muted": "#BC9A7A", "accent": "#A2E75D", "accent_dim": "#5E8A2F",
         "focus": "#C98A4E", "link": "#E0A15E", "visited": "#B39DFF",
         "ok": "#A2E75D", "danger": "#FF6B5E", "warn": "#F9CA44", "on_accent": "#120A05",
+        "win_top": "#1F1209", "win_bottom": "#33200F",
         "ramp": [(0, "#000000"), (16, "#0C0703"), (30, "#120A05"), (46, "#1A0F07"), (61, "#24140A"),
                  (85, "#33200F"), (100, "#7E4F2B"), (125, "#A5723F"), (165, "#BC9A7A"), (200, "#DCC4A8"),
                  (230, "#F6E7D4"), (255, "#FFF6EA"), ],
@@ -124,6 +130,19 @@ def check_contrast(t):
              ("negative on window", P["danger"], P["panel"], 4.5), ("positive on window", P["ok"], P["panel"], 4.5),
              ("neutral on window", P["warn"], P["panel"], 4.5), ("accent on window (active text)", P["accent"], P["panel"], 4.5),
              ("ink on header", P["ink"], P["bg"], 4.5)]
+    # The Kvantum surfaces: text has to hold up at both ends of every gradient.
+    map_hex, _ = make_mapper(t)
+    s = surfaces(t)
+    for end in ("top", "bottom"):
+        w = P["win_" + end]
+        pairs += [(f"ink on window gradient ({end})", P["ink"], w, 4.5), (f"muted on window gradient ({end})", P["muted"], w, 4.5)]
+        for state, ink_col, label in (("normal", "ink", "ink on button"), ("focused", "ink", "ink on hovered button"),
+                                      ("toggled", "ink", "ink on toggled button"), ("pressed", "on_accent", "dark text on pressed button")):
+            pairs.append((f"{label} ({end})", P[ink_col], rgb(s["button"][state][end]), 4.5))
+        pairs.append((f"ink on text field ({end})", P["ink"], rgb(s["lineedit"]["normal"][end]), 4.5))
+    pairs += [("dark text on selected list row (pressed)", P["on_accent"], rgb(map_hex("#3f67a5")), 4.5),
+              ("dark text on selected list row (toggled)", P["on_accent"], rgb(map_hex("#2e4c7a")), 4.5),
+              ("ink on menu highlight", P["ink"], rgb(map_hex("#1376ab")), 4.5)]
     return [(n, contrast(a, b), m) for n, a, b, m in pairs]
 
 
@@ -155,7 +174,7 @@ def make_mapper(t):
             return hexs(gray(0.299 * r + 0.587 * g + 0.114 * b))
         if 190 <= hh <= 206:
             stats["focus"] += 1
-            return hexs(hls(r, g, b, fh, l, fs))
+            return hexs(hls(r, g, b, fh, l * 0.9, fs))  # a touch darker so light text holds up on menu highlights
         if 207 <= hh <= 225:
             stats["select"] += 1
             return hexs(hls(r, g, b, sh, 0.50 + (l - 0.29) * 0.6, ss))
@@ -165,11 +184,171 @@ def make_mapper(t):
     return map_hex, stats
 
 
+# ------------------------------------------------------------------ chamfered frames + gradients
+CHAMFER = 6          # frame width in px; also the size of the cut, so the cut fits the 9-slice exactly
+SVG_NS = "http://www.w3.org/2000/svg"
+XLINK = "http://www.w3.org/1999/xlink"
+SIDES = ("topleft", "topright", "bottomleft", "bottomright", "top", "bottom", "left", "right")
+REPLACED = re.compile(r"^(button|tbutton|lineedit|common)-(normal|focused|pressed|toggled)"
+                      r"(?:-(topleft|topright|bottomleft|bottomright|top|bottom|left|right))?$")
+
+
+def surfaces(t):
+    """Fill gradient (top, bottom) and border colour for every replaced widget family and state."""
+    P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
+
+    def m(a, b, k):
+        return hexs(mix(P[a], P[b], k))
+
+    button = {
+        "normal": dict(top=m("panel2", "line", .20), bottom=t["panel2"], border=t["line"]),
+        "focused": dict(top=m("panel2", "line", .38), bottom=m("panel2", "line", .14), border=t["accent"]),
+        "pressed": dict(top=t["accent"], bottom=m("accent", "accent_dim", .5), border=t["accent"]),
+        "toggled": dict(top=m("accent_dim", "panel2", .40), bottom=m("accent_dim", "panel2", .60), border=t["accent"]),
+    }
+    field = dict(top=t["view"], bottom=m("view", "panel2", .35))
+    return {
+        "button": button, "tbutton": button,
+        "lineedit": {"normal": dict(field, border=t["line"]), "focused": dict(field, border=t["focus"]),
+                     "pressed": dict(field, border=t["focus"]), "toggled": dict(field, border=t["focus"])},
+        "common": {"normal": dict(top=None, bottom=None, border=t["line"]),
+                   "focused": dict(top=None, bottom=None, border=t["focus"]),
+                   "pressed": dict(top=None, bottom=None, border=t["focus"]),
+                   "toggled": dict(top=None, bottom=None, border=t["focus"])},
+    }
+
+
+def _rect(x, y, w, h, fill):
+    return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}"/>'
+
+
+def _poly(points, fill):
+    return f'<polygon points="{" ".join(f"{px},{py}" for px, py in points)}" fill="{fill}"/>'
+
+
+def frame_pieces(fam, state, spec, x0, y0):
+    """The interior plus 8 frame pieces of one widget state, each as a group whose bounding box is
+    exactly its piece (a transparent rect guarantees that), with borders drawn as filled shapes
+    inside the box so Qt's scale-to-bounds rendering stays exact. Chamfer: top-left and bottom-right."""
+    c, L, d = CHAMFER, 20, 1.4142      # piece box, long side, diagonal border thickness
+    top, bot, bd = spec["top"], spec["bottom"], spec["border"]
+    grad = f"url(#gr-{fam}-{state})" if top else None
+    ft, fb = (top, bot) if top else (None, None)
+    pid = f"{fam}-{state}"
+
+    def piece(name, w, h, col, row, body):
+        ox, oy = x0 + col * 40, y0 + row * 40
+        shifted = body(ox, oy)
+        return (f'<g id="{pid}{name}"><rect x="{ox}" y="{oy}" width="{w}" height="{h}" fill="#000" fill-opacity="0"/>'
+                f'{shifted}</g>')
+
+    out = []
+    if top:
+        out.append(f'<linearGradient id="gr-{fam}-{state}" x1="0" y1="0" x2="0" y2="1">'
+                   f'<stop offset="0" stop-color="{top}"/><stop offset="1" stop-color="{bot}"/></linearGradient>')
+        out.append(f'<rect id="{pid}" x="{x0}" y="{y0 - 40}" width="{L}" height="{L}" fill="{grad}"/>')
+    else:
+        out.append(f'<rect id="{pid}" x="{x0}" y="{y0 - 40}" width="{L}" height="{L}" fill="#000" fill-opacity="0"/>')
+
+    def fillrect(x, y, w, h, colour):
+        return _rect(x, y, w, h, colour) if colour else ""
+
+    out.append(piece("-topleft", c, c, 0, 0, lambda x, y:
+                     (_poly([(x + c, y), (x + c, y + c), (x, y + c)], ft) if ft else "") +
+                     _poly([(x, y + c), (x + c, y), (x + c, y + d), (x + d, y + c)], bd)))
+    out.append(piece("-topright", c, c, 1, 0, lambda x, y:
+                     fillrect(x, y, c, c, ft) + _rect(x, y, c, 1, bd) + _rect(x + c - 1, y, 1, c, bd)))
+    out.append(piece("-bottomleft", c, c, 2, 0, lambda x, y:
+                     fillrect(x, y, c, c, fb) + _rect(x, y + c - 1, c, 1, bd) + _rect(x, y, 1, c, bd)))
+    out.append(piece("-bottomright", c, c, 3, 0, lambda x, y:
+                     (_poly([(x, y), (x + c, y), (x, y + c)], fb) if fb else "") +
+                     _poly([(x + c, y), (x, y + c), (x, y + c - d), (x + c - d, y)], bd)))
+    out.append(piece("-top", L, c, 0, 1, lambda x, y: fillrect(x, y, L, c, ft) + _rect(x, y, L, 1, bd)))
+    out.append(piece("-bottom", L, c, 1, 1, lambda x, y: fillrect(x, y, L, c, fb) + _rect(x, y + c - 1, L, 1, bd)))
+    out.append(piece("-left", c, L, 2, 1, lambda x, y: fillrect(x, y, c, L, grad) + _rect(x, y, 1, L, bd)))
+    out.append(piece("-right", c, L, 3, 1, lambda x, y: fillrect(x, y, c, L, grad) + _rect(x + c - 1, y, 1, L, bd)))
+    return out
+
+
+def chamfer_svg(svg_text, t):
+    """Replace KvFlat's button, tool button, line edit and frame elements with chamfered, gradient
+    ones under the same ids, and add a gradient window background. Fails loudly if any reference
+    inside the SVG is left dangling."""
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    q = lambda tag: f"{{{SVG_NS}}}{tag}"
+    href = f"{{{XLINK}}}href"
+
+    def dangling(r):
+        ids = {e.get("id") for e in r.iter() if e.get("id")}
+        refs = set()
+        for e in r.iter():
+            if e.get(href, "").startswith("#"):
+                refs.add(e.get(href)[1:])
+            refs.update(re.findall(r"url\(#([^)]+)\)", e.get("style", "") + " " + e.get("fill", "")))
+        return refs - ids
+
+    before = dangling(root)
+    removed = []
+    for e in list(root.iter()):
+        if e.get("id") and REPLACED.match(e.get("id")):
+            removed.append(e.get("id"))
+            if e.getparent() is not None:
+                e.getparent().remove(e)
+    combos = sorted({(m.group(1), m.group(2)) for m in map(REPLACED.match, removed)})
+    spec = surfaces(t)
+
+    new_ids, x0, y0 = [], 20, 1400
+    defs = root.find(q("defs"))
+    if defs is None:
+        defs = etree.SubElement(root, q("defs"))
+        root.insert(0, defs)
+    holder = etree.Element(q("g"))
+    for i, (fam, state) in enumerate(combos):
+        chunk = frame_pieces(fam, state, spec[fam][state], x0 + (i % 6) * 190, y0 + (i // 6) * 100)
+        xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(chunk)}</svg>'
+        for child in etree.fromstring(xml.encode()):
+            (defs if child.tag == q("linearGradient") else holder).append(child)
+    # Window: a 40x40 tile Kvantum stretches over the window (same trick KvCyan uses).
+    defs.append(etree.fromstring(
+        f'<linearGradient xmlns="{SVG_NS}" id="gr-window" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
+        f'</linearGradient>'))
+    holder.append(etree.fromstring(f'<rect xmlns="{SVG_NS}" id="window-normal" x="20" y="1300" width="40" '
+                                   f'height="40" fill="url(#gr-window)"/>'))
+    for child in list(holder):
+        root.append(child)
+    root.set("height", str(int(float(root.get("height", "1230"))) + 1000))
+
+    added = {e.get("id") for e in root.iter() if e.get("id")}
+    missing = [i for i in removed if i not in added]
+    left_over = dangling(root) - before
+    if missing or left_over:
+        raise SystemExit(f"chamfer_svg: {len(missing)} replaced ids not re-created {missing[:5]}, "
+                         f"{len(left_over)} new dangling refs {sorted(left_over)[:5]}")
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), len(removed), len(combos)
+
+
+def set_keys(cfg, section, keys):
+    """Set key=value lines inside one [section] of a kvconfig, adding any that are missing."""
+    m = re.search(rf"^\[{re.escape(section)}\]\n((?:[^\[\n][^\n]*\n)*)", cfg, re.M)
+    if not m:
+        raise SystemExit(f"kvconfig has no [{section}]")
+    body = m.group(1)
+    for k, v in keys.items():
+        if re.search(rf"^{re.escape(k)}=", body, re.M):
+            body = re.sub(rf"^{re.escape(k)}=.*$", f"{k}={v}", body, flags=re.M)
+        else:
+            body += f"{k}={v}\n"
+    return cfg[:m.start(1)] + body + cfg[m.end(1):]
+
+
 def kvantum(t, out_dir):
     name = "MassEffect" + t["name"]
     map_hex, stats = make_mapper(t)
     svg = open(KVFLAT + "KvFlat.svg", encoding="utf-8").read()
     svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
+    svg, n_removed, n_states = chamfer_svg(svg, t)
+    stats["chamfered"] = f"{n_removed} ids in {n_states} states"
     cfg = open(KVFLAT + "KvFlat.kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
@@ -189,6 +368,16 @@ def kvantum(t, out_dir):
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
     cfg = cfg.replace("author=Tsu Jan", "author=Tsu Jan (KvFlat), recoloured for Mass Effect HUD")
     cfg = cfg.replace("comment=A dark flat theme inspired by Breeze", f"comment={t['title']}: KvFlat recoloured")
+    # Chamfered frames need frame width == cut size; the window gets its gradient tile.
+    frame = {f"frame.{side}": CHAMFER for side in ("top", "bottom", "left", "right")}
+    for section in ("PanelButtonCommand", "GenericFrame"):
+        cfg = set_keys(cfg, section, frame)
+    cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
+    # Text on the strong fills: pressed buttons and selected list rows are accent-coloured (dark text);
+    # menu hover uses the focus family (light text, already set by the recolour).
+    cfg = set_keys(cfg, "PanelButtonCommand", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
+    cfg = set_keys(cfg, "PanelButtonTool", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
+    cfg = set_keys(cfg, "ItemView", {"text.press.color": t["on_accent"], "text.toggle.color": t["on_accent"]})
     d = os.path.join(out_dir, "Kvantum", name)
     os.makedirs(d, exist_ok=True)
     open(os.path.join(d, name + ".svg"), "w", encoding="utf-8").write(svg)
