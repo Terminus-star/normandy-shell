@@ -76,40 +76,55 @@ the Window, View and DecorationFocus colors those classes read, most of the reti
 free once that color scheme is active; the literal fallback hex in each file's own stylesheet is
 also updated, as a defensive fallback for before Plasma substitutes the live palette.
 
-The structural change is corner surgery on `widgets/panel-background.svg`, `widgets/tooltip.svg`
-and `dialogs/background.svg` — the three files verified byte-identical in their corner shapes.
-Each corner is one path of the form `M x0,y0 <2 straight legs> C <curve back to x0,y0> Z` (a
-quarter-circle cap); the generator parses that shape algebraically and replaces the curve with
-either a straight line back to the path's own start (top-left, bottom-right: a 45-degree
-chamfer, matching Kvantum and the HUD) or a straight line through the box's 4th corner (top-right,
-bottom-left: fully squared, no round and no cut). It raises immediately if any corner doesn't
-match that exact shape rather than guessing at a fix. The layout hints Plasma reads for the 9-slice
-margins and the blur-region mask (`hint-*`, `mask-*`) are untouched — confirmed byte-for-byte
-identical to stock Breeze. `widgets/translucentbackground.svg` uses a differently authored rounded
-shape and keeps it (retint and opacity only, no corner surgery — reshaping it would need the same
-verification and there was no safe way to preview a wrong guess).
+No chamfer here — the panel/popup corners keep Breeze's own rounding untouched. What changes on
+`widgets/panel-background.svg`, `widgets/tooltip.svg` and `dialogs/background.svg` (the three
+files verified byte-identical in their 9-slice structure) is a gradient fill plus a border, sized
+and coloured off the HUD's own clock bar art rather than guessed:
 
-Those four background files also get their fill opacity lowered (0.85 to about 0.47) so more of
-the desktop's blur shows behind them — see "Blur" below. `widgets/frame.svg`, `button.svg`,
-`lineedit.svg` and `listitem.svg` get the same color update but keep their exact shapes: they carry
-many more path variants for hover/focus/disabled states than the four background files, and
-reshaping them safely needs the same corner-by-corner check done here, which wasn't done.
+- **Gradient fill.** Every `class="ColorScheme-Background"` fill — center tile and all 4 edge
+  tiles and 4 corners, 9 references total — is redirected from a flat `currentColor` to a
+  `<linearGradient>` running top to bottom, using the exact same `win_top`/`win_bottom` tokens
+  already defined for the Kvantum window gradient, so the panel reads as the same surface as
+  Kvantum's windows rather than a different, unrelated fill. Base opacity is lowered from
+  Breeze's 0.85 to **0.65** — sampled directly from `assets/clock-background.png`'s interior fill
+  (measured alpha 166/255), not picked by eye.
+- **Border.** Each of the 4 edge pieces already carries Breeze's own thin (1-unit) highlight path
+  along its outward edge, currently classed the same as the base fill and so barely visible. The
+  generator widens that existing path (it does not add new geometry) to **3.5 units** — the clock
+  bar's own border stroke measured at 5 native px, converted through the HUD's real render scale
+  (`BAR_HEIGHT=90` from a 122 px asset, ×0.738) — and reclasses it to `ColorScheme-ViewFocus` at
+  **opacity 0.88**, matching the clock bar's measured border alpha (217/255). Because none of
+  these three files' own stylesheets previously used that class (only `lineedit.svg`/`listitem.svg`
+  do, and only in their own files), the generator also adds a
+  `.ColorScheme-ViewFocus { color:...; }` rule to each file's stylesheet block — found missing
+  during verification (the border rendered black without it, since `fill:currentColor` with no
+  matching class rule falls back to the SVG default of black, in both `rsvg-convert` and, by the
+  same CSS mechanism, in Plasma's own runtime substitution).
 
-Verified: the corner-transform math checked algebraically for all 4 corners of `panel-background`
-against the original Breeze paths, then rendered in isolation (`rsvg-convert`) to confirm the shape
-is actually right, not just algebraically plausible — a chamfered triangle at top-left/bottom-right,
-a full square at top-right/bottom-left. The full assembled SVG canvas was also rendered and
-compared to stock Breeze's own render to confirm nothing outside the touched corners moved (the
-sprite-sheet's own reference markers and annotation text are identical in both, confirming they're
-present in stock Breeze already and not something this script introduced). Applied live once
-(`plasma-apply-desktoptheme`), the panel picked up the new theme's colors, and was reverted to
-`default` immediately after. The chamfer itself was not confirmed live: this session's bottom panel
-spans the full screen width, which hides the panel's own end caps entirely (stock Breeze's rounded
-corners are invisible there too, for the same reason) — a floating/shorter panel, or any popup that
-uses `dialogs/background` or `tooltip` (the app launcher, notifications, tooltips), would show it.
-That check was not completed in this pass: reaching a popup that shows all 4 corners on this
-machine needed revealing windows on the live desktop, and doing that risked exposing whatever
-else was on screen, so it was stopped short deliberately rather than pushed through.
+The layout hints Plasma reads for the 9-slice margins and the blur-region mask (`hint-*`,
+`mask-*`) are untouched — confirmed byte-for-byte identical to stock Breeze, and the corner shapes
+are confirmed unchanged from stock Breeze too (only their fill was redirected to the gradient).
+`widgets/translucentbackground.svg` gets the same opacity drop but no border or gradient (it has
+no matching edge-highlight paths to reuse, and inventing new geometry there wasn't judged worth
+the added risk for a rarely-visible surface). `widgets/frame.svg`, `button.svg`, `lineedit.svg`
+and `listitem.svg` get the retint only, no border or gradient — they carry many more path variants
+for hover/focus/disabled states, and finding a reusable edge-highlight path in each would need the
+same per-file check done here, which wasn't done.
+
+Verified mechanically: XML validity, exactly 9 gradient references per file, exactly 4 border
+paths at `ColorScheme-ViewFocus`/opacity 0.88, zero leftover `opacity:0.85`, `mask-*`/`hint-*`
+byte-identical to stock Breeze, and corner shapes byte-identical to stock Breeze (chamfer
+correctly absent). Then rendered: the isolated `top` edge piece (fill rect + border path, with
+the file's own retinted stylesheet) in `rsvg-convert`, confirming the border resolves to each
+theme's accent colour rather than black, and that the rendered RGB matches the alpha-composite
+math (accent colour blended at 0.88 over the render background) to within antialiasing rounding
+for both Citadel and Omega. The full assembled canvas was **not** used for this check — these
+files' root SVG is itself a full author-time preview at a fixed pixel size containing every piece
+plus Plasma's own invisible layout markers (`hint-*`) in one flat document, and a generic renderer
+draws those markers as if they were visible content; only per-piece isolation renders reliably.
+Not applied live in this pass, per the standing constraint against broad live-desktop screenshots
+established earlier in this project after an incident risked exposing private on-screen content —
+see "Not done yet".
 
 ## Blur
 
@@ -129,6 +144,21 @@ this project, by toggling the panel's own background hint between `DefaultBackgr
 setting involved. Panel Colorizer's own `blurBehind` option is a separate, unrelated switch (it
 only matters if Colorizer draws its own custom-shaped background instead of the native one) and
 doesn't need to be touched for this.
+
+The panel's own tint level — separate from both the Plasma Style's SVG opacity and KWin's blur
+tuning — is set by Panel Colorizer's `nativePanel.background.opacity`, which multiplies whatever
+the active desktoptheme draws. `~/.config/panel-colorizer/presets/ME-Panel-Glass/settings.json`
+(applied for a visible, non-maximized window — the "Glass" state) had this at `0`, which is full
+transparency and masks the Plasma Style's own tint entirely regardless of what the SVG says; it's
+now `0.65`, matching this theme's own `BASE_FILL_OPACITY` so the panel reads at the same
+translucency as the clock bar and the other HUD widgets while blur still shows through. The
+`ME-Panel-Opaque` (fullscreen/maximized) and `ME-Panel-Clear` (blank desktop, fully transparent)
+presets are untouched. `kwin-effects-better-blur-dx`'s own sliders (`BlurStrength`, `Contrast`,
+`Brightness`, `Saturation`, ...) were deliberately left alone: they're real keys (recovered from
+the compiled config binary via `strings`, since it ships no `.kcfg`), but neither their kwinrc
+group name nor their safe default/range is confirmed, and the effect is already active and already
+approved at its own built-in defaults — panel opacity is the correct, already-documented lever for
+"readable but translucent," not an unconfirmed blur-strength guess.
 
 ## Icons: YAMIS Citadel and YAMIS Omega
 
@@ -165,10 +195,10 @@ licences), but that is not done.
 
 - **Still KvFlat's shapes:** tabs, menus, tooltips, group boxes, scrollbars, sliders, check and radio
   boxes, list rows. They are recoloured but not chamfered or gradient-filled.
-- **Still Breeze's shapes, in the Plasma Style:** `frame.svg`, `button.svg`, `lineedit.svg`,
-  `listitem.svg`, and `translucentbackground.svg`'s own rounded corners (see above).
-- **Not confirmed live:** the Plasma Style's chamfer, on any surface where it would actually be
-  visible (see above).
+- **Still flat, in the Plasma Style:** `frame.svg`, `button.svg`, `lineedit.svg`, `listitem.svg`,
+  and `translucentbackground.svg` — retinted only, no gradient or border (see above).
+- **Not confirmed live:** the Plasma Style's gradient and border were verified by isolated
+  per-piece render and pixel math (see above), not by applying the theme on the live desktop.
 - **Window decorations**, **GTK apps**.
 - A Look-and-Feel package that bundles all of it (color scheme, cursor, wallpaper) so one click
   applies everything. Kvantum's theme still has to be set with `kvantummanager`.
