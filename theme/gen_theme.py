@@ -373,20 +373,17 @@ def kvantum(t, out_dir):
     # Kvantum stretches each SVG piece to whatever frame.* declares (confirmed against its own
     # rendering.cpp: renderElement() always scales to the passed bounds, regardless of the piece's
     # own native SVG size) - frame.* does not need to match CHAMFER (the SVG cut size) at all.
-    # The ORIGINAL chamfering commit (before this bump existed) already forced frame.top/bottom to
-    # CHAMFER=6 uniformly on both PanelButtonCommand (KvFlat stock: 3) and GenericFrame (KvFlat
-    # stock: 4) "so the cut fits the 9-slice exactly" - doubling PanelButtonCommand's own vertical
-    # frame long before today's work touched anything. That's the actual source of the oversized
-    # combo/spin box height reported live (frame.top/bottom stayed pinned at CHAMFER through an
-    # earlier, incomplete revert here) - not something bumping this constant introduced. Since
-    # frame.* and CHAMFER are independent (per above), top/bottom is fully decoupled from CHAMFER
-    # now and goes back to each section's own genuine KvFlat stock number. Only frame.left/right and
-    # text.margin.left/right get the extra inset - that horizontal side is the one that was too
-    # tight to begin with.
+    # frame.top/bottom has been CHAMFER=6 uniformly on both PanelButtonCommand and GenericFrame
+    # since the original chamfering commit ("so the cut fits the 9-slice exactly"). Tried dropping
+    # it to each section's own pre-chamfer KvFlat stock (3 / 4) to fix reported oversized combo/spin
+    # box height - live check said that reads worse, not better, so it stays at CHAMFER. Only
+    # frame.left/right and text.margin.left/right get the extra inset - that horizontal side is
+    # the one that was actually too tight.
     FRAME_BUMP = 2
     lr = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("left", "right")}
-    cfg = set_keys(cfg, "PanelButtonCommand", {**lr, "frame.top": 3, "frame.bottom": 3})
-    cfg = set_keys(cfg, "GenericFrame", {**lr, "frame.top": 4, "frame.bottom": 4})
+    tb = {f"frame.{side}": CHAMFER for side in ("top", "bottom")}
+    for section in ("PanelButtonCommand", "GenericFrame"):
+        cfg = set_keys(cfg, section, {**lr, **tb})
     # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
     # inherit too, since none of them override it themselves. Left/right only, per above.
     cfg = set_keys(cfg, "PanelButtonCommand",
