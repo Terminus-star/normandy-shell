@@ -373,23 +373,28 @@ def kvantum(t, out_dir):
     # Kvantum stretches each SVG piece to whatever frame.* declares (confirmed against its own
     # rendering.cpp: renderElement() always scales to the passed bounds, regardless of the piece's
     # own native SVG size) - the declared frame width does not need to match CHAMFER (the SVG cut
-    # size) at all. KvFlat's own stock frame/text.margin values (3, 3, 2) read as noticeably tight
-    # next to Breeze, so every family gets FRAME_BUMP extra px of inset on top of KvFlat's own
-    # numbers - not tied to CHAMFER, which stays the SVG corner-cut geometry only.
+    # size) at all. frame.top/bottom has stayed at CHAMFER on all sides since chamfering was
+    # introduced (unrelated to this bump) and must stay that way: bumping it grows the *box height*
+    # for combo/spin fields (confirmed live - text stayed pinned top-left, the extra space just
+    # became dead air below it), not the text's horizontal position, which is what was actually
+    # too tight. So only frame.left/right and text.margin.left/right get the extra inset; top/bottom
+    # keep their original values everywhere.
     FRAME_BUMP = 2
-    frame = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("top", "bottom", "left", "right")}
+    lr = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("left", "right")}
+    tb = {f"frame.{side}": CHAMFER for side in ("top", "bottom")}
     for section in ("PanelButtonCommand", "GenericFrame"):
-        cfg = set_keys(cfg, section, frame)
+        cfg = set_keys(cfg, section, {**lr, **tb})
     # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
-    # inherit too, since none of them override it themselves.
+    # inherit too, since none of them override it themselves. Left/right only, per above.
     cfg = set_keys(cfg, "PanelButtonCommand",
-                    {f"text.margin.{side}": 3 + FRAME_BUMP for side in ("top", "bottom", "left", "right")})
+                    {"text.margin.left": 3 + FRAME_BUMP, "text.margin.right": 3 + FRAME_BUMP})
     # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3), so PanelButtonCommand's bump
-    # above doesn't reach it - bump it directly too.
+    # above doesn't reach it - bump left/right directly too, top/bottom stay at KvFlat's own 3.
     cfg = set_keys(cfg, "IndicatorSpinBox",
-                    {f"frame.{side}": 3 + FRAME_BUMP for side in ("top", "bottom", "left", "right")})
-    # LineEdit declares its own explicit text.margin.left/right (KvFlat: 2), separate from
-    # PanelButtonCommand's.
+                    {"frame.left": 3 + FRAME_BUMP, "frame.right": 3 + FRAME_BUMP,
+                     "frame.top": 3, "frame.bottom": 3})
+    # LineEdit declares its own explicit text.margin.left/right (KvFlat: 2) and has no top/bottom
+    # variant to worry about.
     cfg = set_keys(cfg, "LineEdit", {"text.margin.left": 2 + FRAME_BUMP, "text.margin.right": 2 + FRAME_BUMP})
     cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
     # Text on the strong fills: pressed buttons and selected list rows are accent-coloured (dark text);
