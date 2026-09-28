@@ -52,11 +52,39 @@ not stored in this repo (KvFlat is GPL, by Tsu Jan; the result is derived from i
    and rebuilt under the same ids, with the top-left and bottom-right corners cut (the shape of the
    panels in the Shell Draft) and a subtle top-to-bottom gradient fill. The window background is a
    gradient tile Kvantum stretches over each window. The generator fails if any reference inside
-   the SVG is left dangling. The cut is 6 px and equals the frame width (`CHAMFER`), which is what
-   lets it fit Kvantum's nine-piece frame scheme.
+   the SVG is left dangling. The cut is 6 px (`CHAMFER`).
+
+The kvconfig's declared `frame.*` width doesn't have to match `CHAMFER`: Kvantum always stretches a
+piece's SVG art to whatever `frame.*` says (confirmed against its own `rendering.cpp` — `renderElement()`
+scales to the passed bounds regardless of the piece's native size), so the two are independent knobs.
+KvFlat's own stock numbers (`frame=3`, `text.margin=2–3`) read noticeably tighter than Breeze once you're
+using this theme day to day, so every family — buttons, line edits, `IndicatorSpinBox` (the one that
+actually governs spin-box/numeric fields, not `LineEdit`) — gets +2 px of inset on top of its own
+KvFlat baseline. Verified against KvFlat's own kvconfig line by line (not assumed): `PanelButtonCommand`
+`frame` 3→8 (6 chamfer baseline + 2), its `text.margin` 3→5; `IndicatorSpinBox`'s own explicit `frame`
+3→5 (it doesn't inherit `PanelButtonCommand`'s, so the bump has to be set there too); `LineEdit`'s own
+`text.margin` 2→4. `PanelButtonTool` and every other untouched section confirmed byte-identical before
+and after.
 
 The generator also checks contrast at both ends of every gradient and for text on every state it
 rebuilt (62 checks across the two themes, all pass), and rejects the build below 4.5:1.
+
+### `apply-global-theme.sh`
+
+```
+theme/apply-global-theme.sh ME-Citadel|YoRHaOS
+```
+
+KDE's own `lookandfeeltool -a <theme>` only propagates a fixed list of component types from a Global
+Theme's `contents/defaults` (colour scheme, icons, cursor, splash, widget style, window decoration) —
+confirmed empirically: after `lookandfeeltool -a YoRHaOS`, `LookAndFeelPackage` switches in `kdeglobals`
+but `font=` and Panel Colorizer's deeply-nested `presetAutoloading` (governing whether the blank-desktop
+panel state is transparent or opaque) both stay untouched, even though both are declared in the theme's
+own `contents/defaults`. This script does what `lookandfeeltool` doesn't: writes the font keys via
+`kwriteconfig6` and the Panel Colorizer preset via Plasma scripting, in addition to calling
+`lookandfeeltool -a` for everything it does handle correctly. Use it instead of System Settings'
+Global Theme page to switch between the two themes with fonts and panel transparency actually
+following along.
 
 ## Plasma Style: panel, popups, tooltips and dialogs
 

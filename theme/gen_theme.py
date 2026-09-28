@@ -370,10 +370,27 @@ def kvantum(t, out_dir):
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
     cfg = cfg.replace("author=Tsu Jan", "author=Tsu Jan (KvFlat), recoloured for Mass Effect HUD")
     cfg = cfg.replace("comment=A dark flat theme inspired by Breeze", f"comment={t['title']}: KvFlat recoloured")
-    # Chamfered frames need frame width == cut size; the window gets its gradient tile.
-    frame = {f"frame.{side}": CHAMFER for side in ("top", "bottom", "left", "right")}
+    # Kvantum stretches each SVG piece to whatever frame.* declares (confirmed against its own
+    # rendering.cpp: renderElement() always scales to the passed bounds, regardless of the piece's
+    # own native SVG size) - the declared frame width does not need to match CHAMFER (the SVG cut
+    # size) at all. KvFlat's own stock frame/text.margin values (3, 3, 2) read as noticeably tight
+    # next to Breeze, so every family gets FRAME_BUMP extra px of inset on top of KvFlat's own
+    # numbers - not tied to CHAMFER, which stays the SVG corner-cut geometry only.
+    FRAME_BUMP = 2
+    frame = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("top", "bottom", "left", "right")}
     for section in ("PanelButtonCommand", "GenericFrame"):
         cfg = set_keys(cfg, section, frame)
+    # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
+    # inherit too, since none of them override it themselves.
+    cfg = set_keys(cfg, "PanelButtonCommand",
+                    {f"text.margin.{side}": 3 + FRAME_BUMP for side in ("top", "bottom", "left", "right")})
+    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3), so PanelButtonCommand's bump
+    # above doesn't reach it - bump it directly too.
+    cfg = set_keys(cfg, "IndicatorSpinBox",
+                    {f"frame.{side}": 3 + FRAME_BUMP for side in ("top", "bottom", "left", "right")})
+    # LineEdit declares its own explicit text.margin.left/right (KvFlat: 2), separate from
+    # PanelButtonCommand's.
+    cfg = set_keys(cfg, "LineEdit", {"text.margin.left": 2 + FRAME_BUMP, "text.margin.right": 2 + FRAME_BUMP})
     cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
     # Text on the strong fills: pressed buttons and selected list rows are accent-coloured (dark text);
     # menu hover uses the focus family (light text, already set by the recolour).
