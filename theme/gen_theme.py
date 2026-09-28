@@ -372,24 +372,28 @@ def kvantum(t, out_dir):
     cfg = cfg.replace("comment=A dark flat theme inspired by Breeze", f"comment={t['title']}: KvFlat recoloured")
     # Kvantum stretches each SVG piece to whatever frame.* declares (confirmed against its own
     # rendering.cpp: renderElement() always scales to the passed bounds, regardless of the piece's
-    # own native SVG size) - the declared frame width does not need to match CHAMFER (the SVG cut
-    # size) at all. frame.top/bottom has stayed at CHAMFER on all sides since chamfering was
-    # introduced (unrelated to this bump) and must stay that way: bumping it grows the *box height*
-    # for combo/spin fields (confirmed live - text stayed pinned top-left, the extra space just
-    # became dead air below it), not the text's horizontal position, which is what was actually
-    # too tight. So only frame.left/right and text.margin.left/right get the extra inset; top/bottom
-    # keep their original values everywhere.
+    # own native SVG size) - frame.* does not need to match CHAMFER (the SVG cut size) at all.
+    # The ORIGINAL chamfering commit (before this bump existed) already forced frame.top/bottom to
+    # CHAMFER=6 uniformly on both PanelButtonCommand (KvFlat stock: 3) and GenericFrame (KvFlat
+    # stock: 4) "so the cut fits the 9-slice exactly" - doubling PanelButtonCommand's own vertical
+    # frame long before today's work touched anything. That's the actual source of the oversized
+    # combo/spin box height reported live (frame.top/bottom stayed pinned at CHAMFER through an
+    # earlier, incomplete revert here) - not something bumping this constant introduced. Since
+    # frame.* and CHAMFER are independent (per above), top/bottom is fully decoupled from CHAMFER
+    # now and goes back to each section's own genuine KvFlat stock number. Only frame.left/right and
+    # text.margin.left/right get the extra inset - that horizontal side is the one that was too
+    # tight to begin with.
     FRAME_BUMP = 2
     lr = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("left", "right")}
-    tb = {f"frame.{side}": CHAMFER for side in ("top", "bottom")}
-    for section in ("PanelButtonCommand", "GenericFrame"):
-        cfg = set_keys(cfg, section, {**lr, **tb})
+    cfg = set_keys(cfg, "PanelButtonCommand", {**lr, "frame.top": 3, "frame.bottom": 3})
+    cfg = set_keys(cfg, "GenericFrame", {**lr, "frame.top": 4, "frame.bottom": 4})
     # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
     # inherit too, since none of them override it themselves. Left/right only, per above.
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {"text.margin.left": 3 + FRAME_BUMP, "text.margin.right": 3 + FRAME_BUMP})
-    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3), so PanelButtonCommand's bump
-    # above doesn't reach it - bump left/right directly too, top/bottom stay at KvFlat's own 3.
+    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3, untouched by the CHAMFER bug
+    # above since it never inherited PanelButtonCommand's frame.* to begin with) - bump left/right
+    # directly too, top/bottom stay at KvFlat's own 3.
     cfg = set_keys(cfg, "IndicatorSpinBox",
                     {"frame.left": 3 + FRAME_BUMP, "frame.right": 3 + FRAME_BUMP,
                      "frame.top": 3, "frame.bottom": 3})
