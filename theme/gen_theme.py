@@ -370,30 +370,34 @@ def kvantum(t, out_dir):
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
     cfg = cfg.replace("author=Tsu Jan", "author=Tsu Jan (KvFlat), recoloured for Mass Effect HUD")
     cfg = cfg.replace("comment=A dark flat theme inspired by Breeze", f"comment={t['title']}: KvFlat recoloured")
-    # Kvantum stretches each SVG piece to whatever frame.* declares (confirmed against its own
-    # rendering.cpp: renderElement() always scales to the passed bounds, regardless of the piece's
-    # own native SVG size) - frame.* does not need to match CHAMFER (the SVG cut size) at all.
-    # frame.top/bottom has been CHAMFER=6 uniformly on both PanelButtonCommand and GenericFrame
-    # since the original chamfering commit ("so the cut fits the 9-slice exactly"). Tried dropping
-    # it to each section's own pre-chamfer KvFlat stock (3 / 4) to fix reported oversized combo/spin
-    # box height - live check said that reads worse, not better, so it stays at CHAMFER. Only
-    # frame.left/right and text.margin.left/right get the extra inset - that horizontal side is
-    # the one that was actually too tight.
+    # Root cause of the regression (confirmed by resetting Kvantum to a clean install and testing
+    # against it): frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered
+    # corner to render as a clean, undistorted 45-degree cut. Kvantum stretches that corner's SVG
+    # piece independently per axis to whatever each side's frame.* declares (confirmed against its
+    # own rendering.cpp) - any asymmetry between the declared sides warps the angle instead of just
+    # resizing it uniformly. The previous version of this bump gave PanelButtonCommand/GenericFrame
+    # frame.left/right = CHAMFER+2 while frame.top/bottom stayed at CHAMFER, and IndicatorSpinBox
+    # frame.left/right = 5 while frame.top/bottom stayed at KvFlat's own 3 - asymmetric on both
+    # sections, distorting every chamfered corner on every button, combo box and spin box in the
+    # theme. It also used CHAMFER=6 for PanelButtonCommand/GenericFrame's frame.top/bottom instead
+    # of KvFlat's own stock 3/4, inflating combo/spin box height beyond what their content needs.
+    #
+    # Fix: frame.* goes back to being perfectly uniform on all four sides, at each section's own
+    # true KvFlat stock number (not CHAMFER) - undistorted corners, correct height, identical to
+    # how stock KvFlat itself sizes these widgets. The extra inset that was actually wanted lives
+    # entirely in text.margin.left/right instead: text position has no corner geometry to distort,
+    # so it can safely differ from top/bottom without any of the above risk.
     FRAME_BUMP = 2
-    lr = {f"frame.{side}": CHAMFER + FRAME_BUMP for side in ("left", "right")}
-    tb = {f"frame.{side}": CHAMFER for side in ("top", "bottom")}
-    for section in ("PanelButtonCommand", "GenericFrame"):
-        cfg = set_keys(cfg, section, {**lr, **tb})
+    cfg = set_keys(cfg, "PanelButtonCommand", {f"frame.{side}": 3 for side in ("top", "bottom", "left", "right")})
+    cfg = set_keys(cfg, "GenericFrame", {f"frame.{side}": 4 for side in ("top", "bottom", "left", "right")})
     # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
-    # inherit too, since none of them override it themselves. Left/right only, per above.
+    # inherit too, since none of them override it themselves. Left/right only - top/bottom stay at
+    # KvFlat's own 3, matching the correct (undistorted-height) frame above.
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {"text.margin.left": 3 + FRAME_BUMP, "text.margin.right": 3 + FRAME_BUMP})
-    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3, untouched by the CHAMFER bug
-    # above since it never inherited PanelButtonCommand's frame.* to begin with) - bump left/right
-    # directly too, top/bottom stay at KvFlat's own 3.
-    cfg = set_keys(cfg, "IndicatorSpinBox",
-                    {"frame.left": 3 + FRAME_BUMP, "frame.right": 3 + FRAME_BUMP,
-                     "frame.top": 3, "frame.bottom": 3})
+    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3, uniform already) - leave it
+    # exactly at KvFlat's own stock, uniform on all four sides.
+    cfg = set_keys(cfg, "IndicatorSpinBox", {f"frame.{side}": 3 for side in ("top", "bottom", "left", "right")})
     # LineEdit declares its own explicit text.margin.left/right (KvFlat: 2) and has no top/bottom
     # variant to worry about.
     cfg = set_keys(cfg, "LineEdit", {"text.margin.left": 2 + FRAME_BUMP, "text.margin.right": 2 + FRAME_BUMP})
