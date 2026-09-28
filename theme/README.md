@@ -185,6 +185,35 @@ result is the same. 7 icons already had a dangling clip-path reference in YAMIS 
 Select **YAMIS Citadel** or **YAMIS Omega** in System Settings > Icons. They are for dark
 surfaces.
 
+### App icons YAMIS doesn't cover: `theme/icon-additions/`
+
+A few apps used on this machine (MATLAB, Euro Office Lite, Cloudflare One Client) had no YAMIS icon
+at all, so their desktop entries fell back to their raw multi-colour brand icons instead of YAMIS's
+flat style. `theme/icon-additions/apps/scalable/` holds hand-built replacements, redrawn (not
+auto-traced) in YAMIS's own flat `currentColor` convention:
+
+- `matlab.svg` — MATLAB's flame mark, from the Papirus icon theme, background tile removed and the
+  mark rescaled to fill the canvas (measured via alpha-bbox at high-res render, not hand-parsed from
+  the curve data — matched against the ~8% margin convention measured across a dozen real YAMIS
+  icons).
+- `euro-office-lite.svg` — Euro Office Lite's "EO" mark, measured directly from hicolor's raster
+  icon: exact vertex/circle coordinates recovered via connected-component labelling and convex-hull
+  simplification of the actual PNG pixels, not eyeballed. Background tile removed, mark rescaled.
+- `zero-trust-orange.svg` — Cloudflare One Client. Upstream YAMIS gained its own icon for this after
+  the installed copy here predates it, so this is upstream's own file, used verbatim.
+
+`gen_icons.py`'s `build()` walks this directory as a second source after the installed YAMIS copy,
+so `YAMIS-Citadel`/`YAMIS-Omega` gradient-colour these the same as everything else (verified: they
+show up in the `converted` count, not `untouched`). They're also installed as a separate small
+`YAMIS-MassEffect-Apps` theme that does `Inherits=YAMIS` in its `index.theme` instead of copying it
+— select it for the stock YAMIS look everywhere else, plus these icons, still tracking the live KDE
+colour scheme like the rest of YAMIS (`build_additions_theme()`).
+
+Three of these (not Cloudflare, already covered) were prepared as a real contribution back to
+upstream YAMIS on Bitbucket — a fork-and-PR from this environment turned out to need the user's own
+Bitbucket credentials (SSH push works for git operations; opening a PR needs the account itself), so
+that's tracked outside this repo, not as a file here.
+
 **Limit that matters:** YAMIS only contains about 38 action icons and inherits the rest from
 `Papirus-Dark`, `breeze-dark` and others. Icons that come from those (toolbar glyphs such as
 go-previous, document-save, the tick in a Yes button) stay flat. They use the same `currentColor`

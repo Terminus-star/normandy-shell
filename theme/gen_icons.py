@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Fork the installed YAMIS icon theme into gradient-based Citadel and Omega variants.
 
-    gen_icons.py <out-dir>            write <out-dir>/YAMIS-Citadel and <out-dir>/YAMIS-Omega
+    gen_icons.py <out-dir>            write <out-dir>/YAMIS-Citadel, YAMIS-Omega, YAMIS-MassEffect-Apps
     gen_icons.py <out-dir> --install  also copy them into ~/.local/share/icons (nothing is activated)
 
 YAMIS (yet-another-monochrome-icon-set, by Dirn) is GPL-3.0, so this is read from the installed copy
 at generation time and the result is never stored in this repo. The forks keep its LICENSE, Authors
 and changelog and add a NOTICE describing the change.
+
+icon-additions/ (in this repo) holds a few app icons YAMIS doesn't cover, redrawn by hand in its own
+flat currentColor style (see build_additions_theme()'s own NOTICE text for exactly which ones and
+how each was measured). build() walks it as a second source after SRC, so every generated variant
+(Citadel, Omega) picks them up and gradient-colours them like everything else. They're also shipped
+plain, as their own small YAMIS-MassEffect-Apps theme that Inherits=YAMIS instead of copying it, so
+selecting it gives the stock YAMIS look plus these icons, still tracking the live colour scheme.
 
 How the recolour works. YAMIS icons are one flat colour: every shape is filled/stroked with
 `currentColor`, which KDE swaps for the scheme's text colour. Here every such fill and stroke is
@@ -32,6 +39,7 @@ from lxml import etree
 from gen_theme import THEMES, contrast, hexs, mix, rgb, surfaces
 
 SRC = os.path.expanduser("~/.local/share/icons/YAMIS")
+ADDITIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon-additions")
 SVG = "http://www.w3.org/2000/svg"
 q = lambda tag: f"{{{SVG}}}{tag}"
 MARK = "NOTICE-MassEffect.md"
@@ -261,6 +269,26 @@ def build(name, pal, out_dir):
             else:
                 shutil.copyfile(src, dst)
                 totals["other files"] += 1
+    totals["additions"] = 0
+    for dp, dn, fn in os.walk(ADDITIONS):
+        rel = os.path.relpath(dp, ADDITIONS)
+        out = os.path.normpath(os.path.join(dest, rel))
+        os.makedirs(out, exist_ok=True)
+        for f in fn:
+            if not f.endswith(".svg"):
+                continue
+            src, dst = os.path.join(dp, f), os.path.join(out, f)
+            totals["svg"] += 1
+            totals["additions"] += 1
+            new, st = transform_icon(open(src, "rb").read(), pal)
+            if new is None:
+                raise SystemExit(f"{src}: not recognized as a currentColor icon (transform_icon "
+                                  "returned None) - this overlay file must use currentColor, not "
+                                  "explicit colours, or it will be skipped by every themed variant")
+            open(dst, "wb").write(new)
+            totals["converted"] += 1
+            totals["gradient shapes"] += st["gradient"]
+            totals["solid fallback shapes"] += st["solid"]
     with open(os.path.join(dest, MARK), "w", encoding="utf-8") as fh:
         fh.write(f"# {name}\n\nModified fork of **YAMIS** (yet-another-monochrome-icon-set) by Dirn, "
                  "https://bitbucket.org/dirn-typo/yet-another-monochrome-icon-set, licensed GPL-3.0 "
@@ -273,11 +301,71 @@ def build(name, pal, out_dir):
     return dest, totals
 
 
+ADDITIONS_NAME = "YAMIS-MassEffect-Apps"
+
+
+def build_additions_theme(out_dir):
+    """A small theme that Inherits=YAMIS and adds nothing but the icon-additions/ overlay, left as
+    plain currentColor (no gradient) so it tracks the active KDE colour scheme exactly like the rest
+    of YAMIS does. This is the "same dynamic colour as other YAMIS icons" deliverable: select it in
+    System Settings and every app YAMIS already covers looks unchanged, plus these few extra apps."""
+    dest = os.path.join(out_dir, ADDITIONS_NAME)
+    if os.path.exists(dest):
+        shutil.rmtree(dest)
+    n = 0
+    for dp, dn, fn in os.walk(ADDITIONS):
+        rel = os.path.relpath(dp, ADDITIONS)
+        out = os.path.normpath(os.path.join(dest, rel))
+        os.makedirs(out, exist_ok=True)
+        for f in fn:
+            if f.endswith(".svg"):
+                shutil.copyfile(os.path.join(dp, f), os.path.join(out, f))
+                n += 1
+    with open(os.path.join(dest, "index.theme"), "w", encoding="utf-8") as fh:
+        fh.write(
+            "[Icon Theme]\n"
+            "Name=YAMIS Mass Effect Apps\n"
+            "Inherits=YAMIS\n"
+            "Comment=YAMIS plus a few extra app icons (see NOTICE-MassEffect.md), unchanged colour\n\n"
+            "FollowsColorScheme=true\n"
+            "KDE-Extensions=.svg\n\n"
+            "Directories=apps/scalable\n\n"
+            "[apps/scalable]\n"
+            "Size=128\n"
+            "Context=Applications\n"
+            "Type=Scalable\n"
+            "MinSize=25\n"
+            "MaxSize=512\n"
+        )
+    with open(os.path.join(dest, MARK), "w", encoding="utf-8") as fh:
+        fh.write(
+            f"# {ADDITIONS_NAME}\n\n"
+            "Not a fork: an icon theme that `Inherits=YAMIS` (see index.theme) and adds nothing but "
+            "the app icons listed below, generated by `theme/gen_icons.py` in the mass-effect-hud "
+            "project. Everything else is drawn straight from the installed YAMIS "
+            "(yet-another-monochrome-icon-set by Dirn, GPL-3.0), unmodified, via icon-theme "
+            "inheritance - this package carries no copy of it.\n\n"
+            "Added, redrawn in YAMIS's own flat `currentColor` style so they track the active KDE "
+            "colour scheme exactly like every other YAMIS icon:\n"
+            "- `matlab.svg` - MATLAB's flame mark, from the Papirus icon theme's `matlab.svg`, with "
+            "its orange background tile removed and the mark itself scaled to fill the canvas.\n"
+            "- `euro-office-lite.svg` - Euro Office Lite's \"EO\" mark, measured directly from "
+            "hicolor's `euro-office-lite.png` (exact vertex/circle coordinates, not auto-traced), "
+            "background tile removed, mark scaled to fill the canvas.\n"
+            "- `zero-trust-orange.svg` - Cloudflare One Client's cloud mark. Upstream YAMIS gained its "
+            "own version of this icon after the copy this project forked from was installed, so this "
+            "is that upstream file verbatim (already flat `ColorScheme-Text`, already full-bleed), "
+            "not a redraw of this project's own.\n"
+        )
+    return dest, n
+
+
 def main():
     if not os.path.isdir(SRC):
         raise SystemExit(f"{SRC} not found: install YAMIS first")
     out = sys.argv[1]
     failed = False
+    installs = []
     for key, pal in THEMES.items():
         name = f"YAMIS-{pal['name']}"
         dest, totals = build(name, pal, out)
@@ -286,14 +374,22 @@ def main():
             if ratio < need:
                 failed = True
                 print(f"   LOW {ratio:4.2f}:1 (need {need})  {label}")
-        if "--install" in sys.argv:
-            home = os.path.expanduser("~/.local/share/icons")
+        installs.append(name)
+
+    add_dest, add_n = build_additions_theme(out)
+    print(f"{ADDITIONS_NAME}: {add_n} svg (inherits the rest from YAMIS)")
+    installs.append(ADDITIONS_NAME)
+
+    if "--install" in sys.argv:
+        home = os.path.expanduser("~/.local/share/icons")
+        for name in installs:
+            src_dir = os.path.join(out, name)
             target = os.path.join(home, name)
             if os.path.exists(target) and not os.path.exists(os.path.join(target, MARK)):
                 raise SystemExit(f"{target} exists and is not one of these forks: not overwriting")
             if os.path.exists(target):
                 shutil.rmtree(target)
-            shutil.copytree(dest, target, symlinks=True)
+            shutil.copytree(src_dir, target, symlinks=True)
             print(f"   installed -> {target} (nothing activated)")
     sys.exit(1 if failed else 0)
 
