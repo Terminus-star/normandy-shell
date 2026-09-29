@@ -89,14 +89,41 @@ The separate horizontal-only inset some fields wanted lives entirely in `text.ma
 instead (`PanelButtonCommand` 3→5, `LineEdit` 2→4) — text position has no corner geometry to distort,
 so it's free to differ from `top`/`bottom` without any of the above risk.
 
-**Known, unfixable-from-here limitation:** genuinely editable, fixed-width fields (`minimumWidth() ==
-maximumWidth()`, true of most spin-box numeric entries) hit a hardcoded cap in Kvantum's own
-`SE_LineEditContents`: `lspec.left = qMin(lspec.left, 2)`, unconditionally, regardless of any
-`text.margin.left` a theme declares. Confirmed directly in Kvantum's C++ source and confirmed live by
-testing a from-scratch Kvantum reset and multiple untouched themes, all showing the identical cap — an
-engine limitation, not something any `.kvconfig` here can move. The read-only combo-box dropdowns above
-this fix aren't affected (they go through a different code path, `CE_ComboBoxLabel`/`renderLabel`,
-which does respect the theme's frame/label spec).
+**Kvantum engine limitation, patched separately from the theme:** genuinely editable, fixed-width
+fields (`minimumWidth() == maximumWidth()`, true of most spin-box numeric entries) hit a hardcoded
+cap in Kvantum's own `SE_LineEditContents`: `lspec.left = qMin(lspec.left, 2)`, unconditionally,
+regardless of any `text.margin.left` a theme declares — confirmed directly in Kvantum's C++ source
+and confirmed live by testing a from-scratch Kvantum reset and multiple untouched themes, all
+showing the identical cap. Not a bug: [tsujan/Kvantum#647](https://github.com/tsujan/Kvantum/issues/647)
+and [#721](https://github.com/tsujan/Kvantum/issues/721) confirm it's a deliberate defensive
+workaround (added in commit `d4f501d4`, Jan 2015) for apps — notably KDE's own QML/Qt Quick Settings
+dialogs — that hard-code too-small widget sizes; no `.kvconfig` key disables it. The read-only
+combo-box dropdowns aren't affected (different code path, `CE_ComboBoxLabel`/`renderLabel`, which
+does respect the theme's frame/label spec).
+
+`theme/kvantum-lineedit-indent.patch` disables that specific cap in Kvantum's own source (not this
+project's generator output — Kvantum itself). Verified with an isolated Qt6 test harness comparing
+`style()->subElementRect(SE_LineEditContents, ...)` on an artificially fixed-width `QLineEdit`
+between the system's unpatched plugin and a patched build of the same theme: **x=5 unpatched,
+x=8 patched**. Trade-off: this removes a safety margin, so an app whose available space genuinely
+is too small could now show overflow/clipped text there instead of Kvantum shrinking defensively -
+nothing like that was observed in testing here, but it hasn't been exhaustively checked. Build and
+install as a user-local override (no system files touched, nothing needs root):
+
+```
+git clone https://github.com/tsujan/Kvantum path/to/kvantum-src
+cd path/to/kvantum-src
+git apply /path/to/theme/kvantum-lineedit-indent.patch
+cmake -S Kvantum -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+mkdir -p ~/.local/share/kvantum-patched/plugins/styles
+cp build/style/libkvantum.so ~/.local/share/kvantum-patched/plugins/styles/
+```
+
+Then export `QT_PLUGIN_PATH=~/.local/share/kvantum-patched/plugins:$QT_PLUGIN_PATH` for whichever
+scope you want this to apply to (a single app's launch, or session-wide via
+`~/.config/plasma-workspace/env/`) — Qt searches `QT_PLUGIN_PATH` entries before its compiled-in
+default, so this shadows the system plugin without ever touching `/usr/lib/qt6/plugins/`.
 
 The generator also checks contrast at both ends of every gradient and for text on every state it
 rebuilt (62 checks across the two themes, all pass), and rejects the build below 4.5:1.

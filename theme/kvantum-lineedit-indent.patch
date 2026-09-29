@@ -1,0 +1,51 @@
+Disables Kvantum's hard cap on text.margin.left/frame.left for fixed-width line edits
+(SE_LineEditContents, widget->minimumWidth()==widget->maximumWidth()), which silently overrides
+any theme's declared text.margin.left down to 2px regardless of the actual value - this is what
+caused the persistent "no indent in spin boxes" symptom across every Kvantum theme tried, including
+completely untouched ones. Confirmed via tsujan/Kvantum issues #647 and #721: the maintainer
+describes this as a deliberate defensive workaround, added in commit d4f501d4 (31 Jan 2015), for
+apps (notably KDE's own QML/Qt Quick Settings dialogs) that hard-code too-small widget sizes. It is
+not a bug and there is no kvconfig key that disables it - this patch is the only way to change the
+behaviour short of the affected app itself being fixed.
+
+Trade-off: this DISABLES a safety margin. If some app's spin box genuinely doesn't have enough
+space, text may now overflow/clip there instead of Kvantum shrinking the margin defensively. Nothing
+like that was observed in testing on this system, but it hasn't been exhaustively checked across
+every app.
+
+Verified with an isolated Qt6 test harness (QStyleFactory::create("kvantum") + a QSpinBox whose
+internal QLineEdit is forced to minimumWidth()==maximumWidth()==60, then reading back
+style()->subElementRect(SE_LineEditContents, ...)): unpatched system plugin gives x=5, this patched
+build gives x=8, for the identical active theme.
+
+Apply against a fresh clone of https://github.com/tsujan/Kvantum (tested against the commit tagged
+v1.1.9 / current master as of 2026-09-29) from the repo root:
+
+    git apply theme/kvantum-lineedit-indent.patch
+
+--- a/Kvantum/style/Kvantum.cpp
++++ b/Kvantum/style/Kvantum.cpp
+@@ -15250,13 +15250,16 @@ QRect Style::subElementRect(QStyle::SubElement element, const QStyleOption *opti
+         }
+         else
+         {
+-          if (widget->minimumWidth() == widget->maximumWidth())
+-          {
+-            fspec.left = qMin(fspec.left,3);
+-            fspec.right = qMin(fspec.right,3);
+-            lspec.left = lspec.right = lspec.top = lspec.bottom = qMin(lspec.left,2);
+-            sspec.incrementW = false;
+-          }
++          /* Mass Effect HUD patch: upstream unconditionally caps text.margin.left at 2px (and
++             frame.left/right at 3px) for ANY fixed-width line edit (widget->minimumWidth() ==
++             widget->maximumWidth(), true of most spin-box numeric fields), regardless of any
++             theme's declared text.margin.left - confirmed via tsujan/Kvantum issues #647/#721,
++             this is a deliberate defensive workaround for apps (notably KDE's own QML/Qt Quick
++             Settings dialogs) that hard-code too-small widget sizes, added in commit d4f501d4
++             (Jan 2015). Disabled here: on this system nothing observed so far actually needs the
++             safety margin, and the hard 2px cap was making every genuinely-editable numeric field
++             render with almost no left inset in every Kvantum theme tried. If some app's spin box
++             genuinely overflows after this change, that's the tradeoff to revisit. */
+           if (qobject_cast<QComboBox*>(widget->parentWidget())
+               && widget->height() < sizeCalculated(widget->font(),fspec,lspec,sspec,KSL("W"),QSize()).height())
+           { // the label spacing isn't added at CT_ComboBox
