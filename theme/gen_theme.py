@@ -8,11 +8,17 @@ Outputs, per theme (me1 = Citadel blue, me2 = Omega amber):
     color-schemes/MassEffect<Name>.colors
     Kvantum/MassEffect<Name>/MassEffect<Name>.{kvconfig,svg}
 
-The Kvantum SVG and config are made from the system's KvFlat theme: recoloured, then its button,
-tool button, text field and frame elements are rebuilt with chamfered corners and gradient fills
-and the window gets a gradient background. They are read from /usr/share/Kvantum at generation
-time and never stored in this repo: KvFlat is GPL and its author is Tsu Jan. Installing does not
-activate anything.
+The Kvantum SVG and config are made from the system's KvSimplicityDark theme: recoloured, then its
+button, tool button, text field and frame elements are rebuilt with chamfered corners and gradient
+fills, and the window/dialog backgrounds get a gradient (replacing KvSimplicityDark's own flat
+window fill and its separate, inconsistent dialog gradient with one consistent tile). Read from
+/usr/share/Kvantum at generation time and never stored in this repo: KvSimplicityDark is GPL and
+its author is Tsu Jan. Installing does not activate anything.
+
+(Originally forked from KvFlat; rebased onto KvSimplicityDark after KvFlat's SE_LineEditContents
+handling for fixed-width editable fields turned out to hard-cap indent regardless of any kvconfig
+value - a Kvantum engine limitation present in every theme, unrelated to the base swap, so it's
+still present here too for that specific widget class.)
 """
 import colorsys
 import os
@@ -22,7 +28,8 @@ import sys
 
 from lxml import etree
 
-KVFLAT = "/usr/share/Kvantum/KvFlat/"
+KVBASE = "/usr/share/Kvantum/KvSimplicityDark/"
+KVBASE_NAME = "KvSimplicityDark"
 
 # Same tokens as the Shell Draft design canvas. `ramp` maps KvFlat's neutral greys (0-255)
 # onto the theme's own ground colours; `focus` and `select` say what KvFlat's two blue
@@ -299,6 +306,20 @@ def chamfer_svg(svg_text, t):
     combos = sorted({(m.group(1), m.group(2)) for m in map(REPLACED.match, removed)})
     spec = surfaces(t)
 
+    # window-normal/dialog-normal: KvSimplicityDark already defines these (a flat fill and an
+    # inconsistent separate gradient respectively) since [WindowTranslucent]/[DialogTranslucent]
+    # already point interior.element at them - remove whichever exist so re-adding them below
+    # doesn't collide, matching the same remove-then-recreate pattern as the chamfered families.
+    # (KvFlat has neither id at all, so this is a no-op there.)
+    window_removed = []
+    for wid in ("window-normal", "dialog-normal"):
+        e = root.find(f'.//*[@id="{wid}"]')
+        if e is not None:
+            window_removed.append(wid)
+            if e.getparent() is not None:
+                e.getparent().remove(e)
+    removed += window_removed
+
     new_ids, x0, y0 = [], 20, 1400
     defs = root.find(q("defs"))
     if defs is None:
@@ -310,12 +331,17 @@ def chamfer_svg(svg_text, t):
         xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(chunk)}</svg>'
         for child in etree.fromstring(xml.encode()):
             (defs if child.tag == q("linearGradient") else holder).append(child)
-    # Window: a 40x40 tile Kvantum stretches over the window (same trick KvCyan uses).
+    # Window/dialog: two 40x40 tiles Kvantum stretches over each (same trick KvCyan uses), one
+    # consistent gradient replacing KvSimplicityDark's own flat window fill and its separate,
+    # differently-sourced dialog gradient. [WindowTranslucent]/[DialogTranslucent] already declare
+    # interior.element=window/dialog pointing at these exact ids, so no kvconfig change is needed.
     defs.append(etree.fromstring(
         f'<linearGradient xmlns="{SVG_NS}" id="gr-window" x1="0" y1="0" x2="0" y2="1">'
         f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
         f'</linearGradient>'))
     holder.append(etree.fromstring(f'<rect xmlns="{SVG_NS}" id="window-normal" x="20" y="1300" width="40" '
+                                   f'height="40" fill="url(#gr-window)"/>'))
+    holder.append(etree.fromstring(f'<rect xmlns="{SVG_NS}" id="dialog-normal" x="70" y="1300" width="40" '
                                    f'height="40" fill="url(#gr-window)"/>'))
     for child in list(holder):
         root.append(child)
@@ -347,11 +373,11 @@ def set_keys(cfg, section, keys):
 def kvantum(t, out_dir):
     name = "MassEffect" + t["name"]
     map_hex, stats = make_mapper(t)
-    svg = open(KVFLAT + "KvFlat.svg", encoding="utf-8").read()
+    svg = open(KVBASE + KVBASE_NAME + ".svg", encoding="utf-8").read()
     svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
     svg, n_removed, n_states = chamfer_svg(svg, t)
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
-    cfg = open(KVFLAT + "KvFlat.kvconfig", encoding="utf-8").read()
+    cfg = open(KVBASE + KVBASE_NAME + ".kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
     general = {
@@ -368,40 +394,41 @@ def kvantum(t, out_dir):
     cfg = re.sub(r"\[GeneralColors\]\n(?:[^\[\n][^\n]*\n)*", lambda m: body, cfg, count=1)
     cfg = re.sub(r"(text\.[a-z]+\.color)=white\b", lambda m: f"{m.group(1)}={t['ink']}", cfg)
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
-    cfg = cfg.replace("author=Tsu Jan", "author=Tsu Jan (KvFlat), recoloured for Mass Effect HUD")
-    cfg = cfg.replace("comment=A dark flat theme inspired by Breeze", f"comment={t['title']}: KvFlat recoloured")
-    # Root cause of the regression (confirmed by resetting Kvantum to a clean install and testing
-    # against it): frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered
-    # corner to render as a clean, undistorted 45-degree cut. Kvantum stretches that corner's SVG
-    # piece independently per axis to whatever each side's frame.* declares (confirmed against its
-    # own rendering.cpp) - any asymmetry between the declared sides warps the angle instead of just
-    # resizing it uniformly. The previous version of this bump gave PanelButtonCommand/GenericFrame
-    # frame.left/right = CHAMFER+2 while frame.top/bottom stayed at CHAMFER, and IndicatorSpinBox
-    # frame.left/right = 5 while frame.top/bottom stayed at KvFlat's own 3 - asymmetric on both
-    # sections, distorting every chamfered corner on every button, combo box and spin box in the
-    # theme. It also used CHAMFER=6 for PanelButtonCommand/GenericFrame's frame.top/bottom instead
-    # of KvFlat's own stock 3/4, inflating combo/spin box height beyond what their content needs.
+    cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({KVBASE_NAME}), recoloured for Mass Effect HUD")
+    cfg = cfg.replace("comment=An elegantly simple dark theme that supports\\ntranslucency with a rough-glass texture",
+                       f"comment={t['title']}: {KVBASE_NAME} recoloured")
+    # frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered corner to render
+    # as a clean, undistorted 45-degree cut: Kvantum stretches that corner's SVG piece independently
+    # per axis to whatever each side's frame.* declares (confirmed against its own rendering.cpp),
+    # so any asymmetry between the declared sides warps the angle instead of just resizing it
+    # uniformly. A previous version of this bump gave PanelButtonCommand/GenericFrame frame.left/
+    # right a bigger value than frame.top/bottom - asymmetric, distorting every chamfered corner in
+    # the theme. Since Kvantum stretches to whatever frame.* declares regardless of the source SVG
+    # art's own native size, the DECLARED frame width is also what controls the chamfer cut's visual
+    # size (the whole corner box is always chamfered edge to edge), not the CHAMFER constant used to
+    # author the source art - so "a bigger chamfer" means a uniformly bigger frame.*, not a bigger
+    # CHAMFER. CHAMFER_BUMP does that: uniform on all four sides, applied on top of each section's
+    # own true KvSimplicityDark stock number, so corners stay undistorted at every step.
     #
-    # Fix: frame.* goes back to being perfectly uniform on all four sides, at each section's own
-    # true KvFlat stock number (not CHAMFER) - undistorted corners, correct height, identical to
-    # how stock KvFlat itself sizes these widgets. The extra inset that was actually wanted lives
-    # entirely in text.margin.left/right instead: text position has no corner geometry to distort,
-    # so it can safely differ from top/bottom without any of the above risk.
+    # The horizontal inset that was separately wanted lives in text.margin.left/right instead: text
+    # position has no corner geometry to distort, so it can safely differ from top/bottom.
+    CHAMFER_BUMP = 1
     FRAME_BUMP = 2
-    cfg = set_keys(cfg, "PanelButtonCommand", {f"frame.{side}": 3 for side in ("top", "bottom", "left", "right")})
-    cfg = set_keys(cfg, "GenericFrame", {f"frame.{side}": 4 for side in ("top", "bottom", "left", "right")})
-    # PanelButtonCommand's own text.margin.* (KvFlat: 3) is what IndicatorSpinBox, ToolboxTab, etc.
-    # inherit too, since none of them override it themselves. Left/right only - top/bottom stay at
-    # KvFlat's own 3, matching the correct (undistorted-height) frame above.
+    cfg = set_keys(cfg, "PanelButtonCommand",
+                    {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
+    cfg = set_keys(cfg, "GenericFrame",
+                    {f"frame.{side}": 4 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
+    # PanelButtonCommand's own text.margin.* (KvSimplicityDark: 3) is what IndicatorSpinBox,
+    # ToolboxTab, etc. inherit too, since none of them override it themselves. Left/right only -
+    # top/bottom stay off this bump, matching the correct (undistorted-height) frame above.
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {"text.margin.left": 3 + FRAME_BUMP, "text.margin.right": 3 + FRAME_BUMP})
-    # IndicatorSpinBox declares its own explicit frame.* (KvFlat: 3, uniform already) - leave it
-    # exactly at KvFlat's own stock, uniform on all four sides.
-    cfg = set_keys(cfg, "IndicatorSpinBox", {f"frame.{side}": 3 for side in ("top", "bottom", "left", "right")})
-    # LineEdit declares its own explicit text.margin.left/right (KvFlat: 2) and has no top/bottom
-    # variant to worry about.
+    # IndicatorSpinBox declares its own explicit frame.* (KvSimplicityDark: 3, uniform already).
+    cfg = set_keys(cfg, "IndicatorSpinBox",
+                    {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
+    # LineEdit declares its own explicit text.margin.left/right (KvSimplicityDark: 2) and has no
+    # top/bottom variant to worry about.
     cfg = set_keys(cfg, "LineEdit", {"text.margin.left": 2 + FRAME_BUMP, "text.margin.right": 2 + FRAME_BUMP})
-    cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
     # Text on the strong fills: pressed buttons and selected list rows are accent-coloured (dark text);
     # menu hover uses the focus family (light text, already set by the recolour).
     cfg = set_keys(cfg, "PanelButtonCommand", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})

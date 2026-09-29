@@ -42,29 +42,50 @@ To go back, run the same two commands with your previous color scheme and Kvantu
 
 ## How the Kvantum theme is made
 
-It is the system's **KvFlat** theme, read from `/usr/share/Kvantum/KvFlat/` when you generate and
-not stored in this repo (KvFlat is GPL, by Tsu Jan; the result is derived from it). Two steps:
+It is the system's **KvSimplicityDark** theme, read from `/usr/share/Kvantum/KvSimplicityDark/` when
+you generate and not stored in this repo (KvSimplicityDark is GPL, by Tsu Jan; the result is derived
+from it). Originally forked from KvFlat; rebased here after tracing an indent complaint all the way
+into Kvantum's own C++ (`SE_LineEditContents`, see below) and confirming it's an engine-level cap
+unrelated to the base theme, present in every Kvantum theme including totally untouched ones — the
+rebase happened anyway, for KvSimplicityDark's own translucency/blur `[Hacks]` set and because its
+`dialog`/`window` elements already had (inconsistent) gradients of their own to build on. Two steps:
 
-1. **Recolour.** KvFlat's SVG uses only neutral greys plus two blues, so greys map onto the theme's
-   ground ramp, the focus blue onto the focus colour, and the selection blue onto the selection
-   colour, keeping lightness so hover, pressed and disabled states keep their relative contrast.
+1. **Recolour.** The SVG uses mostly neutral greys plus one blue family (62 distinct hex values,
+   more than KvFlat's much smaller palette), so greys map onto the theme's ground ramp and the blue
+   family onto focus/selection by hue band, keeping lightness so hover, pressed and disabled states
+   keep their relative contrast.
 2. **Chamfer and gradient.** The button, tool button, text field and plain-frame elements are removed
    and rebuilt under the same ids, with the top-left and bottom-right corners cut (the shape of the
-   panels in the Shell Draft) and a subtle top-to-bottom gradient fill. The window background is a
-   gradient tile Kvantum stretches over each window. The generator fails if any reference inside
-   the SVG is left dangling. The cut is 6 px (`CHAMFER`).
+   panels in the Shell Draft) and a subtle top-to-bottom gradient fill. `window-normal`/`dialog-normal`
+   (KvSimplicityDark's own flat window fill and its separate, differently-sourced dialog gradient) are
+   removed and rebuilt the same way, as one consistent gradient tile Kvantum stretches over each —
+   `[WindowTranslucent]`/`[DialogTranslucent]` already point `interior.element` at exactly those ids,
+   so no kvconfig change is needed there. The generator fails if any reference inside the SVG is left
+   dangling. The cut is 6 px (`CHAMFER`) — see below for why that number barely matters any more.
 
 The kvconfig's declared `frame.*` width doesn't have to match `CHAMFER`: Kvantum always stretches a
 piece's SVG art to whatever `frame.*` says (confirmed against its own `rendering.cpp` — `renderElement()`
-scales to the passed bounds regardless of the piece's native size), so the two are independent knobs.
-KvFlat's own stock numbers (`frame=3`, `text.margin=2–3`) read noticeably tighter than Breeze once you're
-using this theme day to day, so every family — buttons, line edits, `IndicatorSpinBox` (the one that
-actually governs spin-box/numeric fields, not `LineEdit`) — gets +2 px of inset on top of its own
-KvFlat baseline. Verified against KvFlat's own kvconfig line by line (not assumed): `PanelButtonCommand`
-`frame` 3→8 (6 chamfer baseline + 2), its `text.margin` 3→5; `IndicatorSpinBox`'s own explicit `frame`
-3→5 (it doesn't inherit `PanelButtonCommand`'s, so the bump has to be set there too); `LineEdit`'s own
-`text.margin` 2→4. `PanelButtonTool` and every other untouched section confirmed byte-identical before
-and after.
+scales to the passed bounds regardless of the piece's native size), so the two are independent knobs —
+and since the whole corner box is always chamfered edge to edge, the *declared* `frame.*` is what
+actually controls the chamfer's visual size too, not `CHAMFER`. The one hard constraint: `frame.top`,
+`bottom`, `left` and `right` must be equal on all four sides for a given family, or the corner gets
+stretched non-uniformly and the 45° cut warps into some other angle — confirmed live after an earlier
+asymmetric version (bigger `frame.left/right` than `frame.top/bottom`) made every chamfered corner in
+the theme look distorted. So `frame.*` stays uniform everywhere, at each section's own true
+KvSimplicityDark stock number plus a small `CHAMFER_BUMP` (currently 1, applied equally to all four
+sides — "a slightly bigger chamfer"): `PanelButtonCommand`/`IndicatorSpinBox` 3→4, `GenericFrame` 4→5.
+The separate horizontal-only inset some fields wanted lives entirely in `text.margin.left/right`
+instead (`PanelButtonCommand` 3→5, `LineEdit` 2→4) — text position has no corner geometry to distort,
+so it's free to differ from `top`/`bottom` without any of the above risk.
+
+**Known, unfixable-from-here limitation:** genuinely editable, fixed-width fields (`minimumWidth() ==
+maximumWidth()`, true of most spin-box numeric entries) hit a hardcoded cap in Kvantum's own
+`SE_LineEditContents`: `lspec.left = qMin(lspec.left, 2)`, unconditionally, regardless of any
+`text.margin.left` a theme declares. Confirmed directly in Kvantum's C++ source and confirmed live by
+testing a from-scratch Kvantum reset and multiple untouched themes, all showing the identical cap — an
+engine limitation, not something any `.kvconfig` here can move. The read-only combo-box dropdowns above
+this fix aren't affected (they go through a different code path, `CE_ComboBoxLabel`/`renderLabel`,
+which does respect the theme's frame/label spec).
 
 The generator also checks contrast at both ends of every gradient and for text on every state it
 rebuilt (62 checks across the two themes, all pass), and rejects the build below 4.5:1.
