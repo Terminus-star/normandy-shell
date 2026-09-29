@@ -363,6 +363,71 @@ def chamfer_svg(svg_text, t):
     return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), len(removed), len(combos)
 
 
+def flatten_form_controls(svg_text):
+    """Radio buttons, check boxes and the slider handle in KvSimplicityDark's own SVG are gradient-
+    filled (linearGradient/radialGradient references) - noticeably glossier than Breeze's (and
+    KvFlat's own) flat, single-colour convention for these specific controls. Requested: make them
+    "based on default Breeze" instead. Every gradient this SVG uses on radio-*/checkbox-*/
+    slidercursor-* elements has already been through the same hex recolour pass as everything else
+    (make_mapper() remaps every literal #hex it finds, including inside <stop> elements), so its own
+    first stop is already a correct, in-palette colour - flattening to that stop is a safe way to
+    de-glossify without inventing new colour choices that might not match. Also squares off
+    checkbox's rounded corner (rx=1 -> Breeze/KvFlat's own sharp corner) since that's the other
+    concrete, low-risk "Breeze-ification" of these controls. Returns (new_svg, n_flattened)."""
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    q = lambda tag: f"{{{SVG_NS}}}{tag}"
+    href = f"{{{XLINK}}}href"
+    gradients = {g.get("id"): g for g in root.iter() if g.get("id") and g.tag in (q("linearGradient"), q("radialGradient"))}
+
+    def resolve_stop(gid, seen=()):
+        """Many gradients here (e.g. radio-normal's) define no <stop> of their own - just an
+        xlink:href to another gradient that holds them, for reuse across several elements with
+        different gradientTransform/coordinates. Follow that chain to the real first stop."""
+        if gid in seen or gid not in gradients:
+            return None
+        grad = gradients[gid]
+        stops = [s for s in grad if s.tag == q("stop")]
+        if stops:
+            return stops[0].get("stop-color") or stops[0].get("style", "").split(
+                "stop-color:")[-1].split(";")[0]
+        ref = grad.get(href, "")
+        if ref.startswith("#"):
+            return resolve_stop(ref[1:], seen + (gid,))
+        return None
+
+    stop_color = {gid: resolve_stop(gid) for gid in gradients}
+    stop_color = {k: v for k, v in stop_color.items() if v}
+
+    n = 0
+    target = re.compile(r"^(radio|checkbox|slidercursor)-")
+    # radio-checked-normal etc. are a <g id="..."> wrapping an id-less <circle> for the checked
+    # dot - matching only elements with their OWN matching id misses that dot entirely, so also
+    # sweep every descendant of a matched <g>.
+    to_flatten = []
+    for el in root.iter():
+        eid = el.get("id") or ""
+        if target.match(eid):
+            to_flatten.append(el)
+            if el.tag == q("g"):
+                to_flatten.extend(el.iter())
+    for el in to_flatten:
+        eid = el.get("id") or ""
+        style = el.get("style", "")
+        new_style = style
+        for prop in ("fill", "stroke"):
+            m = re.search(rf"{prop}:url\(#([^)]+)\)", new_style)
+            if m and m.group(1) in stop_color:
+                new_style = new_style.replace(m.group(0), f"{prop}:{stop_color[m.group(1)]}")
+                n += 1
+        if new_style != style:
+            el.set("style", new_style)
+        if eid.startswith("checkbox-") and el.get("rx"):
+            del el.attrib["rx"]
+            if "ry" in el.attrib:
+                del el.attrib["ry"]
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
+
+
 def set_keys(cfg, section, keys):
     """Set key=value lines inside one [section] of a kvconfig, adding any that are missing."""
     m = re.search(rf"^\[{re.escape(section)}\]\n((?:[^\[\n][^\n]*\n)*)", cfg, re.M)
@@ -384,6 +449,8 @@ def kvantum(t, out_dir, base):
     svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
     svg, n_removed, n_states = chamfer_svg(svg, t)
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
+    svg, n_flattened = flatten_form_controls(svg)
+    stats["form controls flattened"] = n_flattened
     cfg = open(base["path"] + base["name"] + ".kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
@@ -410,6 +477,20 @@ def kvantum(t, out_dir, base):
     # run unconditionally. Only run it when [Window] is actually present.
     if re.search(r"^\[Window\]\n", cfg, re.M):
         cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
+    # KvSimplicityDark's own [Menu] section (frame.element=menu, interior.element=menu) points at
+    # SVG ids that don't exist anywhere in KvSimplicityDark.svg at all - confirmed directly (zero
+    # matches for id="menu-normal*"), so every dropdown/combo-box popup (combo_menu=true routes
+    # combo box popups through this same [Menu] styling) renders with no themed background,
+    # showing through as plain grey. This is a gap in the upstream theme itself, not something this
+    # project's chamfering touches (chamfer_svg() only rebuilds the button/tbutton/lineedit/common
+    # id families) or something the dangling-reference guard in chamfer_svg() would catch (it checks
+    # SVG-internal references, not kvconfig-key-to-SVG-id consistency). KvFlat has real menu-normal
+    # art and doesn't need this. Fix: when the base's SVG has no menu-normal art, repoint [Menu] at
+    # "common" instead - GenericFrame already uses that family, it's fully chamfered and gradient-
+    # recoloured by the existing pipeline, and reusing it keeps the popup visually consistent with
+    # every other frame surface in the theme.
+    if 'id="menu-normal"' not in svg:
+        cfg = set_keys(cfg, "Menu", {"frame.element": "common", "interior.element": "common"})
     # frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered corner to render
     # as a clean, undistorted 45-degree cut: Kvantum stretches that corner's SVG piece independently
     # per axis to whatever each side's frame.* declares (confirmed against its own rendering.cpp),
