@@ -28,8 +28,15 @@ import sys
 
 from lxml import etree
 
-KVBASE = "/usr/share/Kvantum/KvSimplicityDark/"
-KVBASE_NAME = "KvSimplicityDark"
+# Two bases, both producing a full set of themes: KvSimplicityDark is the primary/default one
+# (plain "MassEffectCitadel"/"MassEffectOmega"), KvFlat is kept alongside it under a "-KvFlat"
+# suffix rather than replaced, so the original theme stays selectable and reproducible from source.
+BASES = [
+    {"suffix": "", "path": "/usr/share/Kvantum/KvSimplicityDark/", "name": "KvSimplicityDark",
+     "comment": "comment=An elegantly simple dark theme that supports\\ntranslucency with a rough-glass texture"},
+    {"suffix": "-KvFlat", "path": "/usr/share/Kvantum/KvFlat/", "name": "KvFlat",
+     "comment": "comment=A dark flat theme inspired by Breeze"},
+]
 
 # Same tokens as the Shell Draft design canvas. `ramp` maps KvFlat's neutral greys (0-255)
 # onto the theme's own ground colours; `focus` and `select` say what KvFlat's two blue
@@ -370,14 +377,14 @@ def set_keys(cfg, section, keys):
     return cfg[:m.start(1)] + body + cfg[m.end(1):]
 
 
-def kvantum(t, out_dir):
-    name = "MassEffect" + t["name"]
+def kvantum(t, out_dir, base):
+    name = "MassEffect" + t["name"] + base["suffix"]
     map_hex, stats = make_mapper(t)
-    svg = open(KVBASE + KVBASE_NAME + ".svg", encoding="utf-8").read()
+    svg = open(base["path"] + base["name"] + ".svg", encoding="utf-8").read()
     svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
     svg, n_removed, n_states = chamfer_svg(svg, t)
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
-    cfg = open(KVBASE + KVBASE_NAME + ".kvconfig", encoding="utf-8").read()
+    cfg = open(base["path"] + base["name"] + ".kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
     general = {
@@ -394,9 +401,15 @@ def kvantum(t, out_dir):
     cfg = re.sub(r"\[GeneralColors\]\n(?:[^\[\n][^\n]*\n)*", lambda m: body, cfg, count=1)
     cfg = re.sub(r"(text\.[a-z]+\.color)=white\b", lambda m: f"{m.group(1)}={t['ink']}", cfg)
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
-    cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({KVBASE_NAME}), recoloured for Mass Effect HUD")
-    cfg = cfg.replace("comment=An elegantly simple dark theme that supports\\ntranslucency with a rough-glass texture",
-                       f"comment={t['title']}: {KVBASE_NAME} recoloured")
+    cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({base['name']}), recoloured for Mass Effect HUD")
+    cfg = cfg.replace(base["comment"], f"comment={t['title']}: {base['name']} recoloured")
+    # KvFlat has a plain [Window] section that needs interior/interior.element set explicitly (it
+    # isn't there by default). KvSimplicityDark has no [Window] at all - it uses
+    # [WindowTranslucent]/[DialogTranslucent] instead, which already declare interior.element=
+    # window/dialog on their own, so this would raise (set_keys requires the section to exist) if
+    # run unconditionally. Only run it when [Window] is actually present.
+    if re.search(r"^\[Window\]\n", cfg, re.M):
+        cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
     # frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered corner to render
     # as a clean, undistorted 45-degree cut: Kvantum stretches that corner's SVG piece independently
     # per axis to whatever each side's frame.* declares (confirmed against its own rendering.cpp),
@@ -449,19 +462,20 @@ def main():
     for key, t in THEMES.items():
         cs = os.path.join(out, "color-schemes", f"MassEffect{t['name']}.colors")
         open(cs, "w", encoding="utf-8").write(color_scheme(t))
-        name, stats = kvantum(t, out)
-        print(f"{t['title']}: color scheme + Kvantum '{name}'; SVG colors remapped {stats}")
-        for label, ratio, need in check_contrast(t):
-            ok = ratio >= need
-            failed |= not ok
-            print(f"   {'ok ' if ok else 'LOW'} {ratio:5.2f}:1 (need {need})  {label}")
-        if install:
-            home = os.path.expanduser("~")
-            os.makedirs(f"{home}/.local/share/color-schemes", exist_ok=True)
-            shutil.copyfile(cs, f"{home}/.local/share/color-schemes/MassEffect{t['name']}.colors")
-            dst = f"{home}/.config/Kvantum/{name}"
-            shutil.copytree(os.path.join(out, "Kvantum", name), dst, dirs_exist_ok=True)
-            print(f"   installed -> ~/.local/share/color-schemes and ~/.config/Kvantum/{name} (nothing activated)")
+        for base in BASES:
+            name, stats = kvantum(t, out, base)
+            print(f"{t['title']} ({base['name']}): color scheme + Kvantum '{name}'; SVG colors remapped {stats}")
+            for label, ratio, need in check_contrast(t):
+                ok = ratio >= need
+                failed |= not ok
+                print(f"   {'ok ' if ok else 'LOW'} {ratio:5.2f}:1 (need {need})  {label}")
+            if install:
+                home = os.path.expanduser("~")
+                os.makedirs(f"{home}/.local/share/color-schemes", exist_ok=True)
+                shutil.copyfile(cs, f"{home}/.local/share/color-schemes/MassEffect{t['name']}.colors")
+                dst = f"{home}/.config/Kvantum/{name}"
+                shutil.copytree(os.path.join(out, "Kvantum", name), dst, dirs_exist_ok=True)
+                print(f"   installed -> ~/.local/share/color-schemes and ~/.config/Kvantum/{name} (nothing activated)")
     sys.exit(1 if failed else 0)
 
 

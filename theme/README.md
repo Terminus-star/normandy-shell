@@ -29,6 +29,12 @@ This writes to `~/.local/share/color-schemes/` and `~/.config/Kvantum/` and prin
 ratio of every text pair (all pass 4.5:1). It does not switch anything on. The icons are a second
 command, see below.
 
+The Kvantum theme is generated from **two bases** (see `BASES` in `gen_theme.py`): the primary one
+is KvSimplicityDark (`MassEffectCitadel`/`MassEffectOmega`), and the original KvFlat-based version
+is kept alongside it, not replaced, under a `-KvFlat` suffix (`MassEffectCitadel-KvFlat`/
+`MassEffectOmega-KvFlat`) — both fully reproducible from source, both installed every time you run
+the command above.
+
 ## Switch on
 
 ```
@@ -36,19 +42,22 @@ plasma-apply-colorscheme MassEffectCitadel
 kvantummanager --set MassEffectCitadel
 ```
 
-Use `MassEffectOmega` for the amber one. Restart Qt apps to see Kvantum changes.
+Use `MassEffectOmega` for the amber one, or add `-KvFlat` to either name for the original
+KvFlat-based version instead. Restart Qt apps to see Kvantum changes.
 To go back, run the same two commands with your previous color scheme and Kvantum theme
 (`plasma-apply-colorscheme --list-schemes` and `~/.config/Kvantum/kvantum.kvconfig` show them).
 
 ## How the Kvantum theme is made
 
-It is the system's **KvSimplicityDark** theme, read from `/usr/share/Kvantum/KvSimplicityDark/` when
-you generate and not stored in this repo (KvSimplicityDark is GPL, by Tsu Jan; the result is derived
-from it). Originally forked from KvFlat; rebased here after tracing an indent complaint all the way
-into Kvantum's own C++ (`SE_LineEditContents`, see below) and confirming it's an engine-level cap
-unrelated to the base theme, present in every Kvantum theme including totally untouched ones — the
-rebase happened anyway, for KvSimplicityDark's own translucency/blur `[Hacks]` set and because its
-`dialog`/`window` elements already had (inconsistent) gradients of their own to build on. Two steps:
+The primary base is the system's **KvSimplicityDark** theme; the original **KvFlat** base is kept
+alongside it (`-KvFlat` suffix), not replaced — see `BASES` in `gen_theme.py`. Both are read from
+`/usr/share/Kvantum/` when you generate and not stored in this repo (both GPL, by Tsu Jan; the
+result is derived from them). KvSimplicityDark became the primary one after tracing an indent
+complaint all the way into Kvantum's own C++ (`SE_LineEditContents`, see below) and confirming it's
+an engine-level cap unrelated to the base theme, present in every Kvantum theme including totally
+untouched ones — the switch happened anyway, for KvSimplicityDark's own translucency/blur `[Hacks]`
+set and because its `dialog`/`window` elements already had (inconsistent) gradients of their own to
+build on. Two steps, run once per base:
 
 1. **Recolour.** The SVG uses mostly neutral greys plus one blue family (62 distinct hex values,
    more than KvFlat's much smaller palette), so greys map onto the theme's ground ramp and the blue
@@ -71,9 +80,11 @@ actually controls the chamfer's visual size too, not `CHAMFER`. The one hard con
 `bottom`, `left` and `right` must be equal on all four sides for a given family, or the corner gets
 stretched non-uniformly and the 45° cut warps into some other angle — confirmed live after an earlier
 asymmetric version (bigger `frame.left/right` than `frame.top/bottom`) made every chamfered corner in
-the theme look distorted. So `frame.*` stays uniform everywhere, at each section's own true
-KvSimplicityDark stock number plus a small `CHAMFER_BUMP` (currently 1, applied equally to all four
-sides — "a slightly bigger chamfer"): `PanelButtonCommand`/`IndicatorSpinBox` 3→4, `GenericFrame` 4→5.
+the theme look distorted. So `frame.*` stays uniform everywhere, at each section's own true stock
+number (identical between both bases: confirmed line by line, KvFlat and KvSimplicityDark use the
+same `PanelButtonCommand`/`GenericFrame`/`IndicatorSpinBox` numbers) plus a small `CHAMFER_BUMP`
+(currently 1, applied equally to all four sides — "a slightly bigger chamfer"):
+`PanelButtonCommand`/`IndicatorSpinBox` 3→4, `GenericFrame` 4→5.
 The separate horizontal-only inset some fields wanted lives entirely in `text.margin.left/right`
 instead (`PanelButtonCommand` 3→5, `LineEdit` 2→4) — text position has no corner geometry to distort,
 so it's free to differ from `top`/`bottom` without any of the above risk.
