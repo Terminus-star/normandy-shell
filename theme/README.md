@@ -8,11 +8,11 @@ Two matching themes, generated from one palette in `gen_theme.py`:
 | **Mass Effect Omega** (ME2) | dark brown ground, bronze borders, cream text | lime | amber |
 
 Each is a **KDE color scheme** (Plasma, window title bars, Qt apps that use the system palette),
-a **Kvantum theme** (the actual widget shapes and fills in Qt apps), a **gradient icon pack**, and a
+a **Kvantum theme** (the actual widget shapes and fills in Qt apps), a **gradient icon pack**, a
 **Plasma Style** (the panel, popups, tooltips and dialogs — the "everywhere else" Kvantum can't
-reach, since it only skins QWidget apps). You need the color scheme alongside Kvantum and the
-Plasma Style: title bars and Plasma's own chrome take their colors from the color scheme, not
-from either of the other two.
+reach, since it only skins QWidget apps), and a **GTK3/GTK4 theme** (GIMP, Firefox, most GNOME apps).
+You need the color scheme alongside Kvantum and the Plasma Style: title bars and Plasma's own chrome
+take their colors from the color scheme, not from either of the other two.
 
 Citadel's text is `#CCFFFF`, the same light cyan the HUD widgets use (`COLOR_FONT` in
 `src/main.rs`), not white; the light end of its icon gradient and Kvantum grey ramp follow it. The
@@ -307,6 +307,88 @@ go-previous, document-save, the tick in a Yes button) stay flat. They use the sa
 mechanism, so the fork can be extended to them (a much larger set, under Papirus's and Breeze's own
 licences), but that is not done.
 
+## GTK apps: MassEffectCitadel-gtk and MassEffectOmega-gtk
+
+```
+python3 theme/gen_gtk.py /tmp/me-gtk --install
+```
+
+KDE Plasma desktops routinely run GTK3 and GTK4 apps (Firefox, GIMP, most GNOME apps) alongside
+Kvantum-skinned Qt ones, and until now nothing in this palette suite touched them — this was the
+last item on the "Not done yet" list below.
+
+A fork of the installed **Breeze-Dark** GTK theme, by the KDE Visual Design Group (LGPL), read from
+`/usr/share/themes/Breeze-Dark` at generation time and not stored in this repo — the same base and
+licence `gen_plasma_style.py` already forks for the Plasma Style, so the desktop's Qt and GTK chrome
+speak the same design language. Breeze-Dark ships genuine **gtk-3.0 and gtk-4.0** stylesheets (not
+one symlinked to the other), and both centralise their entire palette through **`@define-color`** at
+the top of the file: 78 literal swatches (solid hex or `rgba()`), aliased by ~90 GTK-API-named colours
+that the 4000+ lines of selectors below them reference exclusively by `@variable` — confirmed, not
+assumed (see below). That means this recolour does **not** need KvFlat's hue-banding guess
+(`make_mapper` in `gen_theme.py`) across an anonymous sea of hex values: Breeze's own variable *names*
+already carry the semantic role (`theme_bg_color`, `warning_color`, `theme_selected_bg_color`, ...),
+so `gen_gtk.py`'s `ROLES` table maps each of the 78 raw swatches to a palette token **by name**, once,
+and the alias layer plus the rest of the stylesheet pick up the new palette for free.
+
+Two literal hex values were found escaping the `@define-color` block into the stylesheet body itself
+— `color: #da4453;` in a notebook-tab hover rule, and `mix(#fcfcfc,#202326,0.1)` in a sidebar-header
+separator rule, both in gtk-3.0 and gtk-4.0 — duplicates of values already covered by named tokens
+(`error_color` / `theme_fg_color` + `theme_bg_color`). Fixed by two exact, count-checked
+substitutions (`fix_body_literals`), not a blanket hex sweep. Every other `mix()`/`shade()`/`alpha()`
+call in the body was checked and takes only `@variable` arguments or the `currentColor` CSS keyword
+(which resolves to the element's own already-themed `color:`, not a literal); the handful of bare
+`white`/`black` literals left in the body are the colour-picker's own swatch-overlay text and the
+print-dialog paper background — both intentionally palette-independent, same as
+`print_paper_backdrop_breeze` itself, and confirmed unrelated by reading each one's selector.
+
+The GTK **headerbar/CSD titlebar fill** (`theme_titlebar_background_breeze`/`_backdrop`) is mapped to
+`bg`/`panel` rather than the generic window-background pair, matching `gen_theme.py`'s own KDE `[WM]`
+section (`activeBackground=bg`, `inactiveBackground=panel`) exactly — so a GTK app's client-side
+titlebar reads as the same colour as a Qt app's KWin-drawn one, not a shade Breeze happened to pick on
+its own. The single Breeze blue used for both "selected" and "hover/focus ring" is split the same way
+the rest of this project already splits it: selection fills (`theme_selected_bg_color` and its
+variants) go to `accent`, hover/focus rings and fills go to `focus`, mirroring KDE's own
+`Colors:Selection` vs `DecorationFocus`. Text drawn *on* those fills (`theme_selected_fg_color`,
+`theme_button_foreground_active`) picks whichever of `ink`/`on_accent` actually contrasts against
+that specific fill (computed per theme, not assumed) — checked: `on_accent` wins by ≥6.7:1 in all 4
+cases (both themes, both fills). Disabled-widget text reuses `gen_theme.py`'s own
+`disabled.text.color` formula (`mix(muted, panel, 0.45)`) rather than a separate hand-picked value, so
+Kvantum and GTK dim disabled text the same amount.
+
+Not touched: raster `assets/` (arrow/scrollbar glyphs) are copied unchanged — most of Breeze-Dark's
+chrome icons are `-gtk-recolor()`'d SVGs that already follow `@theme_text_color_breeze` etc. at
+runtime, but a few are plain PNGs with baked-in neutral grey, left alone like this suite already
+leaves borders grey rather than accent-coloured everywhere else. `gtk-2.0` is not built (end-of-life,
+out of scope). **GTK4 apps built on libadwaita** (GNOME Text Editor, Settings, most new GNOME apps)
+mostly ignore `gtk-4.0/gtk.css` and draw from libadwaita's own named colours instead — a limitation of
+libadwaita itself, inherited unchanged from Breeze-Dark (which has the exact same gap), not something
+this fork can reach without a separate libadwaita override layer.
+
+Verified: the generator's own contrast pass (14 text/fill pairs per theme, all ≥4.5:1 except the
+intentionally-dim disabled-text pair, checked against a 1.5:1 sanity floor instead) and a coverage
+check that every one of the 78 literal swatches was matched and remapped (fails loudly otherwise, the
+same discipline `chamfer_svg` and `add_border` use elsewhere in this project). Both generated
+`gtk-3.0/gtk.css` and `gtk-4.0/gtk.css` are then diffed against each other post-recolour and confirmed
+to have identical `@define-color` blocks (their Breeze-Dark sources were already confirmed
+byte-identical). Beyond that: gtk-3.0's CSS was loaded through a real `Gtk.CssProvider`
+(PyGObject) with zero `parsing-error` signals, then actually applied to a `Gtk.OffscreenWindow` —
+GTK's own fully in-memory, never-shown-on-any-real-screen window type — containing a label, a
+suggested-action button and a text entry built from scratch for this check (no user data), rendered
+to a PNG and pixel-sampled. First attempt at this gave a false pass: this machine already has a
+live `~/.config/gtk-3.0/gtk.css` → `colors.css` override (KDE's own GTK-sync from whatever Plasma
+colour scheme is currently active) loaded at `GTK_STYLE_PROVIDER_PRIORITY_USER`, which silently beat
+the test's `PRIORITY_APPLICATION` provider regardless of what CSS was actually loaded — caught by
+re-testing with a deliberately unrelated placeholder CSS file and finding the *same* rendered pixel
+came back regardless. Fixed by giving the verification-only provider a priority above `USER` (an
+in-memory setting scoped to that one throwaway process; nothing on disk was touched), after which
+Citadel and Omega rendered distinctly correct (window corner pixel exactly `#0B1A2E` / exactly
+`#24140A`, matching each theme's `panel` token bit-for-bit) and visually correct (navy/cyan vs.
+brown/amber, screenshots not included here). gtk-4.0 was **not** pixel-rendered this way — GTK4 has
+no `Gtk.OffscreenWindow` equivalent, and standing up a real headless X server (Xvfb, not installed on
+this machine) to render one was judged out of scope for this pass — so gtk-4.0's correctness rests on
+the CSS-parses-cleanly check plus the identical-@define-color-block check against the pixel-verified
+gtk-3.0 output, not an independent render of its own.
+
 ## Not done yet
 
 - **Still KvFlat's shapes:** tabs, menus, tooltips, group boxes, scrollbars, sliders, check and radio
@@ -315,6 +397,8 @@ licences), but that is not done.
   and `translucentbackground.svg` — retinted only, no gradient or border (see above).
 - **Not confirmed live:** the Plasma Style's gradient and border were verified by isolated
   per-piece render and pixel math (see above), not by applying the theme on the live desktop.
-- **Window decorations**, **GTK apps**.
+- **GTK4 apps on libadwaita** (see above) and **gtk-4.0 not pixel-rendered** (CSS-parse + identical-
+  block checked against the pixel-verified gtk-3.0 output instead — see above).
+- **Window decorations**.
 - A Look-and-Feel package that bundles all of it (color scheme, cursor, wallpaper) so one click
   applies everything. Kvantum's theme still has to be set with `kvantummanager`.
