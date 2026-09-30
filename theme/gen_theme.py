@@ -119,8 +119,13 @@ def color_scheme(t):
                    P["focus"], P["accent"], **common))
     out.append(sec("Colors:Complementary", P["bg"], P["panel"], P["ink"], P["muted"], P["accent"],
                    P["focus"], P["accent"], **common))
-    out.append(sec("Colors:Header", P["bg"], P["panel"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
-    out.append(sec("Colors:Header][Inactive", P["panel"], P["bg"], P["muted"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
+    # Same active/inactive inversion as [WM] below (this is what panel widgets like
+    # application-title-bar actually read their tab colours from, via the Header colour
+    # group - not [WM], which is closer to a KWin-decoration-only convention): active was the
+    # darkest tone and inactive the lighter one, so an unfocused window's tab looked brighter
+    # than the focused one's. panel2 (lightest) for active, bg (darkest) for inactive.
+    out.append(sec("Colors:Header", P["panel2"], P["panel"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
+    out.append(sec("Colors:Header][Inactive", P["bg"], P["bg"], P["muted"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
     out.append(sec("Colors:Selection", P["accent"], P["accent_dim"], dark, mix(dark, P["accent"], 0.35), dark,
                    P["focus"], dark, **on_sel))
     out.append(sec("Colors:Tooltip", P["panel2"], P["panel"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
@@ -129,9 +134,14 @@ def color_scheme(t):
     out.append(f"[General]\nColorScheme=MassEffect{t['name']}\nName={t['title']}\nTintFactor=0.05\n"
                "TitlebarIsAccentColored=false\nshadeSortColumn=true\n")
     out.append("[KDE]\ncontrast=4\n")
-    out.append(f"[WM]\nactiveBackground={','.join(map(str, P['bg']))}\nactiveBlend={','.join(map(str, P['panel']))}\n"
-               f"activeForeground={','.join(map(str, P['ink']))}\ninactiveBackground={','.join(map(str, P['panel']))}\n"
-               f"inactiveBlend={','.join(map(str, P['panel']))}\ninactiveForeground={','.join(map(str, P['muted']))}\n")
+    # active should read as more prominent than inactive (standard convention: the focused window
+    # stands out, unfocused ones recede) - this had it backwards: activeBackground was P['bg'] (the
+    # darkest of the three panel tones) and inactiveBackground was P['panel'] (lighter), so an
+    # unfocused window's title/tab bar looked brighter than a focused one. panel2 (lightest, most
+    # saturated) for active, bg (darkest, recedes) for inactive.
+    out.append(f"[WM]\nactiveBackground={','.join(map(str, P['panel2']))}\nactiveBlend={','.join(map(str, P['panel']))}\n"
+               f"activeForeground={','.join(map(str, P['ink']))}\ninactiveBackground={','.join(map(str, P['bg']))}\n"
+               f"inactiveBlend={','.join(map(str, P['bg']))}\ninactiveForeground={','.join(map(str, P['muted']))}\n")
     return "\n".join(out)
 
 
@@ -477,6 +487,18 @@ def kvantum(t, out_dir, base):
     # run unconditionally. Only run it when [Window] is actually present.
     if re.search(r"^\[Window\]\n", cfg, re.M):
         cfg = set_keys(cfg, "Window", {"interior": "true", "interior.element": "window"})
+    else:
+        # KvSimplicityDark's stock [WindowTranslucent]/[DialogTranslucent] declare
+        # interior.x/y.patternsize=128, which tells Kvantum to TILE the interior element in
+        # 128x128 repeating blocks (meant for KvSimplicityDark's own "rough-glass texture" art,
+        # a pattern that's supposed to repeat) instead of stretching it once across the whole
+        # surface like KvFlat's plain [Window] (no patternsize key at all, confirmed that's what
+        # gives KvFlat's own gr-window gradient its single smooth edge-to-edge look). Our
+        # gr-window fill is a plain top-to-bottom gradient, not a texture - tiled every 128px it
+        # would repeat in visible bands instead of blending smoothly. patternsize appears nowhere
+        # else in this kvconfig (confirmed), so stripping it everywhere is equivalent to scoping
+        # it to just these two sections.
+        cfg = re.sub(r"^interior\.[xy]\.patternsize=.*\n", "", cfg, flags=re.M)
     # KvSimplicityDark's own [Menu] section (frame.element=menu, interior.element=menu) points at
     # SVG ids that don't exist anywhere in KvSimplicityDark.svg at all - confirmed directly (zero
     # matches for id="menu-normal*"), so every dropdown/combo-box popup (combo_menu=true routes
@@ -489,8 +511,6 @@ def kvantum(t, out_dir, base):
     # "common" instead - GenericFrame already uses that family, it's fully chamfered and gradient-
     # recoloured by the existing pipeline, and reusing it keeps the popup visually consistent with
     # every other frame surface in the theme.
-    if 'id="menu-normal"' not in svg:
-        cfg = set_keys(cfg, "Menu", {"frame.element": "common", "interior.element": "common"})
     # frame.top/bottom/left/right must be EQUAL on all four sides for a chamfered corner to render
     # as a clean, undistorted 45-degree cut: Kvantum stretches that corner's SVG piece independently
     # per axis to whatever each side's frame.* declares (confirmed against its own rendering.cpp),
@@ -508,6 +528,19 @@ def kvantum(t, out_dir, base):
     # position has no corner geometry to distort, so it can safely differ from top/bottom.
     CHAMFER_BUMP = 1
     FRAME_BUMP = 2
+    if 'id="menu-normal"' not in svg:
+        cfg = set_keys(cfg, "Menu", {"frame.element": "common", "interior.element": "common",
+                                      **{f"frame.{side}": 4 + CHAMFER_BUMP
+                                         for side in ("top", "bottom", "left", "right")}})
+        # Stock [Menu]'s own frame.top/bottom/left/right=3 is uniform (so not distorted the way
+        # asymmetric values are - see below) but far smaller than "common" is built for elsewhere
+        # (GenericFrame's own 4+CHAMFER_BUMP): the same 20x20 chamfer piece stretched down to a
+        # 3px frame still keeps its 45-degree angle, but the diagonal cut ends up only ~1px, easy
+        # to mistake for a plain rectangle (confirmed against a user screenshot of the combo-box
+        # popup: translucency/blur - a separate, unrelated toggle from popup_blurring/
+        # blur_translucent/menu_blur_radius below - looked right, corners looked flat). Matching
+        # GenericFrame's frame size makes the popup's chamfer read the same as every other framed
+        # surface in the theme, without touching interior.element or any blur/opacity setting.
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
     cfg = set_keys(cfg, "GenericFrame",
