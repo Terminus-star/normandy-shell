@@ -274,32 +274,105 @@ surfaces.
 
 ### App icons YAMIS doesn't cover: `theme/icon-additions/`
 
-A few apps used on this machine (MATLAB, Euro Office Lite, Cloudflare One Client) had no YAMIS icon
-at all, so their desktop entries fell back to their raw multi-colour brand icons instead of YAMIS's
-flat style. `theme/icon-additions/apps/scalable/` holds hand-built replacements, redrawn (not
-auto-traced) in YAMIS's own flat `currentColor` convention:
+A few apps used on this machine (MATLAB, Euro Office Lite, Cloudflare One Client, OpenSnitch, Claude
+Desktop, DistroShelf) had no YAMIS icon at all, so their desktop entries fell back to their raw
+multi-colour brand icons instead of YAMIS's flat style. `theme/icon-additions/` holds hand-built
+replacements, redrawn (not auto-traced) in YAMIS's own flat `currentColor` convention, split across
+two directories that mirror YAMIS's own layout: `apps/scalable/` for window/taskbar/app-menu icons
+(`Context=Applications`, matches each app's `Icon=` `.desktop` key) and `status/scalable/` for
+system-tray/status glyphs (`Context=Status`, matching YAMIS's own `status/scalable/` — e.g.
+`state-connected.svg`, `firewall-applet-panic.svg`). `build_additions_theme()` declares both
+directories in the generated `YAMIS-MassEffect-Apps/index.theme`; `YAMIS-Citadel`/`YAMIS-Omega` need
+no change since they copy YAMIS's own `index.theme`, which already lists `status/scalable`.
 
-- `matlab.svg` — MATLAB's flame mark, from the Papirus icon theme, background tile removed and the
-  mark rescaled to fill the canvas (measured via alpha-bbox at high-res render, not hand-parsed from
-  the curve data — matched against the ~8% margin convention measured across a dozen real YAMIS
+- `matlab.svg` (apps) — MATLAB's flame mark, from the Papirus icon theme, background tile removed and
+  the mark rescaled to fill the canvas (measured via alpha-bbox at high-res render, not hand-parsed
+  from the curve data — matched against the ~8% margin convention measured across a dozen real YAMIS
   icons).
-- `euro-office-lite.svg` — Euro Office Lite's "EO" mark, measured directly from hicolor's raster
-  icon: exact vertex/circle coordinates recovered via connected-component labelling and convex-hull
-  simplification of the actual PNG pixels, not eyeballed. Background tile removed, mark rescaled.
-- `zero-trust-orange.svg` — Cloudflare One Client. Upstream YAMIS gained its own icon for this after
-  the installed copy here predates it, so this is upstream's own file, used verbatim.
+- `euro-office-lite.svg` (apps) — Euro Office Lite's "EO" mark, measured directly from hicolor's
+  raster icon: exact vertex/circle coordinates recovered via connected-component labelling and
+  convex-hull simplification of the actual PNG pixels, not eyeballed. Background tile removed, mark
+  rescaled.
+- `zero-trust-orange.svg` (apps) — Cloudflare One Client's *app* icon (the mark `Icon=zero-trust-orange`
+  in `com.cloudflare.WarpTaskbar.desktop`/`com.cloudflare.warp.desktop` resolves to). Upstream YAMIS
+  gained its own icon for this after the installed copy here predates it, so this is upstream's own
+  file, used verbatim.
+- `opensnitch-ui.svg` (apps) and `opensnitch-tray.svg` (status) — OpenSnitch's cloud-with-arrows mark.
+  Both are copies of the Papirus icon theme's own `16x16/panel/opensnitch-tray.svg` (already flat
+  `currentColor`, the two arrows already cut through the cloud as negative space via its own path
+  geometry — not rebuilt by hand), just with `width`/`height` changed from 16 to 64. `opensnitch-ui`
+  resolves normally for the window/taskbar icon via `Icon=opensnitch-ui` in OpenSnitch's `.desktop`
+  entry. **The live tray glyph itself cannot be intercepted this way**: reading `service.py`'s
+  `_setup_icons()`/`_setup_tray()` shows the installed opensnitch-ui (PyQt) build always loads a raw
+  `QPixmap` from its own bundled `res/icon-white.svg`/`icon-off.png`/etc. by direct file path, never
+  through `QIcon.fromTheme()` — no icon-theme filename reaches it, regardless of directory or name.
+- `com.ranfdev.DistroShelf-symbolic.svg` (apps) — DistroShelf's own symbolic mark, copied from
+  `hicolor/symbolic/apps/com.ranfdev.DistroShelf-symbolic.svg` as shipped by its Flatpak
+  (`com.ranfdev.DistroShelf`), with its fill swapped from a literal `#2e3436` to `currentColor` and
+  geometry otherwise untouched. This is the exact `Icon=` name in this machine's *active*
+  `~/.local/share/applications/com.ranfdev.DistroShelf.desktop` override (a user-level override that
+  takes priority over the Flatpak's own exported `.desktop`, which uses the non-symbolic
+  `Icon=com.ranfdev.DistroShelf` instead).
+- `claude-desktop.svg` (apps) and `claude-tray.svg` (status) — Claude Desktop's 12-point asterisk
+  mark. No vector source exists anywhere in the installed package (checked the Papirus theme and
+  every bundled SVG under `resources/ion-dist/` — all onboarding/illustration art, not the logo
+  itself), so this was measured from the raster asset's own pixel data: `resources/icon.png`
+  (512×512) thresholded on channel values to isolate the cream mark from the orange background,
+  traced with Moore-neighbour boundary tracing (8-connectivity; confirmed a single simply-connected
+  blob with no interior holes first), then simplified with Douglas-Peucker (epsilon 2.5px in the
+  512px source) down to 75 vertices — not eyeballed. `resources/TrayIconLinux(-Dark).png` (64×64) was
+  checked separately and is the same mark at the same aspect ratio (bbox exactly square in both
+  rasters), so one traced path serves both files. **The live tray glyph cannot be intercepted this
+  way either**: `strings`-ing `resources/app.asar` shows Claude Desktop's own Electron code picks its
+  tray file by literal bundled filename (`TrayIconLinux.png` or `TrayIconLinux-Dark.png`, chosen by
+  GNOME/dark-theme detection, not by any XDG icon name) and loads it by direct path. `claude-desktop`
+  under `apps/scalable` *does* correctly override the window/taskbar icon, since `Icon=claude-desktop`
+  in the `.desktop` entry is a real hicolor-style theme lookup (confirmed resolving against the
+  installed `YAMIS-Citadel` via `QIcon.fromTheme()`).
+- `cloudflare-warp-connected.svg` / `cloudflare-warp-disconnected.svg` (status) — the real Cloudflare
+  WARP tray cloud mark, distinct from `zero-trust-orange.svg` above (that one is the *app* icon, not
+  the tray glyph). Found by querying the live `warp-taskbar` process's own StatusNotifierItem
+  properties directly over D-Bus:
+  `busctl --user get-property com.cloudflare.WarpTaskbar /org/ayatana/NotificationItem/<id>
+  org.kde.StatusNotifierItem IconName`, which returned the literal absolute path
+  `/usr/lib/warp/data/flutter_assets/assets/tray_icons/pngs/disconnected.png` — not a theme name at
+  all. This confirms the running Flutter app sets its tray icon by direct file path, exactly like
+  OpenSnitch and Claude Desktop above, so **neither of these two files can intercept the live tray
+  either** — this is a real, verified characteristic of all three apps on this machine, not an
+  oversight in this repo's approach. The geometry itself is real vector data, not raster-traced
+  despite the tray assets shipping mainly as PNG/ICO: `cloudflare-warp-bin` also ships true vector
+  PDFs of each tray state at `.../assets/tray_icons/pdfs/{connected,disconnected,attention,
+  attention_disconnected}.pdf`; `pdftocairo -svg` on `connected.pdf` and `disconnected.pdf` recovers
+  their exact Bézier path data, used verbatim here inside a `translate()/scale()` sized to match this
+  repo's own `zero-trust-orange.svg` margin convention for a wide, full-bleed cloud silhouette (~3%
+  left/right margin, vertically centred — measured off `zero-trust-orange.svg` itself via the same
+  alpha-bbox technique as `matlab.svg`, rather than reusing the generic ~8% figure that fits a
+  taller/squarer mark). `attention.pdf`/`attention_disconnected.pdf` (the same cloud plus a red
+  exclamation badge) exist too but weren't converted — a faithful version would need the badge on its
+  own `class="ColorScheme-Highlight"` so it takes the accent gradient separately from the cloud body,
+  which wasn't done here.
 
-`gen_icons.py`'s `build()` walks this directory as a second source after the installed YAMIS copy,
-so `YAMIS-Citadel`/`YAMIS-Omega` gradient-colour these the same as everything else (verified: they
-show up in the `converted` count, not `untouched`). They're also installed as a separate small
-`YAMIS-MassEffect-Apps` theme that does `Inherits=YAMIS` in its `index.theme` instead of copying it
-— select it for the stock YAMIS look everywhere else, plus these icons, still tracking the live KDE
-colour scheme like the rest of YAMIS (`build_additions_theme()`).
+`gen_icons.py`'s `build()` walks `icon-additions/` as a second source after the installed YAMIS copy,
+so `YAMIS-Citadel`/`YAMIS-Omega` gradient-colour every file above the same as everything else
+(verified: all 10 show up in the `converted` count, not `untouched`, and each name resolves via
+`QIcon.fromTheme()` against the installed `YAMIS-Citadel` theme). They're also installed as a
+separate small `YAMIS-MassEffect-Apps` theme that does `Inherits=YAMIS` in its `index.theme` instead
+of copying it — select it for the stock YAMIS look everywhere else, plus these icons, still tracking
+the live KDE colour scheme like the rest of YAMIS (`build_additions_theme()`).
 
-Three of these (not Cloudflare, already covered) were prepared as a real contribution back to
-upstream YAMIS on Bitbucket — a fork-and-PR from this environment turned out to need the user's own
-Bitbucket credentials (SSH push works for git operations; opening a PR needs the account itself), so
-that's tracked outside this repo, not as a file here.
+**Tray icons in general, on this machine:** every status-icon-shaped app checked while building this
+list (OpenSnitch, Claude Desktop, Cloudflare WARP) turned out to set its live system-tray glyph by a
+direct bundled file path rather than an XDG icon-theme name, so `status/scalable/` overrides only
+help apps that genuinely do a themed lookup for their tray icon (confirmed working in general via the
+pre-existing `state-connected.svg`-style icons YAMIS/Papirus already ship) — none of the three checked
+here are such an app. The files are still included because they're correct, real, properly-sourced
+YAMIS-style conversions of the actual glyphs, useful if any of these apps changes how it loads its
+tray icon, or for any app that does support themed status icons.
+
+`matlab.svg` and `euro-office-lite.svg` (not Cloudflare, already covered by upstream) were prepared as
+a real contribution back to upstream YAMIS on Bitbucket — a fork-and-PR from this environment turned
+out to need the user's own Bitbucket credentials (SSH push works for git operations; opening a PR
+needs the account itself), so that's tracked outside this repo, not as a file here.
 
 **Limit that matters:** YAMIS only contains about 38 action icons and inherits the rest from
 `Papirus-Dark`, `breeze-dark` and others. Icons that come from those (toolbar glyphs such as
