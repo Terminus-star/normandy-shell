@@ -28,7 +28,7 @@ import re
 import shutil
 import sys
 
-from gen_theme import THEMES, hexs, mix, rgb
+from gen_theme import THEMES, color_scheme, hexs, mix, rgb
 
 BREEZE = "/usr/share/plasma/desktoptheme/default/"
 
@@ -236,6 +236,21 @@ def build(name, key, t, out_dir):
     meta = re.sub(r'"Name"\s*:\s*"Breeze"', f'"Name": "{t["title"]}"', meta)
     meta = re.sub(r'"Description"\s*:\s*"[^"]*"', f'"Description": "{t["title"]}: Breeze, with a gradient fill and the HUD\'s clock-bar border"', meta)
     open(meta_path, "w", encoding="utf-8").write(meta)
+    # This package (the "desktoptheme") has its own optional `colors` file, in the exact same
+    # [Colors:*] INI format as a KDE colour-scheme .colors file (confirmed against Breeze Dark's own
+    # /usr/share/plasma/desktoptheme/breeze-dark/colors) - PlasmaCore.Theme reads it for anything
+    # rendered through the Plasma theme system rather than plain KColorScheme/QPalette: Kirigami's
+    # "org.kde.desktop" style (System Settings' sidebar highlight, among others) and Plasma::Dialog-
+    # based popups (Dolphin's rich file-info tooltip is one - confirmed by a live, post-logout
+    # screenshot showing a literal black tooltip background despite gen_theme.py's own
+    # tooltip.base.color and [Colors:Tooltip] both being correct). BREEZE (the stock "default" theme
+    # this package forks) has no `colors` file of its own either, and neither did this fork - meaning
+    # anything routed through PlasmaCore.Theme for our OWN custom-named theme had no explicit source
+    # to read and fell through to Plasma's compiled-in internal defaults instead of this project's
+    # palette, which is where the black almost certainly comes from. Reusing gen_theme.py's own
+    # color_scheme() output verbatim - it's already the identical format - so this package's colours
+    # are guaranteed to match the KDE colour scheme exactly, not a second hand-maintained palette.
+    open(os.path.join(dest, "colors"), "w", encoding="utf-8").write(color_scheme(t))
     with open(os.path.join(dest, "NOTICE-MassEffect.md"), "w", encoding="utf-8") as f:
         f.write(
             f"# {name}\n\nFork of the **Breeze** Plasma Style (`default`), by the KDE Visual "
