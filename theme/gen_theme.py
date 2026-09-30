@@ -461,6 +461,20 @@ def kvantum(t, out_dir, base):
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
     svg, n_flattened = flatten_form_controls(svg)
     stats["form controls flattened"] = n_flattened
+    # KvSimplicityDark's stock SVG carries a "button-separator-normal" piece that is purely a
+    # presence marker for Kvantum's C++ (Style::Style() calls themeRndr_->elementExists(frameSpec
+    # .element + "-separator-normal") to decide joinedActiveTab_ - it never actually renders the
+    # marker itself: it's an invisible opacity:0 10x10 placeholder in the source). Its existence,
+    # combined with [%General] joined_inactive_tabs=true below, is what makes Simplicity's tabs
+    # merge into one continuous bar with only the active tab highlighted, instead of each tab
+    # rendering as its own separate boxed button. KvFlat has neither the flag nor any matching
+    # "<element>-separator-normal" piece under its own native "tab" family, and now that [Tab]
+    # points both bases at the shared "button" family (see the Tab fix above), the marker id it
+    # needs is "button-separator-normal" specifically - add it (as the same inert placeholder,
+    # verbatim) whenever it's missing, so both bases end up with identical joined-tab behaviour.
+    if 'id="button-separator-normal"' not in svg:
+        svg = svg.replace("</svg>", '<path style="opacity:0" id="button-separator-normal" '
+                                     'd="m 55,485 h 10 v 10 H 55 Z"/></svg>', 1)
     cfg = open(base["path"] + base["name"] + ".kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
@@ -559,6 +573,22 @@ def kvantum(t, out_dir, base):
     # kvconfig's author happened to pick. KvFlat's own explicit frame.top/bottom=4 stay as they are
     # (harmless - they already equal PanelButtonCommand's own forced 3+CHAMFER_BUMP=4 below).
     cfg = set_keys(cfg, "Tab", {"frame.element": "button", "interior.element": "button"})
+    # Simplicity's stock [%General] has three tab-bar behaviour flags that together produce its
+    # "merged into one bar, only the active tab highlighted" look - KvFlat's stock values (or
+    # absence of a value, defaulting false) produce its "every tab individually boxed" look instead:
+    #   joined_inactive_tabs=true (+ the button-separator-normal marker added to the SVG above) -
+    #     lets Kvantum draw adjacent inactive tabs without a separating box between them.
+    #   attach_active_tab=false - KvFlat had this *true*, which (per Kvantum.cpp's
+    #     PE_FrameTabBarBase handling) cuts a gap in the tab-bar's base line under the selected
+    #     tab so it visually detaches from the frame below; false draws that line uninterrupted,
+    #     which is what actually gives Simplicity's active tab its seamless, merged connection to
+    #     the pane beneath it - the opposite of what the flag's name suggests at a glance.
+    #   embedded_tabs=true - KvFlat lacks this key entirely (defaults false).
+    # Force all three onto KvFlat's values, verbatim, rather than guessing which one matters from
+    # the name alone - confirmed empirically with the offscreen kvantummanager harness that all
+    # three together are what's needed; joined_inactive_tabs alone was not sufficient by itself.
+    cfg = set_keys(cfg, "%General", {"joined_inactive_tabs": "true", "attach_active_tab": "false",
+                                      "embedded_tabs": "true"})
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
     cfg = set_keys(cfg, "GenericFrame",
