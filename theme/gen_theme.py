@@ -438,6 +438,40 @@ def flatten_form_controls(svg_text):
     return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
 
 
+def force_menu_highlight(svg_text, accent_hex):
+    """menuitem-pressed*/menuitem-toggled* (the selected/hovered row fill inside a dropdown menu or
+    combo popup - confirmed by rendering an actual QMenu offscreen with setActiveAction(), Kvantum
+    has no separate "focused" art for menu items so this pressed/toggled family is what renders for
+    the plain hover/keyboard-highlight case too) is untouched native art in both bases, recoloured
+    only by the generic hue-banding hex sweep like everything else. For KvSimplicityDark that sweep
+    happens to land on a bold, correctly-accented colour; for KvFlat its stock blue (#1376ab) bands
+    into another blue (#105D84 after mapping) instead - barely distinguishable from the theme's dark
+    backgrounds, reported as looking like a plain black highlight. Rather than trust hue-banding to
+    get every native family's "this is the accent-highlight colour" role right by luck, force this
+    one explicitly to the real accent colour, flat (no gradient) for a bold, unambiguous highlight,
+    on both bases uniformly - matching KvSimplicityDark's own already-correct look exactly instead of
+    leaving it to chance. menuitem-toggled* is a <use> alias of menuitem-pressed* in KvFlat (no fill
+    of its own - fixing menuitem-pressed fixes it too) but a distinct, separately-filled shape in
+    KvSimplicityDark, so both id families are matched; elements with no fill/style (pure <use> refs)
+    are simply left alone since there's nothing on them to recolour."""
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    q = lambda tag: f"{{{SVG_NS}}}{tag}"
+    target = re.compile(r"^menuitem-(pressed|toggled)(-.*)?$")
+    n = 0
+    for el in root.iter():
+        eid = el.get("id") or ""
+        if not target.match(eid):
+            continue
+        style = el.get("style")
+        if style is None or "fill" not in style:
+            continue  # a <use> alias or similar with no fill of its own
+        new_style = re.sub(r"fill:[^;]+", f"fill:{accent_hex}", style)
+        if new_style != style:
+            el.set("style", new_style)
+            n += 1
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
+
+
 def set_keys(cfg, section, keys):
     """Set key=value lines inside one [section] of a kvconfig, adding any that are missing."""
     m = re.search(rf"^\[{re.escape(section)}\]\n((?:[^\[\n][^\n]*\n)*)", cfg, re.M)
@@ -461,6 +495,8 @@ def kvantum(t, out_dir, base):
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
     svg, n_flattened = flatten_form_controls(svg)
     stats["form controls flattened"] = n_flattened
+    svg, n_menu_highlight = force_menu_highlight(svg, t["accent"])
+    stats["menu highlight forced to accent"] = n_menu_highlight
     # KvSimplicityDark's stock SVG carries a "button-separator-normal" piece that is purely a
     # presence marker for Kvantum's C++ (Style::Style() calls themeRndr_->elementExists(frameSpec
     # .element + "-separator-normal") to decide joinedActiveTab_ - it never actually renders the
@@ -485,9 +521,17 @@ def kvantum(t, out_dir, base):
         "mid.color": hexs(mix(P["panel"], P["panel2"], 0.6)), "highlight.color": t["accent"],
         "inactive.highlight.color": t["accent_dim"], "text.color": t["ink"], "window.text.color": t["ink"],
         "button.text.color": t["ink"], "disabled.text.color": hexs(mix(P["muted"], P["panel"], 0.45)),
-        "tooltip.text.color": t["ink"], "highlight.text.color": t["on_accent"],
+        "tooltip.text.color": t["ink"], "tooltip.base.color": t["panel2"],
+        "highlight.text.color": t["on_accent"],
         "link.color": t["link"], "link.visited.color": t["visited"],
     }
+    # This whole [GeneralColors] section gets replaced wholesale below, dropping every key not in
+    # the `general` dict above - including KvSimplicityDark's own stock tooltip.base.color=black
+    # (a literal CSS name, same class of gap as [TitleBar]'s text.normal.color=black fixed earlier,
+    # except this key was simply never carried into `general` at all, dropping to whatever Kvantum's
+    # own internal fallback for an unset "base" colour is - reported and confirmed as literal black
+    # tooltip backgrounds in both bases). tooltip.text.color alone was set, tooltip.base.color never
+    # was; added above, matching Colors:Tooltip's own BackgroundNormal (panel2) in color_scheme().
     body = "[GeneralColors]\n" + "\n".join(f"{k}={v}" for k, v in general.items()) + "\n"
     cfg = re.sub(r"\[GeneralColors\]\n(?:[^\[\n][^\n]*\n)*", lambda m: body, cfg, count=1)
     # KvFlat's stock [TitleBar] has text.normal.color=black - a literal CSS name, not a #hex, so
@@ -590,11 +634,19 @@ def kvantum(t, out_dir, base):
     # of adjacent toolbar buttons, always present; KvFlat drew no border at all in the unhovered
     # state (matching the reported "buttons only show on hover" symptom). Flipping just this one
     # key on KvFlat reproduced Simplicity's always-present grouped border exactly.
-    # Force all four onto KvFlat's values, verbatim, rather than guessing which one matters from
-    # the name alone - confirmed empirically with the offscreen kvantummanager/QToolBar harnesses
-    # that each addition was necessary; joined_inactive_tabs alone was not sufficient by itself.
+    # A fifth flag, combo_menu, routes QComboBox popups through [Menu]/[MenuItem] styling (Simplicity
+    # has it true) instead of the default [ItemView]/QListView path KvFlat falls back to without it.
+    # ItemView's own highlight/text colours already happened to be correct independently (verified
+    # with an offscreen QComboBox harness - no actual bug there), but this is still the same class of
+    # base divergence as the other four: sync it so KvFlat's combo popups go through the identical
+    # code path as Simplicity's, not just a different path that happens to look similar.
+    # Force all five onto KvFlat's values, verbatim, rather than guessing which one matters from
+    # the name alone - confirmed empirically with the offscreen kvantummanager/QToolBar/QComboBox
+    # harnesses that each addition was necessary; joined_inactive_tabs alone was not sufficient by
+    # itself.
     cfg = set_keys(cfg, "%General", {"joined_inactive_tabs": "true", "attach_active_tab": "false",
-                                      "embedded_tabs": "true", "group_toolbar_buttons": "true"})
+                                      "embedded_tabs": "true", "group_toolbar_buttons": "true",
+                                      "combo_menu": "true"})
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
     cfg = set_keys(cfg, "GenericFrame",
