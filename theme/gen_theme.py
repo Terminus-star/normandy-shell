@@ -438,6 +438,40 @@ def flatten_form_controls(svg_text):
     return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
 
 
+def chamfer_native_menu_corners(svg_text):
+    """KvFlat's own native "menu" popup art (frame.element=menu, real art, deliberately left as its
+    own family rather than repointed at the shared chamfered "common" family the way Simplicity's
+    [Menu] is - see the Menu-chamfer comment in kvantum() for why: "common"'s interior is
+    intentionally transparent everywhere, which only looks right for Simplicity because its
+    popup_blurring/blur_translucent settings put a real KWin blur behind that transparency; KvFlat
+    has neither, so a transparent "common" interior there would show raw desktop through the popup
+    with no blur to back it) turns out to already have ROUNDED corners, not sharp rectangular ones -
+    confirmed by reading menu-normal-topleft0/-bottomright0's own path data, each a cubic Bezier
+    curve tracing a rounded cut, nested one level inside the id Kvantum actually looks up
+    (<g id="menu-normal-topleft"><path id="menu-normal-topleft0" d="..."/></g> - the "0" id is a
+    draw-only child, confirmed unreferenced by any xlink:href anywhere in the file, so it's safe to
+    edit its geometry directly without chamfer_svg()'s remove-and-rebuild machinery or its
+    dangling-reference bookkeeping). The rest of each path (the straight H/V/Z edges) already forms
+    exactly the right-angle box this project's own chamfer convention needs - only the rounding
+    curve itself has to become a straight line to the same endpoint. A cubic curve command
+    "c x1,y1 x2,y2 x,y" already draws to its net endpoint (x,y) regardless of the control points;
+    replacing it with "l x,y" keeps that same endpoint but removes the curve, turning the rounded
+    cut into a straight 45-degree chamfer - the same shape this project's own chamfer_svg() draws
+    for every other family's topleft/bottomright corners, applied here as a minimal, targeted edit
+    instead of a wholesale rebuild. A no-op (0 matches) on bases without this native "menu" family."""
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    n = 0
+    for el in root.iter():
+        if el.get("id") not in ("menu-normal-topleft0", "menu-normal-bottomright0"):
+            continue
+        d = el.get("d", "")
+        new_d = re.sub(r"c\s*[-\d.]+,[-\d.]+\s+[-\d.]+,[-\d.]+\s+([-\d.]+,[-\d.]+)", r"l \1", d)
+        if new_d != d:
+            el.set("d", new_d)
+            n += 1
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
+
+
 def force_menu_highlight(svg_text, accent_hex):
     """menuitem-pressed*/menuitem-toggled* (the selected/hovered row fill inside a dropdown menu or
     combo popup - confirmed by rendering an actual QMenu offscreen with setActiveAction(), Kvantum
@@ -497,6 +531,8 @@ def kvantum(t, out_dir, base):
     stats["form controls flattened"] = n_flattened
     svg, n_menu_highlight = force_menu_highlight(svg, t["accent"])
     stats["menu highlight forced to accent"] = n_menu_highlight
+    svg, n_menu_chamfered = chamfer_native_menu_corners(svg)
+    stats["native menu corners chamfered"] = n_menu_chamfered
     # KvSimplicityDark's stock SVG carries a "button-separator-normal" piece that is purely a
     # presence marker for Kvantum's C++ (Style::Style() calls themeRndr_->elementExists(frameSpec
     # .element + "-separator-normal") to decide joinedActiveTab_ - it never actually renders the
@@ -605,6 +641,15 @@ def kvantum(t, out_dir, base):
         # blur_translucent/menu_blur_radius below - looked right, corners looked flat). Matching
         # GenericFrame's frame size makes the popup's chamfer read the same as every other framed
         # surface in the theme, without touching interior.element or any blur/opacity setting.
+    else:
+        # KvFlat: [Menu] keeps frame.element/interior.element="menu" (its own native, now-chamfered
+        # art - see chamfer_native_menu_corners()), but its stock frame.top/bottom/left/right=3 has
+        # the exact same "technically chamfered but visually imperceptible" problem the Simplicity
+        # branch above already hit at the same stock value - the corner piece's own 5-unit box
+        # stretches to whatever frame.* declares, so a 3px frame reads as barely more than a plain
+        # rectangle. Same fix, same size, for the same reason.
+        cfg = set_keys(cfg, "Menu", {f"frame.{side}": 4 + CHAMFER_BUMP
+                                      for side in ("top", "bottom", "left", "right")})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
     # (not its own native art) - that's an upstream authoring choice this project never touched,
     # not something gen_theme.py added, which is why Simplicity's tabs already came out chamfered
