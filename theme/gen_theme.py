@@ -547,6 +547,18 @@ def kvantum(t, out_dir, base):
         # blur_translucent/menu_blur_radius below - looked right, corners looked flat). Matching
         # GenericFrame's frame size makes the popup's chamfer read the same as every other framed
         # surface in the theme, without touching interior.element or any blur/opacity setting.
+    # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
+    # (not its own native art) - that's an upstream authoring choice this project never touched,
+    # not something gen_theme.py added, which is why Simplicity's tabs already came out chamfered
+    # and gradient-filled "for free". KvFlat's stock [Tab] instead points at its own separate,
+    # untouched native "tab" family (confirmed real art exists under those ids, so chamfer_svg()
+    # correctly left it alone - it's not part of the button/tbutton/lineedit/common REPLACED set),
+    # so KvFlat's tabs stayed flat while every other chamfered-family surface (buttons, fields,
+    # frames) got the new look. Force both bases onto "button" uniformly, matching Simplicity's own
+    # existing (and already-validated) choice, rather than leaving it to whichever each stock
+    # kvconfig's author happened to pick. KvFlat's own explicit frame.top/bottom=4 stay as they are
+    # (harmless - they already equal PanelButtonCommand's own forced 3+CHAMFER_BUMP=4 below).
+    cfg = set_keys(cfg, "Tab", {"frame.element": "button", "interior.element": "button"})
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
     cfg = set_keys(cfg, "GenericFrame",
