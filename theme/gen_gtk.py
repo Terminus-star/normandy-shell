@@ -2,7 +2,12 @@
 """Fork the system's Breeze Dark GTK theme into Citadel and Omega variants.
 
     gen_gtk.py <out-dir>            write MassEffectCitadel-gtk/ and MassEffectOmega-gtk/
-    gen_gtk.py <out-dir> --install  also copy into ~/.local/share/themes
+    gen_gtk.py <out-dir> --install  also copy into ~/.local/share/themes, and sync
+                                     ~/.config/gtk-{3,4}.0/colors.css to whichever theme is active
+                                     (see sync_user_colors_css - KDE's colorreload-gtk-module owns
+                                     that file at a higher CSS priority than gtk-theme-name, so
+                                     without this an --install can silently leave GTK apps rendering
+                                     a stale/different palette even though settings.ini looks right)
 
 This covers the "GTK apps" line in theme/README.md's "Not done yet" list: KDE Plasma desktops
 routinely run GTK3 and GTK4 apps (Firefox, GIMP, most GNOME apps) alongside Kvantum-skinned Qt
@@ -314,11 +319,75 @@ def build(name, t, out_dir):
     return dest, tokens
 
 
+def active_gtk_theme_name(default_name):
+    """Which MassEffect*-gtk theme --install should treat as 'the one currently selected', so it
+    knows which palette to sync into the ~/.config user-css override (see sync_user_colors_css).
+    Reads gtk-theme-name out of ~/.config/gtk-3.0/settings.ini if it already names one of ours;
+    falls back to default_name (the first THEMES entry, Citadel) otherwise - covers first install,
+    a hand-edited settings.ini pointing elsewhere, or no settings.ini at all."""
+    path = os.path.expanduser("~/.config/gtk-3.0/settings.ini")
+    if not os.path.exists(path):
+        return default_name
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if line.startswith("gtk-theme-name="):
+            value = line.split("=", 1)[1].strip()
+            if value.startswith("MassEffect") and value.endswith("-gtk"):
+                return value
+    return default_name
+
+
+def sync_user_colors_css(dest):
+    """Regenerate ~/.config/gtk-3.0/colors.css and gtk-4.0/colors.css from this theme's own
+    @define-color block, and make sure gtk.css @imports it.
+
+    Why this has to happen: KDE's colorreload-gtk-module (part of plasma-integration/kde-gtk-config)
+    owns ~/.config/gtk-{3,4}.0/gtk.css -> colors.css as a live "recolour GTK to match the current
+    Plasma colour scheme" mechanism, independent of gtk-theme-name. GTK loads that colors.css at
+    GTK_STYLE_PROVIDER_PRIORITY_USER (800), strictly above any theme's own gtk.css at
+    PRIORITY_THEME (200) - so whatever colorreload last wrote there silently wins over
+    gtk-theme-name's actual selection for every @define-color name the two files share, no matter
+    which MassEffect*-gtk theme is picked in settings.ini. Confirmed empirically while diagnosing a
+    report of GTK apps rendering a stale/other theme despite gtk-theme-name and gsettings both
+    correctly reading MassEffectCitadel-gtk: forcing GTK_THEME=MassEffectOmega-gtk in a real
+    Gtk.OffscreenWindow render still produced Citadel's pixels, because colors.css (not gtk.css) was
+    the provider actually resolving those names; swapping colors.css's content between the two
+    themes' own blocks (settings.ini unchanged throughout) flipped the rendered pixels to match
+    colors.css every time - proof colors.css is what wins. This does not touch KDE's own regeneration
+    trigger (Plasma colour-scheme changes will still rewrite colors.css going forward, from
+    kdeglobals' Colors:* groups, which this project's own apply-global-theme.sh / gen_theme.py keep
+    in sync with the same palette) - it only makes sure a *fresh install/activation* doesn't leave
+    colors.css pointing at whatever it happened to hold before (a different theme, or a leftover from
+    a theme this project didn't generate, e.g. Dracula), by writing it to match this project's own
+    default/active theme immediately.
+    """
+    for ver in GTK_VERSIONS:
+        cfg_dir = os.path.expanduser(f"~/.config/{ver}")
+        os.makedirs(cfg_dir, exist_ok=True)
+        src_css = os.path.join(dest, ver, "gtk.css")
+        lines = [l for l in open(src_css, encoding="utf-8") if l.startswith("@define-color")]
+        colors_path = os.path.join(cfg_dir, "colors.css")
+        open(colors_path, "w", encoding="utf-8").write("".join(lines))
+        gtk_css_path = os.path.join(cfg_dir, "gtk.css")
+        if not os.path.exists(gtk_css_path):
+            open(gtk_css_path, "w", encoding="utf-8").write("@import 'colors.css';")
+        else:
+            existing = open(gtk_css_path, encoding="utf-8").read()
+            if "colors.css" not in existing:
+                # Don't blindly clobber a gtk.css that may have unrelated hand-authored rules in
+                # it - just make sure our override is actually wired in, appended not replacing.
+                open(gtk_css_path, "a", encoding="utf-8").write("\n@import 'colors.css';\n")
+        print(f"   synced ~/.config/{ver}/colors.css ({len(lines)} swatches) so the KDE GTK-sync "
+              "override matches the active theme instead of silently outranking it")
+
+
 def main():
     out = sys.argv[1]
     install = "--install" in sys.argv
     failed = False
     generated = {}
+    default_name = f"MassEffect{next(iter(THEMES.values()))['name']}-gtk"
+    active_name = active_gtk_theme_name(default_name) if install else None
     for key, t in THEMES.items():
         name = f"MassEffect{t['name']}-gtk"
         dest, tokens = build(name, t, out)
@@ -348,7 +417,12 @@ def main():
             if os.path.exists(target):
                 shutil.rmtree(target)
             shutil.copytree(dest, target)
-            print(f"   installed -> {target} (nothing activated)")
+            if name == active_name:
+                print(f"   installed -> {target} (active theme - syncing user colors.css override)")
+                sync_user_colors_css(dest)
+            else:
+                print(f"   installed -> {target} (not the active theme - gtk-theme-name/colors.css "
+                      "left alone; switch to it and rerun --install to sync)")
     sys.exit(1 if failed else 0)
 
 

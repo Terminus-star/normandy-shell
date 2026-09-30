@@ -428,6 +428,20 @@ cases (both themes, both fills). Disabled-widget text reuses `gen_theme.py`'s ow
 `disabled.text.color` formula (`mix(muted, panel, 0.45)`) rather than a separate hand-picked value, so
 Kvantum and GTK dim disabled text the same amount.
 
+`--install` also calls `sync_user_colors_css()`, which rewrites `~/.config/gtk-{3,4}.0/colors.css`
+from the *active* MassEffect*-gtk theme's own `@define-color` block (only the theme currently named
+in `~/.config/gtk-3.0/settings.ini`; the other stays untouched until you switch to it and rerun
+`--install`). This isn't cosmetic: KDE's `colorreload-gtk-module` owns `gtk.css → colors.css` as a
+live "recolour GTK to match the current Plasma colour scheme" mechanism, and loads `colors.css` at
+`GTK_STYLE_PROVIDER_PRIORITY_USER` (800) - strictly above any theme's own `gtk.css` at
+`PRIORITY_THEME` (200). That means whatever `colorreload` last wrote there silently outranks
+`gtk-theme-name`'s actual selection for every `@define-color` name the two files share, regardless
+of what settings.ini or `gsettings` say - confirmed by forcing a different `GTK_THEME` in a real
+`Gtk.OffscreenWindow` render and finding it still rendered the *old* `colors.css` content, then
+flipping `colors.css`'s content alone (settings.ini untouched) and watching the rendered pixels
+follow it exactly. `sync_user_colors_css()` never overwrites a `gtk.css` that already has unrelated
+rules in it - it only appends the `@import 'colors.css'` line if that import isn't already present.
+
 Not touched: raster `assets/` (arrow/scrollbar glyphs) are copied unchanged — most of Breeze-Dark's
 chrome icons are `-gtk-recolor()`'d SVGs that already follow `@theme_text_color_breeze` etc. at
 runtime, but a few are plain PNGs with baked-in neutral grey, left alone like this suite already
@@ -464,14 +478,19 @@ gtk-3.0 output, not an independent render of its own.
 
 ## Not done yet
 
-- **Still KvFlat's shapes:** tabs, menus, tooltips, group boxes, scrollbars, sliders, check and radio
-  boxes, list rows. They are recoloured but not chamfered or gradient-filled.
+- **Still KvFlat's shapes:** group boxes, scrollbars, sliders, check and radio boxes, list rows.
+  They are recoloured but not chamfered or gradient-filled (tabs, menus/combo popups and tooltips
+  were - see the Kvantum section above for the `[Tab]`/`[Menu]`/`combo_menu`/`tooltip.base.color`
+  fixes that brought KvFlat up to Simplicity's level).
 - **Still flat, in the Plasma Style:** `frame.svg`, `button.svg`, `lineedit.svg`, `listitem.svg`,
   and `translucentbackground.svg` — retinted only, no gradient or border (see above).
 - **Not confirmed live:** the Plasma Style's gradient and border were verified by isolated
   per-piece render and pixel math (see above), not by applying the theme on the live desktop.
-- **GTK4 apps on libadwaita** (see above) and **gtk-4.0 not pixel-rendered** (CSS-parse + identical-
-  block checked against the pixel-verified gtk-3.0 output instead — see above).
+- **GTK4 apps on libadwaita** and **gtk-4.0 not pixel-rendered** (CSS-parse + identical-block
+  checked against the pixel-verified gtk-3.0 output instead — see above). GTK4 apps built on
+  libadwaita (GNOME Text Editor, Settings, most new GNOME apps) mostly ignore gtk-4.0/gtk.css
+  regardless - a libadwaita limitation inherited unchanged from Breeze-Dark, not something this
+  fork can reach without a separate libadwaita override layer.
 - **Window decorations**.
 - A Look-and-Feel package that bundles all of it (color scheme, cursor, wallpaper) so one click
   applies everything. Kvantum's theme still has to be set with `kvantummanager`.
