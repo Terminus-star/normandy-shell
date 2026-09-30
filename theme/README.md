@@ -315,6 +315,14 @@ licences), but that is not done.
   and `translucentbackground.svg` — retinted only, no gradient or border (see above).
 - **Not confirmed live:** the Plasma Style's gradient and border were verified by isolated
   per-piece render and pixel math (see above), not by applying the theme on the live desktop.
-- **Window decorations**, **GTK apps**.
+- **Window decorations**.
+- **GTK apps: libadwaita.** `gen_gtk.py` forks Breeze-Dark's real gtk-3.0/gtk-4.0 stylesheets into
+  MassEffectCitadel-gtk/MassEffectOmega-gtk and `--install` syncs the active one into
+  `~/.local/share/themes` and into `~/.config/gtk-{3,4}.0/colors.css` (see its own docstring for why
+  that second part matters: KDE's colorreload-gtk-module owns that file at a higher CSS priority than
+  gtk-theme-name and will silently outrank it otherwise). GTK4 apps built on libadwaita (GNOME Text
+  Editor, Settings, most new GNOME apps) mostly ignore gtk-4.0/gtk.css regardless - a libadwaita
+  limitation inherited unchanged from Breeze-Dark, not something this fork can reach without a
+  separate libadwaita override layer.
 - A Look-and-Feel package that bundles all of it (color scheme, cursor, wallpaper) so one click
   applies everything. Kvantum's theme still has to be set with `kvantummanager`.
