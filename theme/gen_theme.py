@@ -584,11 +584,17 @@ def kvantum(t, out_dir, base):
     #     which is what actually gives Simplicity's active tab its seamless, merged connection to
     #     the pane beneath it - the opposite of what the flag's name suggests at a glance.
     #   embedded_tabs=true - KvFlat lacks this key entirely (defaults false).
-    # Force all three onto KvFlat's values, verbatim, rather than guessing which one matters from
-    # the name alone - confirmed empirically with the offscreen kvantummanager harness that all
-    # three together are what's needed; joined_inactive_tabs alone was not sufficient by itself.
+    # A fourth flag, group_toolbar_buttons, is the same idea applied to toolbar buttons instead of
+    # tabs: Simplicity has it true, KvFlat false. Confirmed with an isolated QToolBar+QToolButton
+    # (autoRaise) harness: Simplicity draws one continuous chamfered border around the whole group
+    # of adjacent toolbar buttons, always present; KvFlat drew no border at all in the unhovered
+    # state (matching the reported "buttons only show on hover" symptom). Flipping just this one
+    # key on KvFlat reproduced Simplicity's always-present grouped border exactly.
+    # Force all four onto KvFlat's values, verbatim, rather than guessing which one matters from
+    # the name alone - confirmed empirically with the offscreen kvantummanager/QToolBar harnesses
+    # that each addition was necessary; joined_inactive_tabs alone was not sufficient by itself.
     cfg = set_keys(cfg, "%General", {"joined_inactive_tabs": "true", "attach_active_tab": "false",
-                                      "embedded_tabs": "true"})
+                                      "embedded_tabs": "true", "group_toolbar_buttons": "true"})
     cfg = set_keys(cfg, "PanelButtonCommand",
                     {f"frame.{side}": 3 + CHAMFER_BUMP for side in ("top", "bottom", "left", "right")})
     cfg = set_keys(cfg, "GenericFrame",
