@@ -476,7 +476,13 @@ def kvantum(t, out_dir, base):
     }
     body = "[GeneralColors]\n" + "\n".join(f"{k}={v}" for k, v in general.items()) + "\n"
     cfg = re.sub(r"\[GeneralColors\]\n(?:[^\[\n][^\n]*\n)*", lambda m: body, cfg, count=1)
-    cfg = re.sub(r"(text\.[a-z]+\.color)=white\b", lambda m: f"{m.group(1)}={t['ink']}", cfg)
+    # KvFlat's stock [TitleBar] has text.normal.color=black - a literal CSS name, not a #hex, so
+    # it slipped past both this substitution (white-only, until now) and the #hex sweep below,
+    # surviving unconverted into a dark-on-dark, unreadable title. Catch bare "black" the same as
+    # "white": both are the stock author's guess at a readable text colour for whatever background
+    # they assumed, and t['ink'] is this theme's own correct answer to that regardless of which
+    # literal they picked.
+    cfg = re.sub(r"(text\.[a-z]+\.color)=(?:white|black)\b", lambda m: f"{m.group(1)}={t['ink']}", cfg)
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
     cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({base['name']}), recoloured for Mass Effect HUD")
     cfg = cfg.replace(base["comment"], f"comment={t['title']}: {base['name']} recoloured")
@@ -558,7 +564,14 @@ def kvantum(t, out_dir, base):
     cfg = set_keys(cfg, "LineEdit", {"text.margin.left": 2 + FRAME_BUMP, "text.margin.right": 2 + FRAME_BUMP})
     # Text on the strong fills: pressed buttons and selected list rows are accent-coloured (dark text);
     # menu hover uses the focus family (light text, already set by the recolour).
-    cfg = set_keys(cfg, "PanelButtonCommand", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
+    # text.focus.color isn't touched by the white/black substitution above (each base's stock
+    # value there is an arbitrary hex, not a named colour) - left alone, Simplicity's hover text
+    # lands on a peachy accent-adjacent tone (#FDC8A0) while KvFlat's lands on blue (#41B0E8),
+    # same semantic state rendered as two different hues for no reason. t["focus"] is already this
+    # theme's own colour for exactly this state everywhere else (DecorationFocus, LineEdit's
+    # focused border, ...), so use it here too.
+    cfg = set_keys(cfg, "PanelButtonCommand", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"],
+                                                "text.focus.color": t["focus"]})
     cfg = set_keys(cfg, "PanelButtonTool", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
     cfg = set_keys(cfg, "ItemView", {"text.press.color": t["on_accent"], "text.toggle.color": t["on_accent"]})
     d = os.path.join(out_dir, "Kvantum", name)
