@@ -23,6 +23,16 @@
 # theme's contents/defaults, for documentation/portability) is silently ignored the same way font=
 # was. Set it directly here via Plasma's scripting API instead.
 #
+# A third, unrelated gap: Plasma keeps its own disk cache of each theme's resolved SVG/colour data
+# (~/.cache/plasma_theme_<name>.kcache, a KSharedDataCache binary blob - confirmed up to 17MB on a
+# long-lived session) plus a generic ~/.cache/ksvg-elements lookup cache. Neither reliably
+# invalidates itself just because gen_theme.py/gen_plasma_style.py wrote new files underneath it -
+# confirmed by a live bug report that survived a full logout/login: Dolphin's Plasma::Dialog-based
+# tooltip kept rendering with stale (black) colours from before a desktoptheme `colors` file was
+# added, even though the file on disk was already correct. Cleared here, every time, rather than
+# only when manually diagnosed - it's small, self-regenerating, and the alternative is a theme
+# change silently not taking effect with no visible error.
+#
 # Usage: theme/apply-global-theme.sh ME-Citadel|YoRHaOS
 set -euo pipefail
 
@@ -44,6 +54,9 @@ case "$THEME" in
     exit 1
     ;;
 esac
+
+rm -f ~/.cache/plasma_theme_MassEffectCitadel.kcache ~/.cache/plasma_theme_MassEffectOmega.kcache \
+      ~/.cache/ksvg-elements
 
 kwriteconfig6 --file kdeglobals --group General --key font "$FONT"
 kwriteconfig6 --file kdeglobals --group General --key menuFont "$FONT"
