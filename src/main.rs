@@ -10,6 +10,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const APP_ID: &str = "io.github.terminus_star.MassEffectHud";
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
@@ -1048,10 +1050,42 @@ fn format_rate(bytes_per_sec: f64) -> String {
     }
 }
 
+// Set (async-signal-safe: only an atomic store) by the SIGTERM/SIGINT handler below, polled on
+// the main loop to request a clean app.quit(). This process installed no signal handler at all
+// before this change, relying on the OS default disposition for SIGTERM (immediate termination,
+// no GTK/GLib/Wayland teardown) - confirmed that a raw `kill -TERM` against both the old and new
+// binary exits within ~100-200ms either way, so this change alone isn't proven to be the cause of
+// a reported logout/shutdown delay (that symptom didn't reproduce against a plain signal in
+// isolation - most likely explanation is something at the Plasma session-management or compositor
+// level that behaves differently from a bare `kill`, which would need a real end-to-end logout to
+// diagnose further). Still worth doing regardless: app.quit() drops every window - and the
+// layer-shell surfaces + Wayland objects owned by them - through their normal Drop/dispose path
+// before the process exits, an explicit clean teardown instead of relying on the compositor to
+// infer one from a dead socket. If the delay persists after this, it isn't this process's signal
+// handling.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_shutdown(_signum: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
 fn main() -> glib::ExitCode {
     load_bundled_font();
+    unsafe {
+        libc::signal(libc::SIGTERM, request_shutdown as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, request_shutdown as *const () as libc::sighandler_t);
+    }
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
+    let quit_app = app.clone();
+    glib::timeout_add_local(Duration::from_millis(200), move || {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            quit_app.quit();
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
     app.run()
 }
 
