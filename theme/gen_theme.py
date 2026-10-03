@@ -212,6 +212,10 @@ def make_mapper(t):
 
 # ------------------------------------------------------------------ chamfered frames + gradients
 CHAMFER = 6          # frame width in px; also the size of the cut, so the cut fits the 9-slice exactly
+TOOLTIP_CHAMFER = 14 # [ToolTip] only - a bigger, more visible cut than every other framed surface
+                      # uses, requested once the shared chamfer read as too subtle on tooltips
+                      # specifically. Must match frame.top/bottom/left/right in kvconfig()'s
+                      # [ToolTip] block below, and stay <= 20 (see frame_pieces()'s docstring).
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK = "http://www.w3.org/1999/xlink"
 SIDES = ("topleft", "topright", "bottomleft", "bottomright", "top", "bottom", "left", "right")
@@ -260,11 +264,13 @@ def _poly(points, fill):
     return f'<polygon points="{" ".join(f"{px},{py}" for px, py in points)}" fill="{fill}"/>'
 
 
-def frame_pieces(fam, state, spec, x0, y0):
+def frame_pieces(fam, state, spec, x0, y0, chamfer=None):
     """The interior plus 8 frame pieces of one widget state, each as a group whose bounding box is
     exactly its piece (a transparent rect guarantees that), with borders drawn as filled shapes
-    inside the box so Qt's scale-to-bounds rendering stays exact. Chamfer: top-left and bottom-right."""
-    c, L, d = CHAMFER, 20, 1.4142      # piece box, long side, diagonal border thickness
+    inside the box so Qt's scale-to-bounds rendering stays exact. Chamfer: top-left and bottom-right.
+    `chamfer` overrides the global CHAMFER for this call only (must stay <= L=20, the piece grid's
+    straight-edge length, or the corner boxes start overlapping the straight pieces)."""
+    c, L, d = chamfer if chamfer is not None else CHAMFER, 20, 1.4142      # piece box, long side, diagonal border thickness
     top, bot, bd = spec["top"], spec["bottom"], spec["border"]
     grad = f"url(#gr-{fam}-{state})" if top else None
     ft, fb = (top, bot) if top else (None, None)
@@ -411,11 +417,14 @@ def chamfer_svg(svg_text, t):
     # and remove - see [ToolTip]'s own comment in kvantum() for why), so it needs generating
     # unconditionally here too, the same way window-normal/dialog-normal are below - continuing
     # the same placement grid one slot past wherever combos left off, so it can never collide.
-    # frame_pieces_square(), not frame_pieces(): see its own docstring for why - the chamfer cut
-    # needs a genuinely transparent corner, which this project confirmed live doesn't composite
-    # correctly for this specific widget (renders solid black instead).
-    tooltip_chunk = frame_pieces_square("tooltip", "normal", spec["tooltip"]["normal"],
-                                         x0 + (len(combos) % 6) * 190, y0 + (len(combos) // 6) * 100)
+    # Chamfered (frame_pieces, not frame_pieces_square): the black-tooltip regression that
+    # looked like a transparent-corner compositing problem was actually [ToolTip]'s own
+    # shadow/blur layer (tooltip_shadow_depth/tooltip_blur_radius, now disabled above) painting
+    # black over the content - confirmed live by disabling just that, independently of the
+    # corner shape. With the real cause fixed, the transparent chamfer corners render fine.
+    tooltip_chunk = frame_pieces("tooltip", "normal", spec["tooltip"]["normal"],
+                                  x0 + (len(combos) % 6) * 190, y0 + (len(combos) // 6) * 100,
+                                  chamfer=TOOLTIP_CHAMFER)
     tooltip_xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(tooltip_chunk)}</svg>'
     for child in etree.fromstring(tooltip_xml.encode()):
         (defs if child.tag == q("linearGradient") else holder).append(child)
@@ -732,7 +741,7 @@ def kvantum(t, out_dir, base):
     # button's, so it's not just *a* chamfered popup but the chamfered popup that actually matches
     # what the tooltip looked right with.
     cfg = set_keys(cfg, "ToolTip", {"frame.element": "tooltip", "interior.element": "tooltip",
-                                     **{f"frame.{side}": 3 + CHAMFER_BUMP
+                                     **{f"frame.{side}": TOOLTIP_CHAMFER
                                         for side in ("top", "bottom", "left", "right")}})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
     # (not its own native art) - that's an upstream authoring choice this project never touched,
