@@ -644,8 +644,13 @@ def kvantum(t, out_dir, base):
     # chamfered, already used by the fixed [Menu] for a consistent look) for the border,
     # interior.element at "window" (the same already-chamfer_svg()-built gradient tile every
     # top-level window background uses, opaque by construction, no compositor/translucency
-    # dependency at all) for the fill.
-    cfg = set_keys(cfg, "ToolTip", {"frame.element": "common", "interior.element": "window"})
+    # dependency at all) for the fill. Stock frame.top/bottom/left/right=3 is uniform (no
+    # distortion risk) but, same lesson as [Menu] above, far smaller than "common" is built for
+    # elsewhere - the chamfer is technically there but reads as a plain rectangle at that size.
+    # Bumped to match.
+    cfg = set_keys(cfg, "ToolTip", {"frame.element": "common", "interior.element": "window",
+                                     **{f"frame.{side}": 4 + CHAMFER_BUMP
+                                        for side in ("top", "bottom", "left", "right")}})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
     # (not its own native art) - that's an upstream authoring choice this project never touched,
     # not something gen_theme.py added, which is why Simplicity's tabs already came out chamfered
