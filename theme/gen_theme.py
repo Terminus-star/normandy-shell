@@ -639,17 +639,25 @@ def kvantum(t, out_dir, base):
     # handling the way Qt's own private QTipLabel does - led to a real, separate gap in Kvantum's
     # polishing.cpp, patched and tested live, but confirmed NOT sufficient by itself: the tooltip
     # was still solid black with that patch active. Reverted that deployment since it wasn't the
-    # actual fix here; the dangling SVG reference below was.) Repoint both at real, existing
-    # families instead of the dangling "tooltip" one: frame.element at "common" (already
-    # chamfered, already used by the fixed [Menu] for a consistent look) for the border,
-    # interior.element at "window" (the same already-chamfer_svg()-built gradient tile every
-    # top-level window background uses, opaque by construction, no compositor/translucency
-    # dependency at all) for the fill. Stock frame.top/bottom/left/right=3 is uniform (no
-    # distortion risk) but, same lesson as [Menu] above, far smaller than "common" is built for
-    # elsewhere - the chamfer is technically there but reads as a plain rectangle at that size.
-    # Bumped to match.
-    cfg = set_keys(cfg, "ToolTip", {"frame.element": "common", "interior.element": "window",
-                                     **{f"frame.{side}": 4 + CHAMFER_BUMP
+    # actual fix here; the dangling SVG reference below was.)
+    #
+    # First attempt repointed frame.element at "common" and interior.element at "window"
+    # separately - two DIFFERENT families, each authored independently with no awareness of the
+    # other's geometry. "window" is a single flat rect with no inset logic of its own; painted on
+    # top of "common"'s border (renderInterior runs after renderFrame in Kvantum's own
+    # PE_PanelTipLabel handler), it plausibly covers the border's visible stroke entirely -
+    # confirmed live as both the border AND the chamfer being completely invisible, worse than
+    # the offscreen render alone suggested (that render's own border pixels turned out to be only
+    # the antialiased edge of the chamfer cut itself at very low, partial alpha, not a real
+    # full-perimeter stroke - a render artifact this test genuinely couldn't distinguish from the
+    # real thing, same class of offscreen-vs-live gap as the earlier translucency confusion).
+    #
+    # Fix: use ONE self-consistent family for both frame and interior instead of mixing two -
+    # "button", the same family PanelButtonCommand/GenericFrame already use, where border,
+    # chamfer and fill are authored together as one coherent piece set with correct insets
+    # between them by construction, not independently guessed at.
+    cfg = set_keys(cfg, "ToolTip", {"frame.element": "button", "interior.element": "button",
+                                     **{f"frame.{side}": 3 + CHAMFER_BUMP
                                         for side in ("top", "bottom", "left", "right")}})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
     # (not its own native art) - that's an upstream authoring choice this project never touched,
