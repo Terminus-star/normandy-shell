@@ -624,6 +624,28 @@ def kvantum(t, out_dir, base):
     # repoint above by itself.
     cfg = set_keys(cfg, "%General", {"popup_blurring": "true", "blur_translucent": "true",
                                       "menu_blur_radius": "2", "tooltip_blur_radius": "2"})
+    # [ToolTip]'s stock config (both bases - confirmed identical) explicitly declares
+    # frame.element=tooltip and interior.element=tooltip of its own (an earlier pass at this
+    # mis-read a truncated grep of this exact section and concluded it fell through to
+    # GenericFrame's inherited "common" instead - it doesn't; re-confirmed by reading the full,
+    # untruncated stock section directly). The actual bug: neither base's SVG has ANY
+    # id="tooltip-normal*" art at all (grepped both directly, zero matches) - a dangling
+    # kvconfig-to-SVG reference in upstream Kvantum itself, the same bug class already found and
+    # fixed for [Menu] -> "menu-normal" earlier in this project (KvSimplicityDark only, there -
+    # here it's both bases). With nothing to render for either the frame or the interior, Kvantum
+    # paints nothing at all - on a window surface that isn't real-compositor-translucent, nothing
+    # painted defaults to solid black, confirmed live. (A side theory - that the actual rendering
+    # widget, KDE Frameworks' KToolTipWidget, never gets registered for Kvantum's translucency
+    # handling the way Qt's own private QTipLabel does - led to a real, separate gap in Kvantum's
+    # polishing.cpp, patched and tested live, but confirmed NOT sufficient by itself: the tooltip
+    # was still solid black with that patch active. Reverted that deployment since it wasn't the
+    # actual fix here; the dangling SVG reference below was.) Repoint both at real, existing
+    # families instead of the dangling "tooltip" one: frame.element at "common" (already
+    # chamfered, already used by the fixed [Menu] for a consistent look) for the border,
+    # interior.element at "window" (the same already-chamfer_svg()-built gradient tile every
+    # top-level window background uses, opaque by construction, no compositor/translucency
+    # dependency at all) for the fill.
+    cfg = set_keys(cfg, "ToolTip", {"frame.element": "common", "interior.element": "window"})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
     # (not its own native art) - that's an upstream authoring choice this project never touched,
     # not something gen_theme.py added, which is why Simplicity's tabs already came out chamfered
