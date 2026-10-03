@@ -698,8 +698,15 @@ def kvantum(t, out_dir, base):
     # getValue(KSL("Hacks"), KSL("blur_translucent")). Putting it in [%General] (as before) meant
     # it was silently ignored - hspec_.blur_translucent stayed at its false default regardless.
     cfg = set_keys(cfg, "%General", {"popup_blurring": "true",
-                                      "menu_blur_radius": "2", "tooltip_blur_radius": "2"})
+                                      "menu_blur_radius": "2", "tooltip_blur_radius": "0",
+                                      "tooltip_shadow_depth": "0"})
     cfg = set_keys(cfg, "Hacks", {"blur_translucent": "true"})
+    # Confirmed live: KToolTipWidget's shadow+blur compositing (tooltip_shadow_depth/
+    # tooltip_blur_radius > 0) painted black over the tooltip's own content instead of a soft
+    # shadow - disabling both made the border render correctly (light blue, as intended) where
+    # every nonzero combination had been solid black. Menu's own shadow/blur (menu_shadow_depth,
+    # menu_blur_radius above) is untouched - this is specific to [ToolTip], whose widget
+    # (KToolTipWidget) isn't the QTipLabel Kvantum's shadow code is written against.
     # [ToolTip]'s stock config (both bases - confirmed identical) declares frame.element=tooltip
     # and interior.element=tooltip of its own, but neither base's SVG has ANY id="tooltip-normal*"
     # art at all (grepped both directly, zero matches) - a dangling kvconfig-to-SVG reference in
