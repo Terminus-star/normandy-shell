@@ -685,8 +685,16 @@ def kvantum(t, out_dir, base):
     # position has no corner geometry to distort, so it can safely differ from top/bottom.
     CHAMFER_BUMP = 1
     FRAME_BUMP = 2
-    cfg = set_keys(cfg, "Menu", {"frame.element": "common", "interior.element": "common",
-                                  **{f"frame.{side}": 4 + CHAMFER_BUMP
+    # frame.element/interior.element="tooltip" (not "common"): "common" has no fill of its own by
+    # design, relying entirely on KWin's blur-behind compositing to show anything in its interior -
+    # confirmed live this project's blur-behind registration is unreliable for popups (the same
+    # mechanism that painted [ToolTip] solid black, see its own comment below), and separately
+    # reported here as the menu occasionally falling back to full transparency when blur lags or
+    # never arrives. Reusing the "tooltip" family (same opaque navy gradient, same border, no
+    # dependency on compositor blur ever landing) removes that dependency entirely. frame.* must
+    # equal TOOLTIP_CHAMFER since it's literally the same SVG pieces being stretched.
+    cfg = set_keys(cfg, "Menu", {"frame.element": "tooltip", "interior.element": "tooltip",
+                                  **{f"frame.{side}": TOOLTIP_CHAMFER
                                      for side in ("top", "bottom", "left", "right")}})
     # Stock [Menu]'s own frame.top/bottom/left/right=3 is uniform (so not distorted the way
     # asymmetric values are - see below) but far smaller than "common" is built for elsewhere
@@ -694,28 +702,20 @@ def kvantum(t, out_dir, base):
     # 3px frame still keeps its 45-degree angle, but the diagonal cut ends up only ~1px, easy
     # to mistake for a plain rectangle. Matching GenericFrame's frame size makes the popup's
     # chamfer read the same as every other framed surface in the theme.
-    # KvSimplicityDark's stock [%General] already has these four; KvFlat's has none of them
-    # (confirmed: grepped for all six blur/translucency-related keys, KvFlat's kvconfig matched
-    # only composite=true and its own menu_shadow_depth, nothing else) - without them, "common"'s
-    # interior (intentionally empty/transparent everywhere, by design, so every surface that uses
-    # it reveals whatever KWin compositing or blur is supposed to be behind it) would render as
-    # plain transparent with nothing behind it: no blur, no tint, just a hole. These are what
-    # actually produce the translucent/blurred/gradient look, not the frame/interior.element
-    # repoint above by itself.
+    # menu_blur_radius/menu_shadow_depth and tooltip_blur_radius/tooltip_shadow_depth are all 0:
+    # both [Menu] and [ToolTip] now paint their own fully opaque gradient (the "tooltip" family)
+    # instead of relying on KWin's blur-behind compositing for their interior. Confirmed live that
+    # this compositing is unreliable for both popup types - for [ToolTip] it painted solid black
+    # over the content; for [Menu] it was reported to intermittently fail entirely, falling back to
+    # full transparency. Neither popup depends on it landing correctly anymore.
     # blur_translucent belongs in [Hacks], not [%General] - confirmed against stock
     # KvSimplicityDark.kvconfig and against Kvantum's own ThemeConfig.cpp, which reads it via
     # getValue(KSL("Hacks"), KSL("blur_translucent")). Putting it in [%General] (as before) meant
     # it was silently ignored - hspec_.blur_translucent stayed at its false default regardless.
     cfg = set_keys(cfg, "%General", {"popup_blurring": "true",
-                                      "menu_blur_radius": "2", "tooltip_blur_radius": "0",
-                                      "tooltip_shadow_depth": "0"})
+                                      "menu_blur_radius": "0", "tooltip_blur_radius": "0",
+                                      "menu_shadow_depth": "0", "tooltip_shadow_depth": "0"})
     cfg = set_keys(cfg, "Hacks", {"blur_translucent": "true"})
-    # Confirmed live: KToolTipWidget's shadow+blur compositing (tooltip_shadow_depth/
-    # tooltip_blur_radius > 0) painted black over the tooltip's own content instead of a soft
-    # shadow - disabling both made the border render correctly (light blue, as intended) where
-    # every nonzero combination had been solid black. Menu's own shadow/blur (menu_shadow_depth,
-    # menu_blur_radius above) is untouched - this is specific to [ToolTip], whose widget
-    # (KToolTipWidget) isn't the QTipLabel Kvantum's shadow code is written against.
     # [ToolTip]'s stock config (both bases - confirmed identical) declares frame.element=tooltip
     # and interior.element=tooltip of its own, but neither base's SVG has ANY id="tooltip-normal*"
     # art at all (grepped both directly, zero matches) - a dangling kvconfig-to-SVG reference in
