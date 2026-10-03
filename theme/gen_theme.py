@@ -304,6 +304,57 @@ def frame_pieces(fam, state, spec, x0, y0):
     return out
 
 
+def frame_pieces_square(fam, state, spec, x0, y0):
+    """Identical to frame_pieces() (same piece grid, same ids, same top/bottom/left/right edges)
+    except the two chamfered corners (topleft, bottomright) are square instead - fully filled,
+    L-shaped border, no diagonal cut and no transparent cutaway triangle - matching how
+    topright/bottomleft (always square) already render. For [ToolTip] specifically: the chamfer
+    cut depends on the corner's cutaway triangle being genuinely transparent, which in turn
+    depends on this project's established finding that KDE Frameworks' KToolTipWidget doesn't
+    reliably get real alpha-channel compositing the way Qt's own QTipLabel does - confirmed live,
+    the "transparent" corners rendered as solid black instead of showing anything through, at a
+    size (a tooltip's own corners are a much larger fraction of its total area than a window's)
+    where that reads as a black border rather than a subtle artifact. A square corner has no
+    pixel anywhere that depends on alpha compositing working correctly, sidestepping the problem
+    entirely rather than working around it."""
+    c, L = CHAMFER, 20
+    top, bot, bd = spec["top"], spec["bottom"], spec["border"]
+    grad = f"url(#gr-{fam}-{state})" if top else None
+    ft, fb = (top, bot) if top else (None, None)
+    pid = f"{fam}-{state}"
+
+    def piece(name, w, h, col, row, body):
+        ox, oy = x0 + col * 40, y0 + row * 40
+        shifted = body(ox, oy)
+        return (f'<g id="{pid}{name}"><rect x="{ox}" y="{oy}" width="{w}" height="{h}" fill="#000" fill-opacity="0"/>'
+                f'{shifted}</g>')
+
+    out = []
+    if top:
+        out.append(f'<linearGradient id="gr-{fam}-{state}" x1="0" y1="0" x2="0" y2="1">'
+                   f'<stop offset="0" stop-color="{top}"/><stop offset="1" stop-color="{bot}"/></linearGradient>')
+        out.append(f'<rect id="{pid}" x="{x0}" y="{y0 - 40}" width="{L}" height="{L}" fill="{grad}"/>')
+    else:
+        out.append(f'<rect id="{pid}" x="{x0}" y="{y0 - 40}" width="{L}" height="{L}" fill="#000" fill-opacity="0"/>')
+
+    def fillrect(x, y, w, h, colour):
+        return _rect(x, y, w, h, colour) if colour else ""
+
+    out.append(piece("-topleft", c, c, 0, 0, lambda x, y:
+                     fillrect(x, y, c, c, ft) + _rect(x, y, c, 1, bd) + _rect(x, y, 1, c, bd)))
+    out.append(piece("-topright", c, c, 1, 0, lambda x, y:
+                     fillrect(x, y, c, c, ft) + _rect(x, y, c, 1, bd) + _rect(x + c - 1, y, 1, c, bd)))
+    out.append(piece("-bottomleft", c, c, 2, 0, lambda x, y:
+                     fillrect(x, y, c, c, fb) + _rect(x, y + c - 1, c, 1, bd) + _rect(x, y, 1, c, bd)))
+    out.append(piece("-bottomright", c, c, 3, 0, lambda x, y:
+                     fillrect(x, y, c, c, fb) + _rect(x, y + c - 1, c, 1, bd) + _rect(x + c - 1, y, 1, c, bd)))
+    out.append(piece("-top", L, c, 0, 1, lambda x, y: fillrect(x, y, L, c, ft) + _rect(x, y, L, 1, bd)))
+    out.append(piece("-bottom", L, c, 1, 1, lambda x, y: fillrect(x, y, L, c, fb) + _rect(x, y + c - 1, L, 1, bd)))
+    out.append(piece("-left", c, L, 2, 1, lambda x, y: fillrect(x, y, c, L, grad) + _rect(x, y, 1, L, bd)))
+    out.append(piece("-right", c, L, 3, 1, lambda x, y: fillrect(x, y, c, L, grad) + _rect(x + c - 1, y, 1, L, bd)))
+    return out
+
+
 def chamfer_svg(svg_text, t):
     """Replace KvFlat's button, tool button, line edit and frame elements with chamfered, gradient
     ones under the same ids, and add a gradient window background. Fails loudly if any reference
@@ -360,8 +411,11 @@ def chamfer_svg(svg_text, t):
     # and remove - see [ToolTip]'s own comment in kvantum() for why), so it needs generating
     # unconditionally here too, the same way window-normal/dialog-normal are below - continuing
     # the same placement grid one slot past wherever combos left off, so it can never collide.
-    tooltip_chunk = frame_pieces("tooltip", "normal", spec["tooltip"]["normal"],
-                                  x0 + (len(combos) % 6) * 190, y0 + (len(combos) // 6) * 100)
+    # frame_pieces_square(), not frame_pieces(): see its own docstring for why - the chamfer cut
+    # needs a genuinely transparent corner, which this project confirmed live doesn't composite
+    # correctly for this specific widget (renders solid black instead).
+    tooltip_chunk = frame_pieces_square("tooltip", "normal", spec["tooltip"]["normal"],
+                                         x0 + (len(combos) % 6) * 190, y0 + (len(combos) // 6) * 100)
     tooltip_xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(tooltip_chunk)}</svg>'
     for child in etree.fromstring(tooltip_xml.encode()):
         (defs if child.tag == q("linearGradient") else holder).append(child)
