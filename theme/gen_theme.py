@@ -241,6 +241,14 @@ def surfaces(t):
                    "focused": dict(top=None, bottom=None, border=t["focus"]),
                    "pressed": dict(top=None, bottom=None, border=t["focus"]),
                    "toggled": dict(top=None, bottom=None, border=t["focus"])},
+        # Dedicated family for [ToolTip] - not reused from elsewhere. "button" has the same
+        # multi-piece chamfer+border construction but its own panel2-grey gradient, which looked
+        # like a regression once actually live (a flatter grey instead of the navy window
+        # gradient the tooltip looked right with before). "window" has the right gradient colour
+        # but is a single flat rect with no topleft/topright/etc pieces at all - chamfering it is
+        # structurally impossible, not just unconfigured. Same chamfer+border shape as "button",
+        # same gradient colours as the window background, in one new self-consistent family.
+        "tooltip": {"normal": dict(top=t["win_top"], bottom=t["win_bottom"], border=t["line"])},
     }
 
 
@@ -348,6 +356,15 @@ def chamfer_svg(svg_text, t):
         xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(chunk)}</svg>'
         for child in etree.fromstring(xml.encode()):
             (defs if child.tag == q("linearGradient") else holder).append(child)
+    # "tooltip" isn't part of combos (nothing in the source SVG ever had id="tooltip-*" to find
+    # and remove - see [ToolTip]'s own comment in kvantum() for why), so it needs generating
+    # unconditionally here too, the same way window-normal/dialog-normal are below - continuing
+    # the same placement grid one slot past wherever combos left off, so it can never collide.
+    tooltip_chunk = frame_pieces("tooltip", "normal", spec["tooltip"]["normal"],
+                                  x0 + (len(combos) % 6) * 190, y0 + (len(combos) // 6) * 100)
+    tooltip_xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(tooltip_chunk)}</svg>'
+    for child in etree.fromstring(tooltip_xml.encode()):
+        (defs if child.tag == q("linearGradient") else holder).append(child)
     # Window/dialog: two 40x40 tiles Kvantum stretches over each (same trick KvCyan uses), one
     # consistent gradient replacing KvSimplicityDark's own flat window fill and its separate,
     # differently-sourced dialog gradient. [WindowTranslucent]/[DialogTranslucent] already declare
@@ -624,39 +641,31 @@ def kvantum(t, out_dir, base):
     # repoint above by itself.
     cfg = set_keys(cfg, "%General", {"popup_blurring": "true", "blur_translucent": "true",
                                       "menu_blur_radius": "2", "tooltip_blur_radius": "2"})
-    # [ToolTip]'s stock config (both bases - confirmed identical) explicitly declares
-    # frame.element=tooltip and interior.element=tooltip of its own (an earlier pass at this
-    # mis-read a truncated grep of this exact section and concluded it fell through to
-    # GenericFrame's inherited "common" instead - it doesn't; re-confirmed by reading the full,
-    # untruncated stock section directly). The actual bug: neither base's SVG has ANY
-    # id="tooltip-normal*" art at all (grepped both directly, zero matches) - a dangling
-    # kvconfig-to-SVG reference in upstream Kvantum itself, the same bug class already found and
-    # fixed for [Menu] -> "menu-normal" earlier in this project (KvSimplicityDark only, there -
-    # here it's both bases). With nothing to render for either the frame or the interior, Kvantum
-    # paints nothing at all - on a window surface that isn't real-compositor-translucent, nothing
-    # painted defaults to solid black, confirmed live. (A side theory - that the actual rendering
-    # widget, KDE Frameworks' KToolTipWidget, never gets registered for Kvantum's translucency
-    # handling the way Qt's own private QTipLabel does - led to a real, separate gap in Kvantum's
-    # polishing.cpp, patched and tested live, but confirmed NOT sufficient by itself: the tooltip
-    # was still solid black with that patch active. Reverted that deployment since it wasn't the
-    # actual fix here; the dangling SVG reference below was.)
+    # [ToolTip]'s stock config (both bases - confirmed identical) declares frame.element=tooltip
+    # and interior.element=tooltip of its own, but neither base's SVG has ANY id="tooltip-normal*"
+    # art at all (grepped both directly, zero matches) - a dangling kvconfig-to-SVG reference in
+    # upstream Kvantum itself, the same bug class already found and fixed for [Menu] ->
+    # "menu-normal" earlier in this project. With nothing to render, Kvantum paints nothing, and
+    # nothing painted on a window surface that isn't real-compositor-translucent defaults to solid
+    # black, confirmed live.
     #
-    # First attempt repointed frame.element at "common" and interior.element at "window"
-    # separately - two DIFFERENT families, each authored independently with no awareness of the
-    # other's geometry. "window" is a single flat rect with no inset logic of its own; painted on
-    # top of "common"'s border (renderInterior runs after renderFrame in Kvantum's own
-    # PE_PanelTipLabel handler), it plausibly covers the border's visible stroke entirely -
-    # confirmed live as both the border AND the chamfer being completely invisible, worse than
-    # the offscreen render alone suggested (that render's own border pixels turned out to be only
-    # the antialiased edge of the chamfer cut itself at very low, partial alpha, not a real
-    # full-perimeter stroke - a render artifact this test genuinely couldn't distinguish from the
-    # real thing, same class of offscreen-vs-live gap as the earlier translucency confusion).
+    # Two earlier attempts at a fix both regressed live despite looking correct in an isolated
+    # offscreen render (a real, recurring limitation of that test for this specific widget, not a
+    # one-off): repointing frame.element at "common" and interior.element at "window" separately
+    # mixed two independently-authored families - "window" is a single flat rect with no inset
+    # logic, and painted after the frame (Kvantum's own PE_PanelTipLabel order), it covered the
+    # border entirely. Repointing both at "button" instead (self-consistent, correct insets by
+    # construction) fixed the border and chamfer in theory, but "button"'s own gradient is
+    # panel2-grey, not the navy window gradient the tooltip looked right with - a visible
+    # regression once actually live.
     #
-    # Fix: use ONE self-consistent family for both frame and interior instead of mixing two -
-    # "button", the same family PanelButtonCommand/GenericFrame already use, where border,
-    # chamfer and fill are authored together as one coherent piece set with correct insets
-    # between them by construction, not independently guessed at.
-    cfg = set_keys(cfg, "ToolTip", {"frame.element": "button", "interior.element": "button",
+    # Fix: a new, dedicated "tooltip" family (added to surfaces() and generated unconditionally
+    # in chamfer_svg(), the same way window-normal/dialog-normal are) - same chamfer+border
+    # construction as "button" (so the insets, corners and border are self-consistent, not
+    # independently guessed at), but with the window background's own gradient colours instead of
+    # button's, so it's not just *a* chamfered popup but the chamfered popup that actually matches
+    # what the tooltip looked right with.
+    cfg = set_keys(cfg, "ToolTip", {"frame.element": "tooltip", "interior.element": "tooltip",
                                      **{f"frame.{side}": 3 + CHAMFER_BUMP
                                         for side in ("top", "bottom", "left", "right")}})
     # KvSimplicityDark's own stock [Tab] already points frame.element/interior.element at "button"
