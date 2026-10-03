@@ -693,8 +693,13 @@ def kvantum(t, out_dir, base):
     # plain transparent with nothing behind it: no blur, no tint, just a hole. These are what
     # actually produce the translucent/blurred/gradient look, not the frame/interior.element
     # repoint above by itself.
-    cfg = set_keys(cfg, "%General", {"popup_blurring": "true", "blur_translucent": "true",
+    # blur_translucent belongs in [Hacks], not [%General] - confirmed against stock
+    # KvSimplicityDark.kvconfig and against Kvantum's own ThemeConfig.cpp, which reads it via
+    # getValue(KSL("Hacks"), KSL("blur_translucent")). Putting it in [%General] (as before) meant
+    # it was silently ignored - hspec_.blur_translucent stayed at its false default regardless.
+    cfg = set_keys(cfg, "%General", {"popup_blurring": "true",
                                       "menu_blur_radius": "2", "tooltip_blur_radius": "2"})
+    cfg = set_keys(cfg, "Hacks", {"blur_translucent": "true"})
     # [ToolTip]'s stock config (both bases - confirmed identical) declares frame.element=tooltip
     # and interior.element=tooltip of its own, but neither base's SVG has ANY id="tooltip-normal*"
     # art at all (grepped both directly, zero matches) - a dangling kvconfig-to-SVG reference in
