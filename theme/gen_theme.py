@@ -32,7 +32,7 @@ from lxml import etree
 # (plain "MassEffectCitadel"/"MassEffectOmega"), KvFlat is kept alongside it under a "-KvFlat"
 # suffix rather than replaced, so the original theme stays selectable and reproducible from source.
 BASES = [
-    {"suffix": "", "path": "/usr/share/Kvantum/KvSimplicityDark/", "name": "KvSimplicityDark",
+    {"suffix": "-KvSimplicity", "path": "/usr/share/Kvantum/KvSimplicityDark/", "name": "KvSimplicityDark",
      "comment": "comment=An elegantly simple dark theme that supports\\ntranslucency with a rough-glass texture"},
     {"suffix": "-KvFlat", "path": "/usr/share/Kvantum/KvFlat/", "name": "KvFlat",
      "comment": "comment=A dark flat theme inspired by Breeze"},
@@ -453,6 +453,83 @@ def chamfer_svg(svg_text, t):
     return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), len(removed), len(combos)
 
 
+def port_scrollbar_highlight(svg_text, t):
+    """KvFlat only. KvFlat's own scrollbarslider art barely changes on hover - the handle body stays
+    the same near-identical grey (#4b4b4b normal / #646464 focused) and only a thin ~2px inner stripe
+    switches from grey to accent blue. KvSimplicityDark's own art instead shifts the whole handle to
+    a distinct accent gradient on hover - a much more visible highlight, requested to be ported over.
+
+    Confirmed from Kvantum's own CE_ScrollBarSlider source: with transient_scrollbar=true (set for
+    both bases), it uses [ScrollbarTransientSlider] - not [ScrollbarSlider] - whenever that section
+    declares a frame or interior. KvFlat's stock config gives it one (frame.element=ss), so KvFlat's
+    *actually-rendered* slider is the separate "ss" family, never "scrollbarslider" at all regardless
+    of what that family's art looks like. KvSimplicityDark has no [ScrollbarTransientSlider] section,
+    so Kvantum falls back to [ScrollbarSlider] ("scrollbarslider") for it - which is why porting only
+    "scrollbarslider" earlier had zero visible effect on KvFlat's live, transient-mode rendering.
+
+    So this ports KvSimplicityDark's "scrollbarslider" art twice: once under its own ids (for
+    non-transient contexts, or if transient_scrollbar is ever turned off) and once renamed to "ss"
+    (for the transient path KvFlat actually uses day to day). Both reference the same recoloured
+    gradient defs; only the shape ids differ."""
+    map_hex, _ = make_mapper(t)
+    simplicity = BASES[0]
+    assert simplicity["name"] == "KvSimplicityDark"
+    src = open(simplicity["path"] + simplicity["name"] + ".svg", encoding="utf-8").read()
+    src_root = etree.fromstring(src.encode("utf-8"))
+    q = lambda tag: f"{{{SVG_NS}}}{tag}"
+    href = f"{{{XLINK}}}href"
+
+    wanted = [e for e in src_root.iter() if (e.get("id") or "").startswith("scrollbarslider")]
+    if not wanted:
+        raise SystemExit("port_scrollbar_highlight: no scrollbarslider* ids found in KvSimplicityDark's SVG")
+
+    grad_ids = set()
+    for a in wanted:
+        for e in a.iter():
+            for attr in ("style", "fill"):
+                grad_ids.update(re.findall(r"url\(#([^)]+)\)", e.get(attr, "")))
+    seen, frontier, all_grads = set(), list(grad_ids), []
+    while frontier:
+        gid = frontier.pop()
+        if gid in seen:
+            continue
+        seen.add(gid)
+        ge = src_root.find(f'.//*[@id="{gid}"]')
+        if ge is None:
+            continue
+        all_grads.append(ge)
+        hrefval = ge.get(href, "")
+        if hrefval.startswith("#"):
+            frontier.append(hrefval[1:])
+
+    wanted_xml = "".join(etree.tostring(e, encoding="unicode") for e in wanted)
+    ss_xml = wanted_xml.replace("scrollbarslider", "ss")  # safe: no gradient id contains this substring
+    frag_xml = (f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">'
+                + "".join(etree.tostring(e, encoding="unicode") for e in all_grads)
+                + wanted_xml + ss_xml + "</svg>")
+    frag_xml = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), frag_xml)
+    frag_root = etree.fromstring(frag_xml.encode("utf-8"))
+
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    defs = root.find(q("defs"))
+    if defs is None:
+        defs = etree.SubElement(root, q("defs"))
+        root.insert(0, defs)
+    removed = 0
+    for e in list(root.iter()):
+        if (e.get("id") or "").startswith(("scrollbarslider", "ss-")) and e.getparent() is not None:
+            e.getparent().remove(e)
+            removed += 1
+    for child in frag_root:
+        (defs if child.tag == q("linearGradient") else root).append(child)
+
+    added = {e.get("id") for e in root.iter() if e.get("id")}
+    wanted_ids = {e.get("id") for e in wanted} | {e.get("id").replace("scrollbarslider", "ss") for e in wanted}
+    if wanted_ids - added:
+        raise SystemExit(f"port_scrollbar_highlight: ids not re-created {sorted(wanted_ids - added)[:5]}")
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), removed, len(wanted_ids)
+
+
 def flatten_form_controls(svg_text):
     """Radio buttons, check boxes and the slider handle in KvSimplicityDark's own SVG are gradient-
     filled (linearGradient/radialGradient references) - noticeably glossier than Breeze's (and
@@ -577,6 +654,9 @@ def kvantum(t, out_dir, base):
     stats["form controls flattened"] = n_flattened
     svg, n_menu_highlight = force_menu_highlight(svg, t["accent"])
     stats["menu highlight forced to accent"] = n_menu_highlight
+    if base["name"] == "KvFlat":
+        svg, n_scrollbar_removed, n_scrollbar_ids = port_scrollbar_highlight(svg, t)
+        stats["scrollbar highlight ported from KvSimplicityDark"] = f"{n_scrollbar_removed} ids replaced, {n_scrollbar_ids} re-created"
     # KvSimplicityDark's stock SVG carries a "button-separator-normal" piece that is purely a
     # presence marker for Kvantum's C++ (Style::Style() calls themeRndr_->elementExists(frameSpec
     # .element + "-separator-normal") to decide joinedActiveTab_ - it never actually renders the
@@ -812,6 +892,19 @@ def kvantum(t, out_dir, base):
                                                 "text.focus.color": t["focus"]})
     cfg = set_keys(cfg, "PanelButtonTool", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
     cfg = set_keys(cfg, "ItemView", {"text.press.color": t["on_accent"], "text.toggle.color": t["on_accent"]})
+    if base["name"] == "KvFlat":
+        # Matches port_scrollbar_highlight() above: KvFlat's stock [ScrollbarSlider] declares
+        # interior.element=scrollbarslider, pointing at a standalone "scrollbarslider-normal"/
+        # "-focused"/"-pressed" rect - but that rect doesn't exist in KvSimplicityDark's own art
+        # (its handle is built entirely from frame pieces, no separate interior fill), and the SVG
+        # swap above means it no longer exists under this id at all. Left as interior.element, this
+        # would be a dangling reference - the same bug class already found and fixed for [Menu] and
+        # [ToolTip]. interior=false and frame.expansion=0 mirror KvSimplicityDark's own stock
+        # [ScrollbarSlider] exactly, since it's now this theme's art being stretched.
+        cfg = set_keys(cfg, "ScrollbarSlider", {"interior": "false", "frame.expansion": "0",
+                                                 **{f"frame.{side}": 6
+                                                    for side in ("top", "bottom", "left", "right")}})
+        cfg = re.sub(r"^interior\.element=scrollbarslider\n", "", cfg, flags=re.M)
     d = os.path.join(out_dir, "Kvantum", name)
     os.makedirs(d, exist_ok=True)
     open(os.path.join(d, name + ".svg"), "w", encoding="utf-8").write(svg)
