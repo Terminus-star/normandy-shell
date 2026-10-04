@@ -57,6 +57,32 @@ BORDER_THICKNESS = 3.5
 BORDERED_FILES = ["widgets/panel-background.svgz", "widgets/tooltip.svgz", "dialogs/background.svgz"]
 RETINT_ONLY_FILES = ["widgets/translucentbackground.svgz", "widgets/frame.svgz", "widgets/button.svgz",
                       "widgets/lineedit.svgz", "widgets/listitem.svgz"]
+# A second, separate border mechanism for files whose geometry isn't the 3 BORDERED_FILES' shared
+# 32x32 9-slice with its own pre-existing thin edge-highlight path to widen. widgets/toolbar.svgz is
+# a plain 9-slice of flat rects (center + 4 edges + 4 corners, all class="ColorScheme-Background",
+# verified - no separate border geometry of its own at all), so there's nothing to widen; instead the
+# whole ring (already a fixed 4px frame by construction) is recoloured to the border/accent colour
+# directly, and only the center piece gets the gradient fill.
+RING_BORDER_FILES = ["widgets/toolbar.svgz"]
+TOOLBAR_RING_IDS = ("top", "bottom", "left", "right", "topleft", "topright", "bottomleft", "bottomright")
+
+# widgets/plasmoidheading.svgz: two independent 9-slices (a "header" bar above content, a "footer"
+# bar below it), each only bordered on its *inner* edge (the one touching the content area) - the
+# outer edge is flush with the popup's own frame, so Breeze never put a divider there. Verified: all
+# 18 ColorScheme-Background ids and all 6 ColorScheme-Frame ids below, found by dumping the file and
+# listing every occurrence of each class. Attribute order is inconsistent even within this one file
+# (fill before class on some elements, after on others), so these are matched by id, not a fixed
+# attribute-order regex like add_gradient_fill() uses for the other 3 files.
+HEADING_BACKGROUND_IDS = (
+    "path1780", "path1066", "path1785", "header-left", "header-center", "header-right",
+    "path3182", "rect3152", "path3176", "path3182-1", "rect3152-0", "path3176-6",
+    "footer-left", "footer-center", "footer-right", "footer-bottomleft", "footer-bottom", "footer-bottomright",
+)
+# The 6 inner-edge divider pieces (1-unit-thick mitred paths, not plain rects - resizing their exact
+# geometry risks visible distortion without being able to render and check it, so these are
+# recoloured to the accent border colour in place rather than widened, unlike the other 3 files'
+# straight-edge borders.
+HEADING_FRAME_IDS = ("path3184", "rect3154", "path3178", "path3184-8", "rect3154-9", "path3178-2")
 
 # Breeze already reserves a thin (1-unit) accent-highlight path along each straight edge's own
 # outward side, currently the *same* ColorScheme-Background colour as the base fill (so barely
@@ -201,6 +227,86 @@ def fix_border_opacity(svg_text, path_for_errors):
     return out
 
 
+def style_ring_border(svg_text, t, path_for_errors):
+    """widgets/toolbar.svgz only (see RING_BORDER_FILES). Recolours the 8 ring <rect> pieces
+    (edges+corners) from class="ColorScheme-Background" to "ColorScheme-ViewFocus" (the same
+    semantic border class BORDERED_FILES use) at BORDER_OPACITY, and gives the "center" piece the
+    same gradient fill as everywhere else at BASE_FILL_OPACITY. Raises if any of the 9 expected
+    pieces isn't found verbatim, rather than silently skipping one."""
+    out = svg_text
+    for rid in TOOLBAR_RING_IDS:
+        pat = re.compile(rf'(<rect id="{rid}"[^>]*class=")ColorScheme-Background(")')
+        new_out, n = pat.subn(r"\1ColorScheme-ViewFocus\2", out)
+        if n != 1:
+            raise SystemExit(f"{path_for_errors}: expected exactly 1 ring piece for id={rid!r}, replaced {n}")
+        out = new_out
+    out, n = re.subn(r'class="ColorScheme-ViewFocus"',
+                     f'class="ColorScheme-ViewFocus" style="opacity:{BORDER_OPACITY:g}"', out)
+    if n != len(TOOLBAR_RING_IDS):
+        raise SystemExit(f"{path_for_errors}: expected to set opacity on {len(TOOLBAR_RING_IDS)} ring "
+                         f"pieces, matched {n}")
+
+    grad = (f'<linearGradient id="me-fill" x1="0" y1="0" x2="0" y2="1">'
+           f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
+           f'</linearGradient>')
+    out, n = re.subn(r"<defs([^>]*)/>", lambda m: f"<defs{m.group(1)}>{grad}</defs>", out, count=1)
+    if n != 1:
+        raise SystemExit(f"{path_for_errors}: expected exactly 1 self-closing <defs/> to expand, matched {n}")
+    out, n = re.subn(r'(<rect id="center"[^>]*)fill="currentColor"',
+                     rf'\1fill="url(#me-fill)" style="opacity:{BASE_FILL_OPACITY:g}"', out)
+    if n != 1:
+        raise SystemExit(f"{path_for_errors}: expected exactly 1 center piece, replaced {n}")
+    return out
+
+
+def _replace_element_by_id(svg_text, elem_id, transform, path_for_errors):
+    """Find the one self-closing element with this exact id (any tag name) and rewrite its opening
+    tag's attributes with `transform(attrs_text) -> new_attrs_text`, regardless of attribute order -
+    needed here because plasmoidheading.svgz doesn't use a consistent fill/class/opacity order even
+    within itself. Raises if the id isn't found exactly once."""
+    pat = re.compile(rf'<(\w+)\b([^>]*\bid="{re.escape(elem_id)}"[^>]*)/>')
+    matches = list(pat.finditer(svg_text))
+    if len(matches) != 1:
+        raise SystemExit(f"{path_for_errors}: expected exactly 1 element with id={elem_id!r}, found {len(matches)}")
+    m = matches[0]
+    new_attrs = transform(m.group(2))
+    return svg_text[:m.start()] + f"<{m.group(1)}{new_attrs}/>" + svg_text[m.end():]
+
+
+def _set_attr(attrs_text, name, value):
+    """Set or insert one XML attribute inside an already-captured attribute string."""
+    pat = re.compile(rf'\b{name}="[^"]*"')
+    if pat.search(attrs_text):
+        return pat.sub(f'{name}="{value}"', attrs_text, count=1)
+    return attrs_text + f' {name}="{value}"'
+
+
+def style_plasmoidheading(svg_text, t, path_for_errors):
+    """widgets/plasmoidheading.svgz: see HEADING_BACKGROUND_IDS/HEADING_FRAME_IDS above for why this
+    is id-anchored rather than the attribute-order regex the other functions use. Background pieces
+    get the same gradient fill as everywhere else; the 6 inner-edge divider pieces are recoloured to
+    the border/accent colour in place (not widened - see their own comment above)."""
+    out = svg_text
+    for elem_id in HEADING_BACKGROUND_IDS:
+        out = _replace_element_by_id(
+            out, elem_id,
+            lambda a: _set_attr(_set_attr(a, "fill", "url(#me-fill)"), "opacity", f"{BASE_FILL_OPACITY:g}"),
+            path_for_errors)
+    for elem_id in HEADING_FRAME_IDS:
+        out = _replace_element_by_id(
+            out, elem_id,
+            lambda a: _set_attr(_set_attr(a, "class", "ColorScheme-ViewFocus"), "opacity", f"{BORDER_OPACITY:g}"),
+            path_for_errors)
+
+    grad = (f'<linearGradient id="me-fill" x1="0" y1="0" x2="0" y2="1">'
+           f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
+           f'</linearGradient>')
+    out, n = re.subn(r"<defs([^>]*)/>", lambda m: f"<defs{m.group(1)}>{grad}</defs>", out, count=1)
+    if n != 1:
+        raise SystemExit(f"{path_for_errors}: expected exactly 1 self-closing <defs/> to expand, matched {n}")
+    return out
+
+
 def process(rel, t, path_for_errors):
     with gzip.open(BREEZE + rel, "rt", encoding="utf-8") as f:
         svg = f.read()
@@ -211,6 +317,10 @@ def process(rel, t, path_for_errors):
         svg = add_gradient_fill(svg, t)                                 # 4: base-fill elements -> gradient
     elif rel == "widgets/translucentbackground.svgz":
         svg = set_opacity(svg, BREEZE_FILL_OPACITY, BASE_FILL_OPACITY)
+    elif rel in RING_BORDER_FILES:
+        svg = style_ring_border(svg, t, path_for_errors)
+    elif rel == "widgets/plasmoidheading.svgz":
+        svg = style_plasmoidheading(svg, t, path_for_errors)
     svg = retint_stylesheet(svg, t)
     return svg
 
@@ -222,7 +332,7 @@ def build(name, key, t, out_dir):
     shutil.copytree(BREEZE, dest)
     # Files this script writes back out uncompressed (Plasma reads .svg or .svgz interchangeably;
     # keeping them uncompressed makes the fork's own diffs from Breeze readable on disk).
-    touched = BORDERED_FILES + RETINT_ONLY_FILES
+    touched = BORDERED_FILES + RETINT_ONLY_FILES + RING_BORDER_FILES + ["widgets/plasmoidheading.svgz"]
     for rel in touched:
         svg = process(rel, t, rel)
         gz_path = os.path.join(dest, rel)
@@ -270,7 +380,16 @@ def build(name, key, t, out_dir):
             f"are updated to {t['title']}'s palette, as a fallback for the moment before Plasma "
             "substitutes the live colour scheme (`ColorScheme-*` classes) at runtime.\n"
             "- `widgets/frame.svg`, `widgets/button.svg`, `widgets/lineedit.svg`, "
-            "`widgets/listitem.svg`: colours only, shapes untouched.\n\n"
+            "`widgets/listitem.svg`: colours only, shapes untouched.\n"
+            "- `widgets/toolbar.svg`: a plain 9-slice of flat rects (no pre-existing border geometry "
+            "to widen, unlike the 3 files above) - the whole ring (edges+corners, already a fixed "
+            "4px frame) recoloured to the border/accent colour, center piece given the same gradient "
+            "fill as everywhere else.\n"
+            "- `widgets/plasmoidheading.svg` (the header/footer bar at the top/bottom of some widget "
+            "popups): the 6 inner-edge divider pieces (between the bar and the popup's own content "
+            "area - mitred, not plain rects, so left at their original width rather than guessing at "
+            "new geometry) recoloured to the border/accent colour; every other piece given the same "
+            "gradient fill.\n\n"
             "Everything else in this package is an unmodified copy of Breeze.\n".format(
                 BASE_FILL_OPACITY, BORDER_THICKNESS, BORDER_OPACITY)
         )
