@@ -126,7 +126,14 @@ def color_scheme(t):
     # than the focused one's. panel2 (lightest) for active, bg (darkest) for inactive.
     out.append(sec("Colors:Header", P["panel2"], P["panel"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
     out.append(sec("Colors:Header][Inactive", P["bg"], P["bg"], P["muted"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
-    out.append(sec("Colors:Selection", P["accent"], P["accent_dim"], dark, mix(dark, P["accent"], 0.35), dark,
+    # fg/active were `dark` (on_accent) - correct, high-contrast choice for this group's actual
+    # BackgroundNormal (the bright solid accent, same as plain text selection everywhere). Changed to
+    # P["ink"] at the user's explicit request, to match [ItemView]'s own light text (used for list/
+    # menu selections whose fill is a more muted gradient, not this bright accent) even though
+    # Colors:Selection is shared more widely (Kirigami/QML apps' plain text selection included) - a
+    # known, accepted trade-off, not an oversight. inactive mixes from ink now too, for consistency
+    # with fg/active rather than mixing from the no-longer-used dark tone.
+    out.append(sec("Colors:Selection", P["accent"], P["accent_dim"], P["ink"], mix(P["ink"], P["accent"], 0.35), P["ink"],
                    P["focus"], dark, **on_sel))
     out.append(sec("Colors:Tooltip", P["panel2"], P["panel"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
     out.append(sec("Colors:View", P["view"], P["view_alt"], P["ink"], P["muted"], P["accent"], P["focus"], P["accent"], **common))
@@ -157,7 +164,6 @@ def check_contrast(t):
              ("neutral on window", P["warn"], P["panel"], 4.5), ("accent on window (active text)", P["accent"], P["panel"], 4.5),
              ("ink on header", P["ink"], P["bg"], 4.5)]
     # The Kvantum surfaces: text has to hold up at both ends of every gradient.
-    map_hex, _ = make_mapper(t)
     s = surfaces(t)
     for end in ("top", "bottom"):
         w = P["win_" + end]
@@ -166,9 +172,10 @@ def check_contrast(t):
                                       ("toggled", "ink", "ink on toggled button"), ("pressed", "on_accent", "dark text on pressed button")):
             pairs.append((f"{label} ({end})", P[ink_col], rgb(s["button"][state][end]), 4.5))
         pairs.append((f"ink on text field ({end})", P["ink"], rgb(s["lineedit"]["normal"][end]), 4.5))
-    pairs += [("dark text on selected list row (pressed)", P["on_accent"], rgb(map_hex("#3f67a5")), 4.5),
-              ("dark text on selected list row (toggled)", P["on_accent"], rgb(map_hex("#2e4c7a")), 4.5),
-              ("ink on menu highlight", P["ink"], rgb(map_hex("#1376ab")), 4.5)]
+    # Neither menu highlight nor selected list rows need their own checks anymore: [MenuItem] and
+    # [ItemView] both now reuse the "button" family's pressed/toggled gradient verbatim (same
+    # frame.element/interior.element repoint as [Tab]), so they're already covered by the
+    # "ink on {hovered,toggled,pressed} button" pairs above.
     return [(n, contrast(a, b), m) for n, a, b, m in pairs]
 
 
@@ -212,10 +219,13 @@ def make_mapper(t):
 
 # ------------------------------------------------------------------ chamfered frames + gradients
 CHAMFER = 6          # frame width in px; also the size of the cut, so the cut fits the 9-slice exactly
-TOOLTIP_CHAMFER = 14 # [ToolTip] only - a bigger, more visible cut than every other framed surface
-                      # uses, requested once the shared chamfer read as too subtle on tooltips
-                      # specifically. Must match frame.top/bottom/left/right in kvconfig()'s
-                      # [ToolTip] block below, and stay <= 20 (see frame_pieces()'s docstring).
+TOOLTIP_CHAMFER = 14 # [ToolTip] and [Menu] (reuses the "tooltip" family - see kvantum()) - a bigger,
+                      # more visible cut than every other framed surface uses, requested once the
+                      # shared chamfer read as too subtle on tooltips specifically. Must match
+                      # frame.top/bottom/left/right in kvconfig()'s [ToolTip]/[Menu] blocks, and stay
+                      # <= 20 (see frame_pieces()'s docstring). [MenuItem] does NOT use a bumped
+                      # chamfer like this - tried and reverted, see its own comment in kvantum() for
+                      # why (it grows row height, with no trade-off-free alternative found).
 SVG_NS = "http://www.w3.org/2000/svg"
 XLINK = "http://www.w3.org/1999/xlink"
 SIDES = ("topleft", "topright", "bottomleft", "bottomright", "top", "bottom", "left", "right")
@@ -595,40 +605,6 @@ def flatten_form_controls(svg_text):
     return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
 
 
-def force_menu_highlight(svg_text, accent_hex):
-    """menuitem-pressed*/menuitem-toggled* (the selected/hovered row fill inside a dropdown menu or
-    combo popup - confirmed by rendering an actual QMenu offscreen with setActiveAction(), Kvantum
-    has no separate "focused" art for menu items so this pressed/toggled family is what renders for
-    the plain hover/keyboard-highlight case too) is untouched native art in both bases, recoloured
-    only by the generic hue-banding hex sweep like everything else. For KvSimplicityDark that sweep
-    happens to land on a bold, correctly-accented colour; for KvFlat its stock blue (#1376ab) bands
-    into another blue (#105D84 after mapping) instead - barely distinguishable from the theme's dark
-    backgrounds, reported as looking like a plain black highlight. Rather than trust hue-banding to
-    get every native family's "this is the accent-highlight colour" role right by luck, force this
-    one explicitly to the real accent colour, flat (no gradient) for a bold, unambiguous highlight,
-    on both bases uniformly - matching KvSimplicityDark's own already-correct look exactly instead of
-    leaving it to chance. menuitem-toggled* is a <use> alias of menuitem-pressed* in KvFlat (no fill
-    of its own - fixing menuitem-pressed fixes it too) but a distinct, separately-filled shape in
-    KvSimplicityDark, so both id families are matched; elements with no fill/style (pure <use> refs)
-    are simply left alone since there's nothing on them to recolour."""
-    root = etree.fromstring(svg_text.encode("utf-8"))
-    q = lambda tag: f"{{{SVG_NS}}}{tag}"
-    target = re.compile(r"^menuitem-(pressed|toggled)(-.*)?$")
-    n = 0
-    for el in root.iter():
-        eid = el.get("id") or ""
-        if not target.match(eid):
-            continue
-        style = el.get("style")
-        if style is None or "fill" not in style:
-            continue  # a <use> alias or similar with no fill of its own
-        new_style = re.sub(r"fill:[^;]+", f"fill:{accent_hex}", style)
-        if new_style != style:
-            el.set("style", new_style)
-            n += 1
-    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8"), n
-
-
 def set_keys(cfg, section, keys):
     """Set key=value lines inside one [section] of a kvconfig, adding any that are missing."""
     m = re.search(rf"^\[{re.escape(section)}\]\n((?:[^\[\n][^\n]*\n)*)", cfg, re.M)
@@ -652,8 +628,6 @@ def kvantum(t, out_dir, base):
     stats["chamfered"] = f"{n_removed} ids in {n_states} states"
     svg, n_flattened = flatten_form_controls(svg)
     stats["form controls flattened"] = n_flattened
-    svg, n_menu_highlight = force_menu_highlight(svg, t["accent"])
-    stats["menu highlight forced to accent"] = n_menu_highlight
     if base["name"] == "KvFlat":
         svg, n_scrollbar_removed, n_scrollbar_ids = port_scrollbar_highlight(svg, t)
         stats["scrollbar highlight ported from KvSimplicityDark"] = f"{n_scrollbar_removed} ids replaced, {n_scrollbar_ids} re-created"
@@ -682,6 +656,15 @@ def kvantum(t, out_dir, base):
         "inactive.highlight.color": t["accent_dim"], "text.color": t["ink"], "window.text.color": t["ink"],
         "button.text.color": t["ink"], "disabled.text.color": hexs(mix(P["muted"], P["panel"], 0.45)),
         "tooltip.text.color": t["ink"], "tooltip.base.color": t["panel2"],
+        # QPalette::HighlightedText. Tried pointing this at t["ink"] to fix KPageListView (System
+        # Settings' sidebar skips Kvantum's own per-widget ItemView text.press/toggle.color and falls
+        # back to this role directly - confirmed from Kvantum's CE_ItemViewItem source, which only
+        # applies its own text colours when the option's palette still equals the widget's default
+        # one). Reverted: this role is also used for plain text selection (e.g. inside a line edit or
+        # terminal), where the background is the bright solid accent, not ItemView's muted gradient -
+        # measured contrast for ink-on-accent is 2.05:1 (me1) / 1.22:1 (me2), both failing badly
+        # against the 4.5 minimum every other pair here holds to. on_accent-on-accent measures
+        # 8.75:1 / 13.18:1. No fix found yet for the sidebar that doesn't break this.
         "highlight.text.color": t["on_accent"],
         "link.color": t["link"], "link.visited.color": t["visited"],
     }
@@ -835,6 +818,23 @@ def kvantum(t, out_dir, base):
     # kvconfig's author happened to pick. KvFlat's own explicit frame.top/bottom=4 stay as they are
     # (harmless - they already equal PanelButtonCommand's own forced 3+CHAMFER_BUMP=4 below).
     cfg = set_keys(cfg, "Tab", {"frame.element": "button", "interior.element": "button"})
+    # [MenuItem] (the selected/hovered row in a dropdown menu or combo popup) the same way:
+    # force_menu_highlight() above used to hand-patch its native "menuitem" art's fill to a flat,
+    # single accent hex - requested to be the gradient/chamfered "button" family instead (same
+    # orange-to-darker-orange gradient already used for every pressed/toggled button and the active
+    # tab), rather than a plain solid fill. Repointing frame.element/interior.element at "button"
+    # (exactly [Tab]'s own precedent above) makes force_menu_highlight()'s hand-patch unnecessary -
+    # "button-pressed"/"button-toggled" are already the correct accent gradient by construction, so
+    # it's removed below instead of patched further. frame.top/bottom/left/right are left at each
+    # base's own stock [MenuItem] number (2-3px, same as [Tab] leaves its own alone) - a bigger,
+    # dedicated chamfer (MENUITEM_CHAMFER) was tried here, but Kvantum's own sizeCalculated()
+    # (CT_MenuItem's source) computes row height as frame.top+bottom+text.margin.top+bottom directly,
+    # so it grew every row's height, visibly shrinking how many items fit on screen (reported live).
+    # A left/right-only asymmetric version avoided the height growth but distorted the corner into a
+    # non-45-degree wedge (also tried, also reverted at the user's request) - reverted to the small
+    # stock size instead: this is the one combination with no new trade-off, at the cost of the
+    # chamfer reading as subtle again on menu item rows specifically.
+    cfg = set_keys(cfg, "MenuItem", {"frame.element": "button", "interior.element": "button"})
     # Simplicity's stock [%General] has three tab-bar behaviour flags that together produce its
     # "merged into one bar, only the active tab highlighted" look - KvFlat's stock values (or
     # absence of a value, defaulting false) produce its "every tab individually boxed" look instead:
@@ -891,7 +891,44 @@ def kvantum(t, out_dir, base):
     cfg = set_keys(cfg, "PanelButtonCommand", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"],
                                                 "text.focus.color": t["focus"]})
     cfg = set_keys(cfg, "PanelButtonTool", {"text.press.color": t["on_accent"], "text.toggle.color": t["ink"]})
-    cfg = set_keys(cfg, "ItemView", {"text.press.color": t["on_accent"], "text.toggle.color": t["on_accent"]})
+    # text.press.color=ink (not on_accent): KvSimplicityDark's own stock [ItemView] already declares
+    # text.press.color=white/text.toggle.color=white, which the white/black substitution above turns
+    # into t["ink"] automatically - confirmed live as the correct, readable choice. KvFlat's stock
+    # [ItemView] has neither key at all, so it fell through to this override instead, which forced
+    # on_accent (dark) - wrong next to this family's actual fill, reported as unreadable black text.
+    # Matching Simplicity's own already-correct choice directly, for both text.press.color and
+    # text.toggle.color, rather than guessing a separate value.
+    cfg = set_keys(cfg, "ItemView", {"text.press.color": t["ink"], "text.toggle.color": t["ink"]})
+    # Same repoint as [Tab] and [MenuItem] above: QListView/QTreeView's selected-row highlight (e.g.
+    # Dolphin's Places panel, System Settings' sidebar, wherever it's a native QWidget item view
+    # rather than a QML/Kirigami one - the latter doesn't go through Kvantum's SVG art at all, so
+    # this won't reach a Kirigami-based sidebar) was native "itemview" flat art, now "button"'s own
+    # gradient, matching the same request already applied to menus and tabs.
+    cfg = set_keys(cfg, "ItemView", {"frame.element": "button", "interior.element": "button"})
+    # The same bug (ItemView above, and Kvantum Manager's own QToolBox section headers reported live -
+    # [ToolboxTab]) traced to a systemic gap, not a one-off: "inherits=PanelButtonCommand" does NOT
+    # actually propagate PanelButtonCommand's own text.normal.color to whatever inherits it, and
+    # KvSimplicityDark's stock author evidently knew this - they explicitly re-declare
+    # text.normal.color on every section that needs it, never relying on inheritance for it.
+    # Comparing both stock configs confirms exactly which sections KvSimplicityDark re-declares it on
+    # that KvFlat's stock never does (CheckBox, Dock, DockTitle, GroupBox, IndicatorSpinBox, ItemView,
+    # Menu, MenuBarItem, MenuItem, Progressbar, RadioButton, Tab, Toolbar, ToolboxTab) - those sections'
+    # *unselected/normal* state text fell back to Kvantum's own unset-colour default (dark, unreadable
+    # on this theme's dark backgrounds) on KvFlat only. Setting it explicitly on all of them, on both
+    # bases uniformly (harmless where it's already correct via inheritance or a stock override).
+    for section in ("CheckBox", "Dock", "DockTitle", "GroupBox", "IndicatorSpinBox", "ItemView", "Menu",
+                     "MenuBarItem", "MenuItem", "Progressbar", "RadioButton", "Tab", "Toolbar", "ToolboxTab"):
+        cfg = set_keys(cfg, section, {"text.normal.color": t["ink"]})
+    # [ToolboxTab]'s *own* bug, found by tracing live pixels back to source: Kvantum Manager's
+    # collapsed QToolBox section headers measured exactly on_accent (#060D18) - not some unset
+    # fallback, but genuinely PanelButtonCommand's own text.press.color, correctly inherited. The
+    # real problem is CE_ToolBoxTabShape (Kvantum.cpp) paints a plain palette.mid()-derived trapezoid
+    # for every tab, never the "button" family's own bright accent fill its pressed-state text colour
+    # assumes - QToolBox's *collapsed* tabs render with State_Sunken/State_On set (Qt's own "pressed
+    # outline" tab-shape metaphor), which maps to Kvantum's "pressed" text colour, landing dark text
+    # on a background that's never actually bright. KvSimplicityDark's stock author clearly hit this
+    # too - its own [ToolboxTab] explicitly sets text.press.color=white, not just text.normal.color.
+    cfg = set_keys(cfg, "ToolboxTab", {"text.press.color": t["ink"]})
     if base["name"] == "KvFlat":
         # Matches port_scrollbar_highlight() above: KvFlat's stock [ScrollbarSlider] declares
         # interior.element=scrollbarslider, pointing at a standalone "scrollbarslider-normal"/
