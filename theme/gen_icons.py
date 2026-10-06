@@ -413,6 +413,14 @@ def build_additions_theme(out_dir):
             "exist too but weren't converted - a faithful version would need the badge on "
             "`class=\"ColorScheme-Highlight\"` so it takes the accent gradient separately from the "
             "cloud body, which wasn't done here.\n"
+            "- `mass-effect-decal.svg` - the Mass Effect Systems Alliance arch-and-stars insignia. "
+            "The only source found was a clipart-site PNG with a fake transparency checkerboard baked "
+            "into the pixels (confirmed: every pixel's alpha channel was 255, fully opaque, the "
+            "checkerboard was literally painted in) - real transparency was reconstructed from it by "
+            "luminance threshold (dark pixels kept as the solid mark, everything else made genuinely "
+            "transparent), then vector-traced with `potrace` (clean straight-edge polygons, no curve "
+            "fitting needed) and repositioned into this file's own 64x64 canvas via a single transform "
+            "on potrace's own unedited path data, to avoid hand-transcribing the coordinates.\n"
         )
     return dest, n
 
