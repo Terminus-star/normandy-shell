@@ -356,7 +356,7 @@ def build_additions_theme(out_dir):
             "own version of this icon after the copy this project forked from was installed, so this "
             "is that upstream file verbatim (already flat `ColorScheme-Text`, already full-bleed), "
             "not a redraw of this project's own.\n"
-            "- `mass-effect-decal.svg` - the Mass Effect Systems Alliance arch-and-stars insignia. "
+            "- `systems-alliance.svg` - the Mass Effect Systems Alliance arch-and-stars insignia. "
             "The only source found was a clipart-site PNG with a fake transparency checkerboard baked "
             "into the pixels (confirmed: every pixel's alpha channel was 255, fully opaque, the "
             "checkerboard was literally painted in) - real transparency was reconstructed from it by "
