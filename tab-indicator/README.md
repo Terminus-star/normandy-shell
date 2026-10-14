@@ -123,9 +123,11 @@ so edit them if the repo lives somewhere else.
   bars are now kept in sync with GDK's live monitor list (`sync_monitors`, run at startup
   and on every `items-changed`), so a monitor connected or disconnected after startup
   gains or loses its bar, and a new bar replays the last KWin push instead of waiting
-  for the next window event. Written but NOT yet verified: when this was added the
-  system `rustc` was broken (an `llvm-libs` mismatch), so it hasn't been compiled or
-  tested against a real hot-plug yet.
+  for the next window event. The app also holds itself open (`app.hold()`, kept in
+  `Shell`): `sync_monitors` can destroy every bar before the fallback bar is built when
+  all monitors are unplugged, and `GtkApplication` would otherwise quit with its last
+  window. It compiles (`cargo build --release`), but has NOT been tested against a real
+  hot-plug yet.
 - Tabs are equal-width and truncate long titles with an ellipsis; with many windows
   they just get narrower (no minimum width, no scrolling). Tested with 2 and 3 windows.
 - A bar hides entirely while its own monitor has a fullscreen window on the current

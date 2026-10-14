@@ -1,15 +1,18 @@
+mod audio;
+mod media;
+
 use chrono::{Datelike, Local, Timelike};
 use gdk_pixbuf::Pixbuf;
 use gtk::gdk::prelude::GdkCairoContextExt;
 use gtk::cairo::{Context, FontSlant, FontWeight};
 use gtk::prelude::*;
-use gtk::{gdk, glib, Application, ApplicationWindow, DrawingArea};
+use gtk::{gdk, gio, glib, Application, ApplicationWindow, DrawingArea};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -23,6 +26,15 @@ const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 // never moves when the panel does. The cost is that a visible bottom panel overlaps the
 // clock bar's lowest ~40px, which draw_clock_bar's text placement already accounts for.
 const EXCLUSIVE_ZONE: i32 = -1;
+
+// The two TOP-anchored panels (network, media) use 0 instead: "stay clear of whatever space
+// other surfaces have reserved". With a top bar present (the tab-indicator's bar, a Plasma
+// top panel, ...) they sit just below it instead of being drawn underneath it; with none they
+// sit flush against the edge exactly as before. The cost, deliberate: when a top bar that
+// shows and hides (the tab-indicator does, as windows open and close) appears or goes away,
+// these panels move down or up by its height - the same movement the bottom panels would
+// have shown under a pinned bottom panel, which is why they use -1 instead.
+const TOP_PANEL_EXCLUSIVE_ZONE: i32 = 0;
 
 const BAR_HEIGHT: i32 = 90;
 const CPU_PANEL_W: i32 = 235;
@@ -67,6 +79,32 @@ const NET_GRAPH_H: f64 = 56.0;
 // timer just for finer graph resolution).
 const NET_HISTORY_LEN: usize = NET_GRAPH_W as usize;
 
+// Media player widget (top-right). Coordinates below come from the original Rainmeter
+// skin's Player.ini, whose background art is 300x130 like the network panel's, so they
+// are used as-is. Buttons are 3-frame horizontal sprites: normal, hover, pressed.
+const MEDIA_PANEL_W: i32 = 300;
+const MEDIA_PANEL_H: i32 = 130;
+// Rainmeter font sizes are points; Cairo's set_font_size takes pixels (x 4/3).
+const MEDIA_TEXT_PX: f64 = 13.0;
+const MEDIA_BUTTON_TEXT_PX: f64 = 12.0;
+const MEDIA_SMALL_TEXT_PX: f64 = 9.0;
+// Top of the Prev/Play/Next label text. The buttons span y 105..123; the original skin put
+// the labels at 107, which sits high in this art, so they are 3px lower to look centred.
+const MEDIA_BUTTON_LABEL_Y: f64 = 110.0;
+// Opacity of a button (and its label) that can't be used right now.
+const MEDIA_DISABLED_ALPHA: f64 = 0.4;
+// Hit rectangles (x, y, w, h) of the clickable parts.
+const MEDIA_PREV_RECT: (f64, f64, f64, f64) = (25.0, 105.0, 61.0, 18.0);
+const MEDIA_PLAY_RECT: (f64, f64, f64, f64) = (90.0, 105.0, 59.0, 18.0);
+const MEDIA_NEXT_RECT: (f64, f64, f64, f64) = (153.0, 105.0, 61.0, 18.0);
+const MEDIA_VOL_DOWN_RECT: (f64, f64, f64, f64) = (30.0, 85.0, 19.0, 12.0);
+const MEDIA_VOL_UP_RECT: (f64, f64, f64, f64) = (190.0, 85.0, 19.0, 12.0);
+// The volume readout between the two volume buttons; clicking it toggles mute.
+const MEDIA_MUTE_RECT: (f64, f64, f64, f64) = (54.0, 82.0, 131.0, 18.0);
+// Player selector arrows in the header strip (not in the original skin).
+const MEDIA_PLAYER_PREV_RECT: (f64, f64, f64, f64) = (4.0, 8.0, 20.0, 20.0);
+const MEDIA_PLAYER_NEXT_RECT: (f64, f64, f64, f64) = (190.0, 8.0, 20.0, 20.0);
+
 #[derive(Clone)]
 struct Assets {
     clock_bg: Pixbuf,
@@ -86,6 +124,14 @@ struct Assets {
     storage_drive_button: Pixbuf,
     network_bg: Pixbuf,
     network_grid: Pixbuf,
+    media_bg: Pixbuf,
+    media_volume_bar: Pixbuf,
+    // Each of these is the 3 frames (normal, hover, pressed) cut out of one sprite sheet.
+    media_prev: [Pixbuf; 3],
+    media_play: [Pixbuf; 3],
+    media_next: [Pixbuf; 3],
+    media_vol_down: [Pixbuf; 3],
+    media_vol_up: [Pixbuf; 3],
 }
 
 impl Assets {
@@ -108,8 +154,23 @@ impl Assets {
             storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
             network_bg: load_pixbuf(dir.join("network-background.png")),
             network_grid: load_pixbuf(dir.join("network-grid.png")),
+            media_bg: load_pixbuf(dir.join("media-background.png")),
+            media_volume_bar: load_pixbuf(dir.join("media-volume-bar.png")),
+            media_prev: load_frames(dir.join("media-prev.png")),
+            media_play: load_frames(dir.join("media-play.png")),
+            media_next: load_frames(dir.join("media-next.png")),
+            media_vol_down: load_frames(dir.join("media-volume-down.png")),
+            media_vol_up: load_frames(dir.join("media-volume-up.png")),
         }
     }
+}
+
+/// Cuts a sprite sheet of three equal frames laid out left to right into three Pixbufs.
+/// `new_subpixbuf` shares the sheet's pixels instead of copying them.
+fn load_frames(path: PathBuf) -> [Pixbuf; 3] {
+    let sheet = load_pixbuf(path);
+    let (w, h) = (sheet.width() / 3, sheet.height());
+    std::array::from_fn(|i| sheet.new_subpixbuf(i as i32 * w, 0, w, h))
 }
 
 fn load_pixbuf(path: PathBuf) -> Pixbuf {
@@ -1132,39 +1193,195 @@ fn load_bundled_font() {
     }
 }
 
+/// The five HUD windows (clock bar, CPU, storage, network, media) for ONE output. `monitor`
+/// is None only for the no-monitor fallback set, which leaves the output to the compositor.
+/// Only the DrawingAreas are kept: each one's root() is its window, so that is enough both
+/// to redraw them and to destroy them.
+struct MonitorSet {
+    monitor: Option<gdk::Monitor>,
+    /// The four stats windows, redrawn by the 1-second timer.
+    areas: Vec<DrawingArea>,
+    /// The media widget, kept apart because it is redrawn on player/volume events (and by
+    /// the timer only while a track is playing), not unconditionally every second.
+    media_area: DrawingArea,
+}
+
+/// State shared by the redraw timer (reads `sets`) and the monitor-list watcher (changes
+/// `sets`), which is why it lives behind an Rc instead of being moved into one closure.
+struct Hud {
+    app: Application,
+    assets: Rc<Assets>,
+    stats: Rc<RefCell<Stats>>,
+    sets: RefCell<Vec<MonitorSet>>,
+    /// MPRIS client shared by every monitor's media widget. None without a session bus.
+    media: Option<Rc<media::Media>>,
+    audio: Rc<audio::Audio>,
+    /// Holds the application open. GtkApplication quits when its last window is closed,
+    /// and sync_monitors can momentarily leave it with none (every monitor unplugged);
+    /// the hold keeps the use-count above zero until this struct is dropped.
+    _hold: gio::ApplicationHoldGuard,
+}
+
 fn build_ui(app: &Application) {
     install_css();
 
-    let assets = Rc::new(Assets::load());
-    let stats = Rc::new(RefCell::new(Stats::new()));
+    // new_cyclic hands the closure a Weak<Hud> before the Hud exists, so the media/audio
+    // callbacks (which must redraw the widgets stored IN the Hud) can point back at it
+    // without a strong cycle. The callbacks only ever run later from the main loop, by
+    // which time the Weak can be upgraded.
+    let hud = Rc::new_cyclic(|weak: &Weak<Hud>| {
+        let media_weak = weak.clone();
+        let media = media::Media::start(move || {
+            if let Some(hud) = media_weak.upgrade() {
+                hud.redraw_media();
+            }
+        });
+        let audio_weak = weak.clone();
+        let audio = audio::Audio::start(move || {
+            if let Some(hud) = audio_weak.upgrade() {
+                hud.redraw_media();
+            }
+        });
+        Hud {
+            app: app.clone(),
+            assets: Rc::new(Assets::load()),
+            stats: Rc::new(RefCell::new(Stats::new())),
+            sets: RefCell::new(Vec::new()),
+            media,
+            audio,
+            _hold: app.hold(),
+        }
+    });
 
-    let bar_area = create_bar_window(app, Rc::clone(&assets), Rc::clone(&stats));
-    let cpu_area = create_cpu_window(app, Rc::clone(&assets), Rc::clone(&stats));
-    let storage_area = create_storage_window(app, Rc::clone(&assets), Rc::clone(&stats));
-    let network_area = create_network_window(app, Rc::clone(&assets), Rc::clone(&stats));
+    // Stop the long-lived `pactl subscribe` child when the application quits.
+    let audio_on_exit = Rc::clone(&hud.audio);
+    app.connect_shutdown(move |_| audio_on_exit.shutdown());
 
-    let weak_bar = bar_area.downgrade();
-    let weak_cpu = cpu_area.downgrade();
-    let weak_storage = storage_area.downgrade();
-    let weak_network = network_area.downgrade();
-    let stats_for_timer = Rc::clone(&stats);
+    sync_monitors(&hud);
 
+    // GDK's monitor list is a live ListModel that fires items-changed when an output is
+    // added or removed. The (position, removed, added) numbers are ignored on purpose:
+    // sync_monitors re-reads the whole list and diffs it against the sets that exist, so
+    // a burst of changes (or one arriving out of order) can't leave the sets out of step.
+    let display = gdk::Display::default().expect("a Wayland display");
+    let watcher = Rc::clone(&hud);
+    display.monitors().connect_items_changed(move |_model, _position, _removed, _added| {
+        sync_monitors(&watcher);
+    });
+
+    let timer_hud = Rc::clone(&hud);
     glib::timeout_add_seconds_local(1, move || {
-        stats_for_timer.borrow_mut().refresh();
-        if let Some(area) = weak_bar.upgrade() {
-            area.queue_draw();
+        timer_hud.stats.borrow_mut().refresh();
+        for set in timer_hud.sets.borrow().iter() {
+            for area in &set.areas {
+                area.queue_draw();
+            }
         }
-        if let Some(area) = weak_cpu.upgrade() {
-            area.queue_draw();
-        }
-        if let Some(area) = weak_storage.upgrade() {
-            area.queue_draw();
-        }
-        if let Some(area) = weak_network.upgrade() {
-            area.queue_draw();
+        // The progress bar advances with time but no signal announces that, so redraw
+        // the media widgets each second - only while something is actually playing.
+        if timer_hud.media.as_ref().is_some_and(|m| m.state().is_playing()) {
+            timer_hud.redraw_media();
         }
         glib::ControlFlow::Continue
     });
+}
+
+impl Hud {
+    fn redraw_media(&self) {
+        // try_borrow: sync_monitors holds `sets` mutably while it builds windows, and a
+        // brand-new widget draws itself anyway, so skipping that moment loses nothing.
+        if let Ok(sets) = self.sets.try_borrow() {
+            for set in sets.iter() {
+                set.media_area.queue_draw();
+            }
+        }
+    }
+}
+
+/// Brings the sets in line with GDK's CURRENT monitor list: builds a full set for every
+/// monitor that has none, then drops sets whose monitor is gone. Monitors are compared by
+/// object identity (a replugged port is a fresh gdk::Monitor), never by list index. With
+/// an empty list, one fallback set with no monitor is used so the HUD never vanishes.
+fn sync_monitors(hud: &Rc<Hud>) {
+    let Ok(mut sets) = hud.sets.try_borrow_mut() else {
+        // Re-entered while a window was being built or destroyed (a GTK call below
+        // dispatched another monitor-list change). Run again from the main loop once this
+        // call has finished, rather than panicking on the RefCell.
+        let again = Rc::clone(hud);
+        glib::idle_add_local_once(move || sync_monitors(&again));
+        return;
+    };
+
+    let display = gdk::Display::default().expect("a Wayland display");
+    let model = display.monitors();
+    let mut wanted: Vec<Option<gdk::Monitor>> = Vec::new();
+    let mut claimed: Vec<String> = Vec::new();
+    for i in 0..model.n_items() {
+        let Some(monitor) = model.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()) else {
+            continue;
+        };
+        // At most one set per connector. GDK's list can carry a transient duplicate entry
+        // for the same physical output across a reconfigure (old entry not yet removed
+        // while the new one is already added); without this, two full sets would be bound
+        // to the same output.
+        if let Some(connector) = monitor.connector() {
+            let connector = connector.to_string();
+            if claimed.contains(&connector) {
+                eprintln!("warning: monitor list reported connector {connector:?} more than once — skipping the duplicate");
+                continue;
+            }
+            claimed.push(connector);
+        }
+        wanted.push(Some(monitor));
+    }
+    if wanted.is_empty() {
+        wanted.push(None);
+    }
+
+    // Build first, destroy second: the new windows exist before the old ones go away, so
+    // there is never a moment with no HUD on screen.
+    let mut added = Vec::new();
+    for monitor in &wanted {
+        if sets.iter().any(|s| s.monitor == *monitor) {
+            continue;
+        }
+        added.push(build_set(hud, monitor.as_ref()));
+    }
+
+    let (kept, gone): (Vec<MonitorSet>, Vec<MonitorSet>) =
+        sets.drain(..).partition(|s| wanted.contains(&s.monitor));
+    *sets = kept;
+    sets.extend(added);
+    for set in gone {
+        destroy_set(set);
+    }
+}
+
+fn build_set(hud: &Hud, monitor: Option<&gdk::Monitor>) -> MonitorSet {
+    let (app, assets, stats) = (&hud.app, &hud.assets, &hud.stats);
+    let areas = vec![
+        create_bar_window(app, monitor, Rc::clone(assets), Rc::clone(stats)),
+        create_cpu_window(app, monitor, Rc::clone(assets), Rc::clone(stats)),
+        create_storage_window(app, monitor, Rc::clone(assets), Rc::clone(stats)),
+        create_network_window(app, monitor, Rc::clone(assets), Rc::clone(stats)),
+    ];
+    let media_area = create_media_window(
+        app,
+        monitor,
+        Rc::clone(assets),
+        hud.media.clone(),
+        Rc::clone(&hud.audio),
+    );
+    MonitorSet { monitor: monitor.cloned(), areas, media_area }
+}
+
+/// Destroys every window of a set. The DrawingArea's root() is its ApplicationWindow.
+fn destroy_set(set: MonitorSet) {
+    for area in set.areas.into_iter().chain(std::iter::once(set.media_area)) {
+        if let Some(window) = area.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+            window.destroy();
+        }
+    }
 }
 
 fn install_css() {
@@ -1191,6 +1408,7 @@ fn install_css() {
 
 fn create_bar_window(
     app: &Application,
+    monitor: Option<&gdk::Monitor>,
     assets: Rc<Assets>,
     stats: Rc<RefCell<Stats>>,
 ) -> DrawingArea {
@@ -1210,6 +1428,7 @@ fn create_bar_window(
 
     window.add_css_class("mass-effect-hud");
     window.init_layer_shell();
+    window.set_monitor(monitor);
     window.set_namespace(Some("mass-effect-hud-clock-bar"));
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
@@ -1233,6 +1452,7 @@ fn create_bar_window(
 
 fn create_cpu_window(
     app: &Application,
+    monitor: Option<&gdk::Monitor>,
     assets: Rc<Assets>,
     stats: Rc<RefCell<Stats>>,
 ) -> DrawingArea {
@@ -1247,6 +1467,7 @@ fn create_cpu_window(
 
     window.add_css_class("mass-effect-hud");
     window.init_layer_shell();
+    window.set_monitor(monitor);
     window.set_namespace(Some("mass-effect-hud-cpu-ram"));
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
@@ -1275,6 +1496,7 @@ fn create_cpu_window(
 
 fn create_storage_window(
     app: &Application,
+    monitor: Option<&gdk::Monitor>,
     assets: Rc<Assets>,
     stats: Rc<RefCell<Stats>>,
 ) -> DrawingArea {
@@ -1289,6 +1511,7 @@ fn create_storage_window(
 
     window.add_css_class("mass-effect-hud");
     window.init_layer_shell();
+    window.set_monitor(monitor);
     window.set_namespace(Some("mass-effect-hud-storage"));
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
@@ -1352,6 +1575,7 @@ fn create_storage_window(
 
 fn create_network_window(
     app: &Application,
+    monitor: Option<&gdk::Monitor>,
     assets: Rc<Assets>,
     stats: Rc<RefCell<Stats>>,
 ) -> DrawingArea {
@@ -1366,17 +1590,18 @@ fn create_network_window(
 
     window.add_css_class("mass-effect-hud");
     window.init_layer_shell();
+    window.set_monitor(monitor);
     window.set_namespace(Some("mass-effect-hud-network"));
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
     // Matches the original skin: top-left, unlike the other three panels/bar which
     // all anchor to the bottom. No margin here, same as create_bar_window — flush
-    // against the true corner rather than offset by an arbitrary gap. Like the other
-    // windows it ignores other surfaces' exclusive zones (EXCLUSIVE_ZONE), so a top
-    // panel would overlap it instead of pushing it down.
+    // against the true corner rather than offset by an arbitrary gap - unless a top bar
+    // reserves space there, in which case TOP_PANEL_EXCLUSIVE_ZONE makes this sit just
+    // below it (unlike the bottom panels, which ignore other surfaces' zones).
     window.set_anchor(Edge::Top, true);
     window.set_anchor(Edge::Left, true);
-    window.set_exclusive_zone(EXCLUSIVE_ZONE);
+    window.set_exclusive_zone(TOP_PANEL_EXCLUSIVE_ZONE);
 
     let area = DrawingArea::new();
     area.add_css_class("mass-effect-hud-area");
@@ -1390,6 +1615,338 @@ fn create_network_window(
     window.set_child(Some(&area));
     window.present();
     area
+}
+
+/// Everything in the media widget that reacts to the pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaHit {
+    Prev,
+    Play,
+    Next,
+    VolDown,
+    VolUp,
+    Mute,
+    PlayerPrev,
+    PlayerNext,
+}
+
+/// Pointer state of one media window: what is under the pointer and what is held down.
+/// Drives which frame of a button's sprite sheet is drawn.
+#[derive(Clone, Copy, Default)]
+struct MediaUi {
+    hover: Option<MediaHit>,
+    pressed: Option<MediaHit>,
+}
+
+fn in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
+    x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
+    [
+        (MEDIA_PREV_RECT, MediaHit::Prev),
+        (MEDIA_PLAY_RECT, MediaHit::Play),
+        (MEDIA_NEXT_RECT, MediaHit::Next),
+        (MEDIA_VOL_DOWN_RECT, MediaHit::VolDown),
+        (MEDIA_VOL_UP_RECT, MediaHit::VolUp),
+        (MEDIA_MUTE_RECT, MediaHit::Mute),
+        (MEDIA_PLAYER_PREV_RECT, MediaHit::PlayerPrev),
+        (MEDIA_PLAYER_NEXT_RECT, MediaHit::PlayerNext),
+    ]
+    .into_iter()
+    .find(|(rect, _)| in_rect(x, y, *rect))
+    .map(|(_, hit)| hit)
+}
+
+fn create_media_window(
+    app: &Application,
+    monitor: Option<&gdk::Monitor>,
+    assets: Rc<Assets>,
+    media: Option<Rc<media::Media>>,
+    audio: Rc<audio::Audio>,
+) -> DrawingArea {
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Mass Effect HUD - Media")
+        .decorated(false)
+        .resizable(false)
+        .default_width(MEDIA_PANEL_W)
+        .default_height(MEDIA_PANEL_H)
+        .build();
+
+    window.add_css_class("mass-effect-hud");
+    window.init_layer_shell();
+    window.set_monitor(monitor);
+    window.set_namespace(Some("mass-effect-hud-media"));
+    window.set_layer(Layer::Bottom);
+    window.set_keyboard_mode(KeyboardMode::None);
+    // Top-right. Like the network panel (top-left) it sits below any top bar that has
+    // reserved space, instead of ignoring it.
+    window.set_anchor(Edge::Top, true);
+    window.set_anchor(Edge::Right, true);
+    window.set_exclusive_zone(TOP_PANEL_EXCLUSIVE_ZONE);
+
+    let area = DrawingArea::new();
+    area.add_css_class("mass-effect-hud-area");
+    area.set_content_width(MEDIA_PANEL_W);
+    area.set_content_height(MEDIA_PANEL_H);
+
+    let ui = Rc::new(Cell::new(MediaUi::default()));
+
+    // Hover: only the sprite buttons and arrows change look, so the redraw is skipped
+    // unless the thing under the pointer actually changed.
+    let motion = gtk::EventControllerMotion::new();
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        motion.connect_motion(move |_ctl, x, y| {
+            let hit = media_hit_at(x, y);
+            let mut state = ui.get();
+            if state.hover != hit {
+                state.hover = hit;
+                ui.set(state);
+                if let Some(area) = area_weak.upgrade() {
+                    area.queue_draw();
+                }
+            }
+        });
+    }
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        motion.connect_leave(move |_ctl| {
+            ui.set(MediaUi::default());
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    area.add_controller(motion);
+
+    // Click: the action runs on press (like the other panels) and the pressed frame stays
+    // up until release.
+    let click = gtk::GestureClick::new();
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let (media, audio) = (media.clone(), Rc::clone(&audio));
+        click.connect_pressed(move |_gesture, _n_press, x, y| {
+            let Some(hit) = media_hit_at(x, y) else { return };
+            let mut state = ui.get();
+            state.pressed = Some(hit);
+            ui.set(state);
+            match hit {
+                MediaHit::Prev => media.iter().for_each(|m| m.previous()),
+                MediaHit::Play => media.iter().for_each(|m| m.play_pause()),
+                MediaHit::Next => media.iter().for_each(|m| m.next()),
+                MediaHit::PlayerPrev => media.iter().for_each(|m| m.cycle_player(-1)),
+                MediaHit::PlayerNext => media.iter().for_each(|m| m.cycle_player(1)),
+                MediaHit::VolDown => audio.volume_down(),
+                MediaHit::VolUp => audio.volume_up(),
+                MediaHit::Mute => audio.toggle_mute(),
+            }
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        click.connect_released(move |_gesture, _n_press, _x, _y| {
+            let mut state = ui.get();
+            state.pressed = None;
+            ui.set(state);
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    area.add_controller(click);
+
+    // Scrolling anywhere over the widget changes the volume: up = louder, one 5% step per
+    // wheel notch (a notch reports dy = -1 for up). Touchpads send many small fractional
+    // deltas instead, so they are summed and a step fires only each time the total
+    // crosses +-1; otherwise one swipe would launch dozens of wpctl processes.
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    {
+        let audio = Rc::clone(&audio);
+        let accumulated = Cell::new(0.0_f64);
+        scroll.connect_scroll(move |_ctl, _dx, dy| {
+            accumulated.set(accumulated.get() + dy);
+            while accumulated.get() <= -1.0 {
+                audio.volume_up();
+                accumulated.set(accumulated.get() + 1.0);
+            }
+            while accumulated.get() >= 1.0 {
+                audio.volume_down();
+                accumulated.set(accumulated.get() - 1.0);
+            }
+            glib::Propagation::Stop
+        });
+    }
+    area.add_controller(scroll);
+
+    area.set_draw_func(move |_area, cr, _width, _height| {
+        draw_media_panel(cr, &assets, media.as_deref(), &audio, ui.get());
+    });
+
+    window.set_child(Some(&area));
+    window.present();
+    area
+}
+
+/// Layout numbers come from the original skin's Player.ini (see the MEDIA_* constants);
+/// the player selector in the header strip is new.
+fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>, audio: &audio::Audio, ui: MediaUi) {
+    let font = "Slider";
+    draw_scaled_pixbuf(cr, &assets.media_bg, 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
+
+    let state = media.map(|m| m.state());
+    // The selected playback with its entries merged (see MediaState::current_view).
+    let view = state.as_ref().and_then(|s| s.current_view());
+    let player = view.as_ref();
+
+    // Header strip: which player is shown, with arrows to cycle when there are several.
+    let (index, count) = state.as_ref().and_then(|s| s.selection()).unwrap_or((0, 0));
+    if let Some(p) = player {
+        let counter = if count > 1 { format!(" {index}/{count}") } else { String::new() };
+        let name = fit_label(cr, "", &p.identity, &counter, font, MEDIA_BUTTON_TEXT_PX, 150.0);
+        draw_text(cr, &format!("{name}{counter}"), 28.0, 10.0, MEDIA_BUTTON_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+    }
+    if count > 1 {
+        draw_selector_arrow(cr, MEDIA_PLAYER_PREV_RECT, true, ui.hover == Some(MediaHit::PlayerPrev));
+        draw_selector_arrow(cr, MEDIA_PLAYER_NEXT_RECT, false, ui.hover == Some(MediaHit::PlayerNext));
+    }
+
+    // Track text.
+    match player {
+        Some(p) => {
+            let title = fit_label(cr, "Title: ", &p.title, "", font, MEDIA_TEXT_PX, 280.0);
+            let artist = fit_label(cr, "Artist: ", &p.artist, "", font, MEDIA_TEXT_PX, 210.0);
+            let album = fit_label(cr, "Album: ", &p.album, "", font, MEDIA_TEXT_PX, 210.0);
+            draw_text(cr, &format!("Title: {title}"), 5.0, 33.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+            draw_text(cr, &format!("Artist: {artist}"), 5.0, 49.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+            draw_text(cr, &format!("Album: {album}"), 5.0, 65.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+        }
+        None => {
+            draw_text(cr, "No player running", 5.0, 33.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+        }
+    }
+
+    // Cover: a framed square holding the album art, or the skin's rings when there is none.
+    let _ = cr.save();
+    set_source(cr, COLOR_FONT, 90.0 / 255.0);
+    cr.rectangle(218.0, 48.0, 74.0, 74.0);
+    let _ = cr.fill();
+    set_source(cr, Rgb(10, 21, 36), 150.0 / 255.0);
+    cr.rectangle(220.0, 50.0, 70.0, 70.0);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    match player.and_then(|p| p.art.as_ref()) {
+        Some(art) => draw_scaled_pixbuf(cr, art, 220.0, 50.0, 70.0, 70.0),
+        None => {
+            draw_ring(cr, 255.0, 85.0, 15.0, 33.0, 200.0 / 255.0);
+            draw_ring(cr, 255.0, 85.0, 7.0, 15.0, 90.0 / 255.0);
+        }
+    }
+
+    // Progress: one long thin bar across the top plus eight short stepped ones that fill
+    // in turn over the last stretch of the track. All fill from the right, like the skin.
+    const STEP_MAX: [f64; 8] = [15.0, 14.3333, 13.6667, 13.0, 12.3333, 11.6667, 11.0, 10.3333];
+    let progress = player.and_then(|p| p.progress).unwrap_or(0.0);
+    let _ = cr.save();
+    set_source(cr, COLOR_FONT, 150.0 / 255.0);
+    fill_from_right(cr, -1.0, 4.0, 301.0, 2.0, progress);
+    for (i, max) in STEP_MAX.iter().enumerate() {
+        let step = (progress * 100.0).min(*max) / max;
+        fill_from_right(cr, 255.0 + 2.0 * i as f64, 6.0 + i as f64, 45.0 - 2.0 * i as f64, 1.0, step);
+    }
+    let _ = cr.restore();
+
+    // Volume row.
+    draw_scaled_pixbuf(cr, &assets.media_volume_bar, 25.0, 82.0, 189.0, 18.0);
+    draw_media_sprite(cr, &assets.media_vol_down, MEDIA_VOL_DOWN_RECT, MediaHit::VolDown, ui, true, false);
+    draw_media_sprite(cr, &assets.media_vol_up, MEDIA_VOL_UP_RECT, MediaHit::VolUp, ui, true, false);
+    match audio.volume() {
+        Some(v) => {
+            let _ = cr.save();
+            set_source(cr, COLOR_FONT, 150.0 / 255.0);
+            cr.rectangle(54.0, 86.0, 131.0 * v.level.clamp(0.0, 1.0), 10.0);
+            let _ = cr.fill();
+            let _ = cr.restore();
+            let label = if v.muted { "Mute".to_string() } else { format!("Volume: {}%", (v.level * 100.0).round() as i32) };
+            draw_text(cr, &label, 91.0, 86.0, MEDIA_SMALL_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+        }
+        None => draw_text(cr, "No audio", 91.0, 86.0, MEDIA_SMALL_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0),
+    }
+
+    // Transport row. Prev/Next are dimmed (and ignore clicks) when the player says it
+    // can't skip; Play/Pause stays enabled whenever there is a player to send it to.
+    let (can_prev, can_next) = player.map_or((false, false), |p| (p.can_previous, p.can_next));
+    let playing = player.is_some_and(|p| p.status == media::Status::Playing);
+    // A paused track keeps the Play button glowing amber, so the paused state reads at a
+    // glance instead of having to be guessed from the label (which keeps its normal colour).
+    let paused = player.is_some_and(|p| p.status == media::Status::Paused);
+    let play_label = if playing { "Pause" } else { "Play" };
+    draw_media_sprite(cr, &assets.media_prev, MEDIA_PREV_RECT, MediaHit::Prev, ui, can_prev, false);
+    draw_media_sprite(cr, &assets.media_play, MEDIA_PLAY_RECT, MediaHit::Play, ui, player.is_some(), paused);
+    draw_media_sprite(cr, &assets.media_next, MEDIA_NEXT_RECT, MediaHit::Next, ui, can_next, false);
+    let dim = |enabled: bool| if enabled { 1.0 } else { MEDIA_DISABLED_ALPHA };
+    draw_text(cr, "Prev", 80.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Right, font, COLOR_FONT, dim(can_prev));
+    draw_text(cr, play_label, 120.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Center, font, COLOR_FONT, dim(player.is_some()));
+    draw_text(cr, "Next", 160.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Left, font, COLOR_FONT, dim(can_next));
+}
+
+/// Draws frame 0 (normal), 1 (hover) or 2 (pressed) of a button's sprite sheet, or a dimmed
+/// frame 0 when the button is disabled. `lit` keeps the amber hover frame on without hovering.
+fn draw_media_sprite(cr: &Context, frames: &[Pixbuf; 3], rect: (f64, f64, f64, f64), hit: MediaHit, ui: MediaUi, enabled: bool, lit: bool) {
+    if !enabled {
+        // Dimmed normal frame; no hover/pressed look because a click does nothing.
+        draw_scaled_pixbuf_alpha(cr, &frames[0], rect.0, rect.1, rect.2, rect.3, MEDIA_DISABLED_ALPHA);
+        return;
+    }
+    let frame = if ui.pressed == Some(hit) {
+        2
+    } else if ui.hover == Some(hit) || lit {
+        // Frame 1 is the amber one: used for hover, and held on while `lit` (a paused track).
+        1
+    } else {
+        0
+    };
+    draw_scaled_pixbuf(cr, &frames[frame], rect.0, rect.1, rect.2, rect.3);
+}
+
+/// A small filled triangle centred in `rect`, pointing left or right.
+fn draw_selector_arrow(cr: &Context, rect: (f64, f64, f64, f64), points_left: bool, hovered: bool) {
+    let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
+    let dir = if points_left { -1.0 } else { 1.0 };
+    let _ = cr.save();
+    set_source(cr, COLOR_BAR, if hovered { 1.0 } else { 0.6 });
+    cr.move_to(cx + dir * 4.0, cy);
+    cr.line_to(cx - dir * 3.0, cy - 5.0);
+    cr.line_to(cx - dir * 3.0, cy + 5.0);
+    cr.close_path();
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+/// A flat ring between two radii. The inner circle is wound the opposite way so the
+/// non-zero fill rule leaves it empty.
+fn draw_ring(cr: &Context, cx: f64, cy: f64, inner: f64, outer: f64, alpha: f64) {
+    let _ = cr.save();
+    set_source(cr, COLOR_BAR, alpha);
+    cr.new_path();
+    cr.arc(cx, cy, outer, 0.0, std::f64::consts::TAU);
+    cr.new_sub_path();
+    // arc_negative sweeps from angle1 DOWN to angle2; (0, TAU) would normalise to an
+    // empty arc, so the angles are given the other way round.
+    cr.arc_negative(cx, cy, inner, std::f64::consts::TAU, 0.0);
+    let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+/// Fills the right-hand `fraction` of the rectangle with the current source.
+fn fill_from_right(cr: &Context, x: f64, y: f64, w: f64, h: f64, fraction: f64) {
+    let filled = w * fraction.clamp(0.0, 1.0);
+    cr.rectangle(x + w - filled, y, filled, h);
+    let _ = cr.fill();
 }
 
 fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats: &Stats) {
@@ -1952,9 +2509,7 @@ enum Align {
 /// be arbitrarily long ("/mnt/PortableSSD" already runs into the Total/Used/Free
 /// block in the "Drive {label}:" title without this).
 fn fit_label(cr: &Context, prefix: &str, label: &str, suffix: &str, font: &str, size: f64, max_width: f64) -> String {
-    cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
-    cr.set_font_size(size);
-    let width_of = |s: &str| cr.text_extents(s).map(|e| e.width()).unwrap_or(0.0);
+    let width_of = |s: &str| measure_text_width(cr, s, font, size);
 
     if width_of(&format!("{prefix}{label}{suffix}")) <= max_width {
         return label.to_string();
@@ -1971,6 +2526,65 @@ fn fit_label(cr: &Context, prefix: &str, label: &str, suffix: &str, font: &str, 
     format!("{truncated}…")
 }
 
+/// Family to use for a character the bundled Slider font can't draw, or None to keep the
+/// caller's font. Cairo's toy font API picks ONE face per string and never falls back per
+/// glyph, so anything outside Slider's Latin coverage would show as empty "tofu" boxes.
+/// Classified by Unicode block rather than by querying real glyph coverage (that would
+/// need FreeType): only Arabic and CJK/Hangul are covered, both installed here as
+/// Noto Sans Arabic / Noto Sans CJK JP. Same approach as tab-indicator's font_for_char.
+///
+/// Not fixed: Arabic is right-to-left and contextually shaped, which needs Pango/HarfBuzz;
+/// it gets the right glyph shapes but in logical (left-to-right) order, unjoined.
+fn fallback_font_for(c: char) -> Option<&'static str> {
+    match c as u32 {
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            Some("Noto Sans Arabic")
+        }
+        0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+        // Fullwidth/halfwidth forms (e.g. fullwidth digits and brackets in Japanese titles).
+        | 0xFF00..=0xFFEF => {
+            Some("Noto Sans CJK JP")
+        }
+        _ => None,
+    }
+}
+
+/// Splits `text` into maximal runs that each want one font, in order: `base` for
+/// everything fallback_font_for has no opinion on. draw_text draws each run in its own
+/// font and fit_label measures the same runs, so truncation matches what is drawn.
+fn font_runs<'a>(text: &'a str, base: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut runs: Vec<(&str, &str)> = Vec::new();
+    let mut start = 0;
+    let mut current: Option<&str> = None;
+    for (i, c) in text.char_indices() {
+        let font = fallback_font_for(c).unwrap_or(base);
+        match current {
+            Some(cf) if cf == font => {}
+            Some(cf) => {
+                runs.push((&text[start..i], cf));
+                start = i;
+                current = Some(font);
+            }
+            None => current = Some(font),
+        }
+    }
+    if let Some(cf) = current {
+        runs.push((&text[start..], cf));
+    }
+    runs
+}
+
+fn measure_text_width(cr: &Context, text: &str, base: &str, size: f64) -> f64 {
+    font_runs(text, base)
+        .into_iter()
+        .map(|(run, font)| {
+            cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
+            cr.set_font_size(size);
+            cr.text_extents(run).map(|e| e.width()).unwrap_or(0.0)
+        })
+        .sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     cr: &Context,
@@ -1983,6 +2597,15 @@ fn draw_text(
     color: Rgb,
     alpha: f64,
 ) {
+    let runs = font_runs(text, font);
+    if runs.len() > 1 {
+        draw_mixed_text(cr, &runs, x, y_top, size, align, font, color, alpha);
+        return;
+    }
+    // One run (the overwhelmingly common case): drawn in that run's font, exactly as
+    // before the fallback existed.
+    let font = runs.first().map_or(font, |(_, f)| f);
+
     let _ = cr.save();
     cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
     cr.set_font_size(size);
@@ -2006,6 +2629,51 @@ fn draw_text(
     let _ = cr.restore();
 }
 
+/// draw_text for a string that needs several fonts. All runs share ONE baseline, taken from
+/// the first run in the caller's own font (or the first run if there is none): giving each
+/// run its own top-aligned baseline would make a CJK run sit higher or lower than the
+/// Latin text beside it. Runs are laid end to end by their advance widths.
+#[allow(clippy::too_many_arguments)]
+fn draw_mixed_text(
+    cr: &Context,
+    runs: &[(&str, &str)],
+    x: f64,
+    y_top: f64,
+    size: f64,
+    align: Align,
+    base: &str,
+    color: Rgb,
+    alpha: f64,
+) {
+    let _ = cr.save();
+    cr.set_font_size(size);
+    set_source(cr, color, alpha);
+
+    let advance = |run: &str, font: &str| {
+        cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
+        cr.text_extents(run).map(|e| e.x_advance()).unwrap_or(0.0)
+    };
+    let total: f64 = runs.iter().map(|(run, font)| advance(run, font)).sum();
+
+    let (ref_run, ref_font) = runs.iter().find(|(_, f)| *f == base).or(runs.first()).copied().unwrap_or(("", base));
+    cr.select_font_face(ref_font, FontSlant::Normal, FontWeight::Normal);
+    let ref_bearing = cr.text_extents(ref_run).map(|e| e.y_bearing()).unwrap_or(0.0);
+    let baseline = y_top - ref_bearing;
+
+    let mut pen = match align {
+        Align::Left => x,
+        Align::Center => x - total / 2.0,
+        Align::Right => x - total,
+    };
+    for (run, font) in runs {
+        cr.select_font_face(font, FontSlant::Normal, FontWeight::Normal);
+        cr.move_to(pen, baseline);
+        let _ = cr.show_text(run);
+        pen += advance(run, font);
+    }
+    let _ = cr.restore();
+}
+
 fn set_source(cr: &Context, rgb: Rgb, alpha: f64) {
     cr.set_source_rgba(
         rgb.0 as f64 / 255.0,
@@ -2025,5 +2693,76 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.0}MB", bytes as f64 / MIB)
     } else {
         format!("{}B", bytes)
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    use super::*;
+
+    /// Renders the media widget off-screen to scratch/media-preview-N.png (one per player) using the REAL
+    /// MPRIS players and volume of the running session (read-only). Nothing is shown on
+    /// screen and the running HUD is untouched: `cargo test render_media_panel -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_media_panel() {
+        load_bundled_font();
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().expect("main context");
+
+        let media = media::Media::start(|| {});
+        let audio = audio::Audio::start(|| {});
+        // Let the async D-Bus / wpctl replies and art downloads arrive.
+        let end = std::time::Instant::now() + Duration::from_millis(3000);
+        while std::time::Instant::now() < end {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let assets = Assets::load();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        // One image per player, so every player's metadata and cover art can be reviewed.
+        let count = media.as_ref().and_then(|m| m.state().selection()).map_or(1, |(_, n)| n);
+        for i in 0..count {
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W, MEDIA_PANEL_H).unwrap();
+            {
+                let cr = Context::new(&surface).unwrap();
+                // Opaque backdrop so transparent parts of the art are visible.
+                cr.set_source_rgb(0.15, 0.15, 0.2);
+                let _ = cr.paint();
+                draw_media_panel(&cr, &assets, media.as_deref(), &audio, MediaUi::default());
+            }
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W, MEDIA_PANEL_H).expect("surface to pixbuf");
+            pixbuf.savev(dir.join(format!("media-preview-{i}.png")), "png", &[]).unwrap();
+            if let Some(m) = media.as_ref() {
+                m.cycle_player(1);
+            }
+        }
+        audio.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn latin_text_stays_one_run_in_the_base_font() {
+        assert_eq!(font_runs("Title: Hello", "Slider"), vec![("Title: Hello", "Slider")]);
+    }
+
+    #[test]
+    fn mixed_scripts_split_into_runs_in_order() {
+        assert_eq!(
+            font_runs("Hi サファ ok", "Slider"),
+            vec![("Hi ", "Slider"), ("サファ", "Noto Sans CJK JP"), (" ok", "Slider")]
+        );
+        assert_eq!(font_runs("مرحبا", "Slider"), vec![("مرحبا", "Noto Sans Arabic")]);
+    }
+
+    #[test]
+    fn empty_text_has_no_runs() {
+        assert!(font_runs("", "Slider").is_empty());
     }
 }

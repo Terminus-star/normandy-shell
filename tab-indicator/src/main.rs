@@ -338,6 +338,10 @@ struct Shell {
     /// How many times in a row sync_monitors has re-armed itself waiting for a monitor's
     /// connector name to appear (see sync_monitors); reset once every monitor has one.
     name_retries: Cell<u8>,
+    /// Holds the application open. sync_monitors can destroy every bar before it builds the
+    /// fallback bar (all monitors unplugged), and GtkApplication quits when its last window
+    /// goes; the hold keeps it alive until this struct is dropped.
+    _hold: gio::ApplicationHoldGuard,
 }
 
 fn build_ui(app: &Application) {
@@ -347,6 +351,7 @@ fn build_ui(app: &Application) {
         bars: RefCell::new(Vec::new()),
         last_push: RefCell::new(None),
         name_retries: Cell::new(0),
+        _hold: app.hold(),
     });
 
     sync_monitors(&shell);
