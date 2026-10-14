@@ -132,3 +132,100 @@ only the initial read. My earlier off-screen renders never exercised that, so th
 **Unsure / not verified:** I did not run the regression test against the old broken code to
 watch it fail; the evidence is that it passes now and that the old code dropped the guards.
 Tab-close removal (`NameOwnerChanged`) has not been triggered by closing a tab by hand yet.
+
+## Swapped bars, loop/shuffle buttons, click-to-seek
+
+**What changed:** the thin top line now shows volume (with "n%" at the top right, click = mute) and
+the bar above the buttons shows playback progress ("elapsed / length", click = seek). The two
+chevron buttons became loop and shuffle, drawn with Cairo paths. `src/media.rs` gained `Loop`,
+`seek_fraction`, `cycle_loop`, `toggle_shuffle` and `format_clock`; the merged `View` carries position
+and length.
+
+**Concept to understand: writable MPRIS properties and capability honesty.** `LoopStatus` and
+`Shuffle` are read-write properties set through `org.freedesktop.DBus.Properties.Set(iface, name,
+value-in-a-variant)`. A player may *report* them without *acting* on writes: the browser bridge
+shows "None"/false but ignores sets (I tried and read the value back). So support is decided by
+which entry kind is known to act on it, not by whether the property exists, and the button is dimmed
+otherwise. Seeking has two forms: `SetPosition(track_id, position)` (absolute, needs the track's
+object path) and `Seek(offset)` (relative); the code prefers the first.
+
+**Related ideas used:**
+- `glib::Variant`: the `'o'` object-path type is read with `.str()` (not `get::<String>()`), and
+  `Set` takes the value wrapped as a variant (`'v'`).
+- Optimistic UI: after a click the state is updated at once and the player's own
+  `PropertiesChanged`/`Seeked` signal confirms or corrects it.
+- A `Ref` borrow taken in an `if let` scrutinee lives for the whole block: binding the value first
+  avoided a double-borrow panic in the live test.
+- Icons drawn from line segments plus a filled triangle, so they match the art without new assets.
+
+**Unsure / not verified:** that the page really loops after the extension's `LoopStatus` changes
+(only the D-Bus value was checked); shuffle could not be tested at all (no player here supports it);
+on-screen clicking of the new controls has not been tried by me. `assets/media-volume-down.png` and
+`media-volume-up.png` are no longer used by the code.
+
+## Aligning to the art, and +-10 s seek chevrons
+
+**What changed:** the green player-selector arrows and the amber volume number were aligned using
+measurements of `assets/media-background.png`; the chevron sprites came back as `<<` / `>>` buttons
+that seek 10 s (`Media::seek_by`, `relative_seek_target`); the bar row now spans the full width.
+
+**Concept to understand: measure the art instead of eyeballing it.** I decoded the PNG with
+Python's `zlib` (undoing PNG's per-row filters) and read pixel columns: at the top right the dark
+band is y 5..13 (so its centre is 9.5), and the left border is vertical at x=1 until y~91 and then a
+45 degree diagonal (x ~ y - 92), which gave the safe left limit for the row. Text is positioned by
+its ink top (`draw_text`), so centring needs the glyph height (about 0.72 x the font size here).
+
+**Related ideas used:**
+- One helper (`seek_with`) takes a closure from (length, position) to the target, so seeking by
+  fraction and by a relative step share the same D-Bus code.
+- A relative seek is clamped just short of the end, because seeking to exactly the end finishes
+  the track.
+- Squeezing a bar image horizontally (non-uniform scale) lets the chevrons sit on its dark end caps
+  while loop and shuffle go outside it.
+
+**Unsure / not verified:** the arrow/volume alignment was checked in 3x off-screen renders, not
+on screen by me; `<<`/`>>` were tested over D-Bus (-10 s and +10 s on Brave's entry), not by clicking.
+
+## A too-tight tolerance, found by logging a real transition + 5-slice pill
+
+**What changed:** `LENGTH_TOLERANCE_US` went from 100 ms to 1 s; the progress bar's dark background
+now extends under the loop/shuffle buttons using five image slices.
+
+**Concept to understand: reproduce intermittent bugs with a time-line, not a snapshot.** A snapshot of
+the live bus showed everything merged correctly, so the "duplicate Brave" report could not be seen. The
+`live_transition` test skips a track and prints the grouping every time it changes; that showed one
+entry reporting its length rounded to whole seconds (260000000) for a moment while another had the exact
+value (260109931), 110 ms apart, which a 100 ms tolerance treated as two tracks. Matching on a measured
+quantity needs a tolerance based on measured differences between sources, plus other conditions (same
+browser) so it doesn't over-merge.
+
+**Related ideas used:**
+- 9-slice style scaling (here 5 horizontal slices): stretch only the flat parts and keep corners/rims at
+  native size, otherwise their pixels smear into stair-steps.
+- `Pixbuf::new_subpixbuf` slices share the pixels of one decoded image and cache separately by pointer.
+
+**Unsure / not verified:** for ~0.1 s after some skips an entry still reports length 0 and appears
+separately; Brave's native entry is blank for ~5 s after a skip, so the playback has no skip-capable
+entry then (Prev/Next dim). The pill look was checked in 3x renders, not on screen.
+
+## Hiding a bogus bridge entry + naming bridge-only playbacks
+
+**What changed:** `Player::is_blank` now also treats a bridge entry with no track length as "not a
+playback", and `current_view` labels a bridge-only playback with the real browser's own identity.
+
+**Concept to understand: a source can claim state that other evidence contradicts.** The browser
+bridge reported a Floorp tab as Playing (its position even advanced), but it had no length or artist,
+its title was the raw page title, and Floorp's own MPRIS entry said Paused. I could not tell whether
+audio was really playing; what I could see is that it lacked everything a real track carries. So the
+rule is about the entry's *shape* (no length), not about trusting or distrusting its status, and it is
+documented with its cost (a bridge-only live stream isn't listed).
+
+**Related ideas used:**
+- Reusing the same "is this worth showing" predicate for grouping, selection and the view, so the
+  hidden entry can never become the selected playback.
+- Labels come from the most authoritative entry of the same browser family (the native one), found
+  with the existing `browser_family`, instead of from the bridge's generic site name.
+
+**Unsure / not verified:** whether that Floorp tab was audibly playing; the rule could hide a bridge
+entry for a stream that really has no length. Checked with `live_groups` (the entry is now `blank=true`
+and the playbacks are just Brave and Floorp) and unit tests, not by watching the widget.

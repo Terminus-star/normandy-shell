@@ -46,6 +46,42 @@ pub enum Status {
     Stopped,
 }
 
+/// MPRIS `LoopStatus`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Loop {
+    None,
+    Track,
+    Playlist,
+}
+
+impl Loop {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "None" => Some(Self::None),
+            "Track" => Some(Self::Track),
+            "Playlist" => Some(Self::Playlist),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Track => "Track",
+            Self::Playlist => "Playlist",
+        }
+    }
+
+    /// The order a repeated press steps through: playlist -> video (track) -> off -> playlist.
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Playlist,
+            Self::Playlist => Self::Track,
+            Self::Track => Self::None,
+        }
+    }
+}
+
 pub struct Player {
     /// Well-known bus name, e.g. `org.mpris.MediaPlayer2.firefox.instance_1_735`. Unique per
     /// running player and what commands are addressed to.
@@ -75,6 +111,12 @@ pub struct Player {
     /// MPRIS CanGoNext / CanGoPrevious: browsers and single-track players often report false.
     pub can_next: bool,
     pub can_previous: bool,
+    /// MPRIS CanSeek, and `mpris:trackid` (the object path SetPosition needs).
+    can_seek: bool,
+    trackid: String,
+    /// LoopStatus / Shuffle as reported; None when the player doesn't have the property.
+    loop_status: Option<Loop>,
+    shuffle: Option<bool>,
     position_us: i64,
     stamp: Instant,
     rate: f64,
@@ -93,11 +135,18 @@ enum Kind {
 }
 
 impl Player {
-    /// An entry with nothing to show: stopped, no title, no length. Browsers keep their own
-    /// entry on the bus after the last media tab closes, as exactly this; listing it would show
-    /// an empty playback long after the tab is gone.
+    /// An entry that is not worth listing as a playback:
+    /// - stopped with no title and no length: browsers keep their own entry on the bus after
+    ///   the last media tab closes, as exactly this;
+    /// - a bridge entry with no track length: the bridge falls back to scraping the page title
+    ///   and site name for pages that have no media session (seen live: a Floorp tab reporting
+    ///   "Playing" with no length, no artist and the page title) while the browser's own entry
+    ///   disagreed. Real tracks the bridge knows about carry a length. Cost: a bridge-only live
+    ///   stream (no length) isn't listed; the browser's own entry still covers it.
     fn is_blank(&self) -> bool {
-        self.status == Status::Stopped && self.title.is_empty() && self.length_us <= 0
+        let empty = self.status == Status::Stopped && self.title.is_empty() && self.length_us <= 0;
+        let unknown_bridge_page = self.kind() == Kind::Bridge && self.length_us <= 0;
+        empty || unknown_bridge_page
     }
 
     fn kind(&self) -> Kind {
@@ -129,6 +178,10 @@ impl Player {
             conn_pid: None,
             can_next: true,
             can_previous: true,
+            can_seek: false,
+            trackid: String::new(),
+            loop_status: None,
+            shuffle: None,
             position_us: 0,
             stamp: Instant::now(),
             rate: 1.0,
@@ -141,6 +194,22 @@ impl Player {
             pos += self.stamp.elapsed().as_micros() as f64 * self.rate;
         }
         pos
+    }
+
+    /// Where playback is now, in microseconds (extrapolated while playing).
+    pub fn position_now(&self) -> i64 {
+        self.position_now_us() as i64
+    }
+
+    /// Loop and shuffle are used only from entries known to act on them. The mprisence bridge
+    /// reports LoopStatus="None" and Shuffle=false but ignores writes (tried live: the value
+    /// read back unchanged), so offering the buttons on its account would be a dead control.
+    fn supports_loop(&self) -> bool {
+        self.loop_status.is_some() && self.kind() != Kind::Bridge
+    }
+
+    fn supports_shuffle(&self) -> bool {
+        self.shuffle.is_some() && self.kind() != Kind::Bridge
     }
 
     /// Playback progress 0.0..=1.0, or None when the player reports no usable length (live
@@ -194,6 +263,9 @@ impl Player {
                         self.set_position(us);
                     }
                 }
+                "CanSeek" => self.can_seek = value.get::<bool>().unwrap_or(false),
+                "LoopStatus" => self.loop_status = value.get::<String>().and_then(|s| Loop::parse(&s)),
+                "Shuffle" => self.shuffle = value.get::<bool>(),
                 "CanGoNext" => self.can_next = value.get::<bool>().unwrap_or(true),
                 "CanGoPrevious" => self.can_previous = value.get::<bool>().unwrap_or(true),
                 "Metadata" => {
@@ -217,6 +289,8 @@ impl Player {
         }
         self.album = text("xesam:album");
         self.browser_tag = text("mprisence:browser");
+        // mpris:trackid is an object path ('o'), not a string, so read it with str().
+        self.trackid = md.get("mpris:trackid").and_then(|v| v.str().map(String::from)).unwrap_or_default();
         self.kde_pid = md.get("kde:pid").and_then(|v| v.get::<i32>()).and_then(|n| u32::try_from(n).ok());
         // xesam:artist is an array of strings in the spec, but some players send a plain string.
         self.artist = md
@@ -242,6 +316,23 @@ impl Player {
             self.art_fetching = false;
             self.art_failed = false;
         }
+    }
+}
+
+/// Where a relative seek lands: `pos + delta`, kept inside 0..=length (a seek to exactly the end
+/// would just finish the track, so it stops a little short of it).
+fn relative_seek_target(pos: i64, delta: i64, length: i64) -> i64 {
+    (pos + delta).clamp(0, (length - 500_000).max(0))
+}
+
+/// "m:ss", or "h:mm:ss" from one hour up. Negative values show as zero.
+pub fn format_clock(us: i64) -> String {
+    let total = (us.max(0) / 1_000_000) as u64;
+    let (h, m, sec) = (total / 3600, (total / 60) % 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m}:{sec:02}")
     }
 }
 
@@ -390,11 +481,14 @@ fn content_rect(px: &[u8], w: usize, h: usize, rowstride: usize, channels: usize
     (left as i32, top as i32, cw as i32, ch as i32)
 }
 
-/// Track lengths of the same playback differ slightly between entries: the bridge cuts the
-/// length to whole milliseconds (308105000 vs the browser's 308105578) and the generic bridge
-/// was seen 5 ms off (944005000 vs 944000000). 100 ms is far below any real difference between
-/// tracks, and the browser-family check guards against coincidences.
-const LENGTH_TOLERANCE_US: i64 = 100_000;
+/// Track lengths of the same playback differ between entries: the bridge cuts the length to
+/// whole milliseconds (308105000 vs the browser's 308105578), and plasma-browser-integration
+/// was seen reporting it rounded to whole SECONDS for a moment after a track change (260000000
+/// vs 260109931, then the exact value ~0.2 s later; with a 100 ms tolerance that briefly showed
+/// one track as two playbacks). 1 s covers that; entries are also required to be the same
+/// browser (see `same_session`), so a coincidence needs two different tracks of one browser to
+/// be within a second of each other.
+const LENGTH_TOLERANCE_US: i64 = 1_000_000;
 
 /// Two entries are the same playback session when they carry the same (non-zero) track
 /// length (within LENGTH_TOLERANCE_US) AND either one is a bridge entry or they are the same browser, i.e. the extension
@@ -454,8 +548,17 @@ pub struct View {
     pub art: Option<Pixbuf>,
     pub status: Status,
     pub progress: Option<f64>,
+    /// Position and length (microseconds) of the entry the progress comes from; length is 0
+    /// when unknown.
+    pub position_us: i64,
+    pub length_us: i64,
+    /// Some entry can seek and the length is known: enables the +-10 s buttons.
+    pub can_seek: bool,
     pub can_next: bool,
     pub can_previous: bool,
+    /// None = no entry of this playback supports it (the button is dimmed).
+    pub loop_mode: Option<Loop>,
+    pub shuffle: Option<bool>,
 }
 
 #[derive(Default)]
@@ -542,12 +645,24 @@ impl MediaState {
         let first = |field: fn(&Player) -> &str| {
             text.iter().map(|p| field(p)).find(|s| !s.is_empty()).unwrap_or("").to_string()
         };
+        // The name of the browser/app: from a non-bridge entry of this playback if there is one.
+        // A playback made only of bridge entries (a second tab) would otherwise be labelled with
+        // the bridge's generic site name ("Firefox", "Youtube"), so it borrows the identity of
+        // the real browser's own entry of the same family ("Ablaze floorp", "Brave").
         let identity = clock
             .iter()
             .find(|p| p.kind() != Kind::Bridge)
-            .or(text.first())
             .map(|p| p.identity.clone())
+            .or_else(|| {
+                let family = text.first().and_then(|b| browser_family(b))?;
+                self.players
+                    .iter()
+                    .find(|p| p.kind() == Kind::Native && browser_family(p) == Some(family))
+                    .map(|p| p.identity.clone())
+            })
+            .or_else(|| text.first().map(|p| p.identity.clone()))
             .unwrap_or_default();
+        let timed = clock.iter().find(|p| p.progress().is_some());
         Some(View {
             identity,
             title: first(|p| p.title.as_str()),
@@ -555,20 +670,28 @@ impl MediaState {
             album: first(|p| p.album.as_str()),
             art: text.iter().find_map(|p| p.art.clone()),
             status: group_status(&self.players, &group),
-            progress: clock.iter().find_map(|p| p.progress()),
+            progress: timed.and_then(|p| p.progress()),
+            position_us: timed.map_or(0, |p| p.position_now()),
+            length_us: timed.map_or(0, |p| p.length_us),
+            can_seek: clock.iter().any(|p| p.can_seek && p.length_us > 0),
+            loop_mode: clock.iter().find(|p| p.supports_loop()).and_then(|p| p.loop_status),
+            shuffle: clock.iter().find(|p| p.supports_shuffle()).and_then(|p| p.shuffle),
             can_next: group.iter().any(|&i| self.players[i].can_next),
             can_previous: group.iter().any(|&i| self.players[i].can_previous),
         })
     }
 
     /// Which bus name a command should go to: Next/Previous to an entry that says it can skip
-    /// (the native one), play/pause to the bridge entry when there is one (it addresses that
+    /// (the native one), loop/shuffle/seek to the first entry that supports them, play/pause to the bridge entry when there is one (it addresses that
     /// exact tab) and otherwise to the first entry.
     pub fn target_for(&self, method: &str) -> Option<String> {
         let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
         let pick = match method {
             "Next" => members.iter().find(|p| p.can_next),
             "Previous" => members.iter().find(|p| p.can_previous),
+            "Loop" => members.iter().find(|p| p.supports_loop()),
+            "Shuffle" => members.iter().find(|p| p.supports_shuffle()),
+            "Seek" => members.iter().find(|p| p.can_seek && p.length_us > 0),
             _ => members.iter().find(|p| p.kind() == Kind::Bridge).or(members.first()),
         };
         pick.map(|p| p.bus_name.clone())
@@ -672,6 +795,96 @@ impl Media {
 
     pub fn previous(&self) {
         self.command("Previous");
+    }
+
+    /// Steps the loop mode (playlist -> video -> off). Does nothing when no entry supports it.
+    pub fn cycle_loop(&self) {
+        let (name, next) = {
+            let st = self.state.borrow();
+            let Some(name) = st.target_for("Loop") else { return };
+            let current = st.players.iter().find(|p| p.bus_name == name).and_then(|p| p.loop_status).unwrap_or(Loop::None);
+            (name, current.next())
+        };
+        self.set_property(&name, "LoopStatus", next.as_str().to_variant());
+        // Show the new mode at once; the player's own PropertiesChanged confirms or corrects it.
+        if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
+            p.loop_status = Some(next);
+        }
+        self.changed();
+    }
+
+    pub fn toggle_shuffle(&self) {
+        let (name, next) = {
+            let st = self.state.borrow();
+            let Some(name) = st.target_for("Shuffle") else { return };
+            let current = st.players.iter().find(|p| p.bus_name == name).and_then(|p| p.shuffle).unwrap_or(false);
+            (name, !current)
+        };
+        self.set_property(&name, "Shuffle", next.to_variant());
+        if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
+            p.shuffle = Some(next);
+        }
+        self.changed();
+    }
+
+    /// Jumps to `fraction` (0..=1) of the track. Does nothing when no entry can seek.
+    pub fn seek_fraction(&self, fraction: f64) {
+        self.seek_with(|len, _pos| (fraction.clamp(0.0, 1.0) * len as f64) as i64);
+    }
+
+    /// Moves playback by `delta_us` (negative = back), staying inside the track.
+    pub fn seek_by(&self, delta_us: i64) {
+        self.seek_with(|len, pos| relative_seek_target(pos, delta_us, len));
+    }
+
+    /// Seeks to the position `target(length, current_position)` (microseconds), via
+    /// SetPosition when the player gave a track id and a relative Seek otherwise.
+    fn seek_with(&self, target: impl Fn(i64, i64) -> i64) {
+        let (name, trackid, target_us, current_us) = {
+            let st = self.state.borrow();
+            let Some(name) = st.target_for("Seek") else { return };
+            let Some(p) = st.players.iter().find(|p| p.bus_name == name) else { return };
+            let current = p.position_now();
+            (name, p.trackid.clone(), target(p.length_us, current), current)
+        };
+        let (method, params) = match glib::variant::ObjectPath::try_from(trackid.as_str()) {
+            Ok(path) if !trackid.is_empty() => ("SetPosition", (path, target_us).to_variant()),
+            _ => ("Seek", (target_us - current_us,).to_variant()),
+        };
+        self.connection.call(
+            Some(&name),
+            MPRIS_PATH,
+            PLAYER_IFACE,
+            method,
+            Some(&params),
+            None,
+            gio::DBusCallFlags::NONE,
+            CALL_TIMEOUT_MS,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+        // The bar jumps immediately instead of waiting for the player's Seeked signal.
+        if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
+            p.set_position(target_us);
+        }
+        self.changed();
+    }
+
+    /// Properties.Set on the player interface (the value goes in a variant of a variant).
+    fn set_property(&self, name: &str, property: &str, value: glib::Variant) {
+        let params = (PLAYER_IFACE.to_string(), property.to_string(), value).to_variant();
+        self.connection.call(
+            Some(name),
+            MPRIS_PATH,
+            PROPS_IFACE,
+            "Set",
+            Some(&params),
+            None,
+            gio::DBusCallFlags::NONE,
+            CALL_TIMEOUT_MS,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
     }
 
     /// Selects the next (+1) or previous (-1) player, wrapping around.
@@ -1232,6 +1445,76 @@ mod tests {
     }
 
     #[test]
+    fn relative_seeks_stay_inside_the_track() {
+        assert_eq!(relative_seek_target(60_000_000, 10_000_000, 200_000_000), 70_000_000);
+        assert_eq!(relative_seek_target(60_000_000, -10_000_000, 200_000_000), 50_000_000);
+        assert_eq!(relative_seek_target(4_000_000, -10_000_000, 200_000_000), 0, "not before the start");
+        assert_eq!(relative_seek_target(195_000_000, 10_000_000, 200_000_000), 199_500_000, "not past the end");
+    }
+
+    #[test]
+    fn formats_clock_times() {
+        assert_eq!(format_clock(0), "0:00");
+        assert_eq!(format_clock(83_400_000), "1:23");
+        assert_eq!(format_clock(600_000_000), "10:00");
+        assert_eq!(format_clock(3_725_000_000), "1:02:05");
+        assert_eq!(format_clock(-5), "0:00");
+    }
+
+    #[test]
+    fn loop_modes_cycle_playlist_then_video_then_off() {
+        assert_eq!(Loop::None.next(), Loop::Playlist);
+        assert_eq!(Loop::Playlist.next(), Loop::Track);
+        assert_eq!(Loop::Track.next(), Loop::None);
+        assert_eq!(Loop::parse("Playlist"), Some(Loop::Playlist));
+        assert_eq!(Loop::parse("bogus"), None);
+    }
+
+    #[test]
+    fn loop_and_shuffle_come_from_entries_that_act_on_them_not_the_bridge() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        // As seen live: the bridge reports both but ignores writes, the extension has loop only,
+        // the native entry has neither.
+        tab[2].loop_status = Some(Loop::None);
+        tab[2].shuffle = Some(false);
+        tab[1].loop_status = Some(Loop::Playlist);
+        st.players = tab;
+        st.reselect();
+        let v = st.current_view().unwrap();
+        assert_eq!(v.loop_mode, Some(Loop::Playlist));
+        assert_eq!(v.shuffle, None, "only the bridge has shuffle, and it doesn't count");
+        assert_eq!(st.target_for("Loop").as_deref(), Some("org.mpris.MediaPlayer2.plasma-browser-integration"));
+        assert_eq!(st.target_for("Shuffle"), None);
+    }
+
+    #[test]
+    fn seeking_targets_an_entry_that_can_seek_and_has_a_length() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        tab[0].can_seek = true; // native
+        st.players = tab;
+        st.reselect();
+        assert_eq!(st.target_for("Seek").as_deref(), Some("org.mpris.MediaPlayer2.brave.instance1"));
+        st.players[0].can_seek = false;
+        assert_eq!(st.target_for("Seek"), None);
+    }
+
+    #[test]
+    fn view_carries_position_and_length_of_the_clock_entry() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        tab[0].set_position(60_000_000);
+        tab[0].status = Status::Paused; // frozen, so the number is exact
+        tab[1].status = Status::Paused;
+        tab[2].status = Status::Paused;
+        st.players = tab;
+        st.reselect();
+        let v = st.current_view().unwrap();
+        assert_eq!((v.position_us, v.length_us), (60_000_000, 175_000_000));
+    }
+
+    #[test]
     fn blank_stopped_entries_are_not_playbacks() {
         // Brave keeps its own entry on the bus after the last media tab closes: stopped, empty.
         let mut st = MediaState::default();
@@ -1278,6 +1561,53 @@ mod tests {
         assert_eq!(st.groups().len(), 1);
         st.players[2].length_us = 308_110_000; // 5 ms off, as the generic bridge was seen
         assert_eq!(st.groups().len(), 1);
+        // plasma-browser-integration right after a track change: rounded to whole seconds
+        st.players[1].length_us = 308_000_000;
+        assert_eq!(st.groups().len(), 1, "extension length rounded to seconds must still merge");
+    }
+
+    #[test]
+    fn bridge_pages_without_a_length_are_not_playbacks() {
+        // Seen live: a Floorp tab the bridge calls "Playing" with no length, no artist and the
+        // page title. It must not appear, and must not drag the selection onto itself.
+        let mut st = MediaState::default();
+        let mut page = entry("org.mpris.MediaPlayer2.mprisence_web.generic.p9", ":1.9", 0, Status::Playing);
+        page.browser_tag = "firefox".into();
+        page.title = "Some page - ASMR Online".into();
+        st.players = vec![page];
+        st.reselect();
+        assert!(st.groups().is_empty());
+        assert_eq!(st.selection(), None);
+        assert!(st.current_view().is_none());
+    }
+
+    #[test]
+    fn bridge_only_playback_is_labelled_with_the_real_browsers_name() {
+        let mut st = MediaState::default();
+        let mut native = entry("org.mpris.MediaPlayer2.brave.instance1", ":1.1", 100_000_000, Status::Paused);
+        native.identity = "Brave".into();
+        native.title = "tab A".into();
+        // A second tab only the bridge knows about, with a different length.
+        let mut tab_b = entry("org.mpris.MediaPlayer2.mprisence_web.youtube.pb", ":1.5", 240_000_000, Status::Playing);
+        tab_b.identity = "Youtube".into();
+        tab_b.browser_tag = "chromium".into();
+        tab_b.title = "tab B".into();
+        st.players = vec![native, tab_b];
+        st.reselect();
+        assert_eq!(st.groups().len(), 2);
+        assert_eq!(st.current_view().unwrap().identity, "Brave", "not the bridge's generic \"Youtube\"");
+    }
+
+    #[test]
+    fn lengths_two_seconds_apart_are_different_playbacks() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        tab[0].length_us = 175_000_000;
+        tab[1].length_us = 175_000_000;
+        tab[2].length_us = 177_500_000; // a different video in another tab
+        st.players = tab;
+        st.reselect();
+        assert_eq!(st.groups().len(), 2);
     }
 
     #[test]
@@ -1385,6 +1715,160 @@ mod tests {
         println!("title after Previous: {restored:?}");
         assert_ne!(before, after, "state did not follow the PropertiesChanged signal");
         assert_eq!(before, restored, "Previous should restore the track");
+    }
+
+    /// Drives the real seek and loop commands against the playback the widget would show, reads
+    /// the player's OWN value back over D-Bus to prove it took effect, then restores everything.
+    /// Moves real playback briefly: `cargo test live_controls -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_controls() {
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().expect("main context");
+        let media = Media::start(|| {}).expect("session bus");
+        let pump = |ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(ms);
+            while Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        pump(2000);
+        let view = media.state().current_view().expect("a playback is selected");
+        println!("playback: {:?} len={} pos={}", view.title, view.length_us, view.position_us);
+
+        // --- seek
+        let seek_target = media.state().target_for("Seek");
+        if let Some(target) = seek_target {
+            let original = view.position_us as f64 / view.length_us as f64;
+            let raw = |ctx: &glib::MainContext, media: &Media, target: &str| {
+                ctx.block_on(get_prop(&media.connection, target, PLAYER_IFACE, "Position")).and_then(|v| v.get::<i64>())
+            };
+            media.seek_fraction(0.5);
+            pump(1500);
+            let got = raw(&ctx, &media, &target).expect("Position");
+            println!("seek 0.5 -> player reports {} of {}", got, view.length_us);
+            // relative: -10 s then +10 s from the 50% mark
+            media.seek_by(-10_000_000);
+            pump(1200);
+            let back = raw(&ctx, &media, &target).expect("Position");
+            media.seek_by(10_000_000);
+            pump(1200);
+            let fwd = raw(&ctx, &media, &target).expect("Position");
+            println!("seek_by -10s -> {back}, then +10s -> {fwd} (from about {got})");
+            assert!((got - back - 10_000_000).abs() < 3_000_000, "-10 s did not move back by about 10 s");
+            assert!((fwd - back - 10_000_000).abs() < 3_000_000, "+10 s did not move forward by about 10 s");
+            media.seek_fraction(original);
+            pump(1000);
+            let ok = (got as f64 - 0.5 * view.length_us as f64).abs() < 3_000_000.0;
+            println!("seek target {target}: {}", if ok { "OK" } else { "DID NOT MOVE" });
+            assert!(ok, "the player did not seek to 50%");
+        } else {
+            println!("seek: no entry can seek");
+        }
+
+        // --- loop: cycle through the whole circle and back to where it started
+        let loop_target = media.state().target_for("Loop");
+        if let Some(target) = loop_target {
+            let raw_loop = |ctx: &glib::MainContext, media: &Media, target: &str| {
+                ctx.block_on(get_prop(&media.connection, target, PLAYER_IFACE, "LoopStatus")).and_then(|v| v.get::<String>())
+            };
+            let start = raw_loop(&ctx, &media, &target).expect("LoopStatus");
+            let mut seen = vec![start.clone()];
+            for _ in 0..3 {
+                media.cycle_loop();
+                pump(800);
+                seen.push(raw_loop(&ctx, &media, &target).expect("LoopStatus"));
+            }
+            println!("loop target {target}: {seen:?}");
+            assert_eq!(seen.last(), seen.first(), "three presses must return to the start");
+            assert!(seen[1] != seen[0] && seen[2] != seen[1], "each press must change the mode");
+        } else {
+            println!("loop: no entry supports it");
+        }
+    }
+
+    /// Prints how the widget groups the entries on the real bus into playbacks, with the
+    /// facts the merge rule looks at: `cargo test live_groups -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_groups() {
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().expect("main context");
+        let media = Media::start(|| {}).expect("session bus");
+        let end = Instant::now() + std::time::Duration::from_millis(2500);
+        while Instant::now() < end {
+            ctx.iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let st = media.state();
+        for (i, p) in st.players.iter().enumerate() {
+            println!(
+                "[{i}] {} kind={:?} len={} conn_pid={:?} kde_pid={:?} browser_tag={:?} status={:?} blank={}",
+                p.bus_name, p.kind(), p.length_us, p.conn_pid, p.kde_pid, p.browser_tag, p.status, p.is_blank()
+            );
+        }
+        for (g, members) in st.groups().iter().enumerate() {
+            println!("playback {g}: entries {members:?}");
+        }
+    }
+
+    /// Skips a track on Brave's own entry and logs the grouping whenever it changes, to see
+    /// whether the entries of one track ever show up as separate playbacks while they update at
+    /// different moments. Moves real playback (and skips back at the end):
+    /// `cargo test live_transition -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_transition() {
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().expect("main context");
+        let media = Media::start(|| {}).expect("session bus");
+        let pump = |ms: u64| {
+            let end = Instant::now() + std::time::Duration::from_millis(ms);
+            while Instant::now() < end {
+                ctx.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        pump(2000);
+        let describe = |media: &Media| {
+            let st = media.state();
+            st.groups()
+                .iter()
+                .map(|g| {
+                    let names: Vec<String> = g
+                        .iter()
+                        .map(|&i| {
+                            let p = &st.players[i];
+                            format!("{:?}:{}ms", p.kind(), p.length_us / 1000)
+                        })
+                        .collect();
+                    format!("[{}]", names.join(" "))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let native = media.state().players.iter().find(|p| p.bus_name.contains("brave")).map(|p| p.bus_name.clone()).expect("brave entry");
+        let call = |method: &'static str| {
+            let (conn, name) = (media.connection.clone(), native.clone());
+            glib::spawn_future_local(async move {
+                let _ = conn.call_future(Some(&name), MPRIS_PATH, PLAYER_IFACE, method, None, None, gio::DBusCallFlags::NONE, CALL_TIMEOUT_MS).await;
+            });
+        };
+        let mut last = describe(&media);
+        println!("t=0.00s  {last}");
+        for method in ["Next", "Previous"] {
+            call(method);
+            let t0 = Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(8) {
+                pump(100);
+                let now = describe(&media);
+                if now != last {
+                    println!("t={:.2}s  after {method}: {now}", t0.elapsed().as_secs_f64());
+                    last = now;
+                }
+            }
+        }
     }
 
     /// Talks to the REAL session bus: prints every MPRIS player found and what it parsed to.

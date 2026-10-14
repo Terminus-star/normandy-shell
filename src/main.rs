@@ -91,19 +91,48 @@ const MEDIA_SMALL_TEXT_PX: f64 = 9.0;
 // Top of the Prev/Play/Next label text. The buttons span y 105..123; the original skin put
 // the labels at 107, which sits high in this art, so they are 3px lower to look centred.
 const MEDIA_BUTTON_LABEL_Y: f64 = 110.0;
+// Where the volume "n%" text sits (right-aligned, top of the glyphs) at the top right.
+// The widened band at the top right is dark from y=5 to y=13 (art measured), centre y=9.5;
+// digits are ~6.5px tall at 9px, so their top goes at about 6.25.
+const MEDIA_VOLUME_TEXT_X: f64 = 296.0;
+const MEDIA_VOLUME_TEXT_Y: f64 = 6.25;
 // Opacity of a button (and its label) that can't be used right now.
 const MEDIA_DISABLED_ALPHA: f64 = 0.4;
 // Hit rectangles (x, y, w, h) of the clickable parts.
 const MEDIA_PREV_RECT: (f64, f64, f64, f64) = (25.0, 105.0, 61.0, 18.0);
 const MEDIA_PLAY_RECT: (f64, f64, f64, f64) = (90.0, 105.0, 59.0, 18.0);
 const MEDIA_NEXT_RECT: (f64, f64, f64, f64) = (153.0, 105.0, 61.0, 18.0);
-const MEDIA_VOL_DOWN_RECT: (f64, f64, f64, f64) = (30.0, 85.0, 19.0, 12.0);
-const MEDIA_VOL_UP_RECT: (f64, f64, f64, f64) = (190.0, 85.0, 19.0, 12.0);
-// The volume readout between the two volume buttons; clicking it toggles mute.
-const MEDIA_MUTE_RECT: (f64, f64, f64, f64) = (54.0, 82.0, 131.0, 18.0);
+// Loop and shuffle sit where the original skin had the two volume chevrons, either side of
+// the bar (now the progress bar).
+// The bar row spans the full width between the left diagonal border (the art's edge is at
+// x=1 down to y~91 and then slants 45 degrees, so x=17 is clear at y 85..97) and the cover
+// frame (x=218): [loop] [<<] [ progress bar ] [>>] [shuffle]. The chevrons sit on the dark end
+// caps of the bar image, which is squeezed horizontally to leave room for the outer buttons.
+const MEDIA_LOOP_RECT: (f64, f64, f64, f64) = (17.0, 85.0, 19.0, 12.0);
+const MEDIA_SEEK_BACK_RECT: (f64, f64, f64, f64) = (42.0, 85.0, 19.0, 12.0);
+const MEDIA_SEEK_FWD_RECT: (f64, f64, f64, f64) = (165.0, 85.0, 19.0, 12.0);
+const MEDIA_SHUFFLE_RECT: (f64, f64, f64, f64) = (190.0, 85.0, 19.0, 12.0);
+// The dark pill behind the whole row runs from x=12 to x=214. The bar image is cut into three
+// slices (see Assets::load): its dark left cap and right cap are stretched out under loop and
+// shuffle while its blue track keeps the size of the progress area (x 63..163, which is also
+// the fill and the click-to-seek area).
+const MEDIA_PILL_X0: f64 = 12.0;
+const MEDIA_PILL_X1: f64 = 214.0;
+const MEDIA_PILL_Y: f64 = 82.0;
+const MEDIA_PILL_H: f64 = 18.0;
+const MEDIA_SEEK_RECT: (f64, f64, f64, f64) = (63.0, 84.0, 100.0, 14.0);
+// How far the << and >> buttons jump, in microseconds.
+const MEDIA_SEEK_STEP_US: i64 = 10_000_000;
+// The volume readout at the top right, where the line widens; clicking it toggles mute.
+const MEDIA_VOLUME_RECT: (f64, f64, f64, f64) = (248.0, 0.0, 52.0, 16.0);
+// Colours of the drawn loop/shuffle icons, taken from the blue and amber of the chevron art.
+const MEDIA_ICON_BLUE: Rgb = Rgb(72, 132, 220);
+const MEDIA_ICON_AMBER: Rgb = Rgb(255, 168, 40);
+const MEDIA_ICON_PRESSED: Rgb = Rgb(255, 224, 140);
 // Player selector arrows in the header strip (not in the original skin).
-const MEDIA_PLAYER_PREV_RECT: (f64, f64, f64, f64) = (4.0, 8.0, 20.0, 20.0);
-const MEDIA_PLAYER_NEXT_RECT: (f64, f64, f64, f64) = (190.0, 8.0, 20.0, 20.0);
+// Centred on the player name's text (its ink spans about y 10..18.6, centre ~14.3).
+const MEDIA_PLAYER_PREV_RECT: (f64, f64, f64, f64) = (4.0, 4.3, 20.0, 20.0);
+const MEDIA_PLAYER_NEXT_RECT: (f64, f64, f64, f64) = (190.0, 4.3, 20.0, 20.0);
 
 #[derive(Clone)]
 struct Assets {
@@ -125,13 +154,16 @@ struct Assets {
     network_bg: Pixbuf,
     network_grid: Pixbuf,
     media_bg: Pixbuf,
-    media_volume_bar: Pixbuf,
+    // The progress bar image cut into [left rim, left dark, blue track, right dark, right rim].
+    media_bar: [Pixbuf; 5],
+    // The << and >> chevron sheets (files still named volume-down/up from when they were the
+    // volume buttons); now the seek -10 s / +10 s buttons.
+    media_seek_back: [Pixbuf; 3],
+    media_seek_fwd: [Pixbuf; 3],
     // Each of these is the 3 frames (normal, hover, pressed) cut out of one sprite sheet.
     media_prev: [Pixbuf; 3],
     media_play: [Pixbuf; 3],
     media_next: [Pixbuf; 3],
-    media_vol_down: [Pixbuf; 3],
-    media_vol_up: [Pixbuf; 3],
 }
 
 impl Assets {
@@ -155,14 +187,30 @@ impl Assets {
             network_bg: load_pixbuf(dir.join("network-background.png")),
             network_grid: load_pixbuf(dir.join("network-grid.png")),
             media_bg: load_pixbuf(dir.join("media-background.png")),
-            media_volume_bar: load_pixbuf(dir.join("media-volume-bar.png")),
+            media_bar: load_bar_slices(dir.join("media-volume-bar.png")),
+            media_seek_back: load_frames(dir.join("media-volume-down.png")),
+            media_seek_fwd: load_frames(dir.join("media-volume-up.png")),
             media_prev: load_frames(dir.join("media-prev.png")),
             media_play: load_frames(dir.join("media-play.png")),
             media_next: load_frames(dir.join("media-next.png")),
-            media_vol_down: load_frames(dir.join("media-volume-down.png")),
-            media_vol_up: load_frames(dir.join("media-volume-up.png")),
         }
     }
+}
+
+/// Splits the 189x18 progress-bar image (columns measured from the art) into its left rim
+/// (x 0..9, the rounded end), flat dark left cap (9..23), blue track (23..166), flat dark right
+/// cap (166..180) and right rim (180..189). Only the flat dark parts are stretched when the pill
+/// is widened; stretching the rims too would smear their corner pixels into stair-steps.
+fn load_bar_slices(path: PathBuf) -> [Pixbuf; 5] {
+    let bar = load_pixbuf(path);
+    let h = bar.height();
+    [
+        bar.new_subpixbuf(0, 0, 9, h),
+        bar.new_subpixbuf(9, 0, 14, h),
+        bar.new_subpixbuf(23, 0, 143, h),
+        bar.new_subpixbuf(166, 0, 14, h),
+        bar.new_subpixbuf(180, 0, 9, h),
+    ]
 }
 
 /// Cuts a sprite sheet of three equal frames laid out left to right into three Pixbufs.
@@ -1623,8 +1671,12 @@ enum MediaHit {
     Prev,
     Play,
     Next,
-    VolDown,
-    VolUp,
+    Loop,
+    Shuffle,
+    SeekBack,
+    SeekForward,
+    /// The progress bar: where in it the click landed is worked out from x at click time.
+    Seek,
     Mute,
     PlayerPrev,
     PlayerNext,
@@ -1647,9 +1699,12 @@ fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
         (MEDIA_PREV_RECT, MediaHit::Prev),
         (MEDIA_PLAY_RECT, MediaHit::Play),
         (MEDIA_NEXT_RECT, MediaHit::Next),
-        (MEDIA_VOL_DOWN_RECT, MediaHit::VolDown),
-        (MEDIA_VOL_UP_RECT, MediaHit::VolUp),
-        (MEDIA_MUTE_RECT, MediaHit::Mute),
+        (MEDIA_LOOP_RECT, MediaHit::Loop),
+        (MEDIA_SHUFFLE_RECT, MediaHit::Shuffle),
+        (MEDIA_SEEK_BACK_RECT, MediaHit::SeekBack),
+        (MEDIA_SEEK_FWD_RECT, MediaHit::SeekForward),
+        (MEDIA_SEEK_RECT, MediaHit::Seek),
+        (MEDIA_VOLUME_RECT, MediaHit::Mute),
         (MEDIA_PLAYER_PREV_RECT, MediaHit::PlayerPrev),
         (MEDIA_PLAYER_NEXT_RECT, MediaHit::PlayerNext),
     ]
@@ -1738,8 +1793,14 @@ fn create_media_window(
                 MediaHit::Next => media.iter().for_each(|m| m.next()),
                 MediaHit::PlayerPrev => media.iter().for_each(|m| m.cycle_player(-1)),
                 MediaHit::PlayerNext => media.iter().for_each(|m| m.cycle_player(1)),
-                MediaHit::VolDown => audio.volume_down(),
-                MediaHit::VolUp => audio.volume_up(),
+                MediaHit::Loop => media.iter().for_each(|m| m.cycle_loop()),
+                MediaHit::Shuffle => media.iter().for_each(|m| m.toggle_shuffle()),
+                MediaHit::SeekBack => media.iter().for_each(|m| m.seek_by(-MEDIA_SEEK_STEP_US)),
+                MediaHit::SeekForward => media.iter().for_each(|m| m.seek_by(MEDIA_SEEK_STEP_US)),
+                MediaHit::Seek => {
+                    let fraction = (x - MEDIA_SEEK_RECT.0) / MEDIA_SEEK_RECT.2;
+                    media.iter().for_each(|m| m.seek_fraction(fraction));
+                }
                 MediaHit::Mute => audio.toggle_mute(),
             }
             if let Some(area) = area_weak.upgrade() {
@@ -1847,35 +1908,61 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
         }
     }
 
-    // Progress: one long thin bar across the top plus eight short stepped ones that fill
-    // in turn over the last stretch of the track. All fill from the right, like the skin.
+    // Volume: the long thin line across the top plus eight short stepped ones that fill in
+    // turn over the last stretch (this used to show playback progress; the two swapped). All
+    // fill from the right, like the skin. "n%" sits at the top right where the line widens;
+    // clicking it toggles mute.
     const STEP_MAX: [f64; 8] = [15.0, 14.3333, 13.6667, 13.0, 12.3333, 11.6667, 11.0, 10.3333];
-    let progress = player.and_then(|p| p.progress).unwrap_or(0.0);
+    let volume = audio.volume();
+    let level = volume.map_or(0.0, |v| if v.muted { 0.0 } else { v.level.clamp(0.0, 1.0) });
     let _ = cr.save();
     set_source(cr, COLOR_FONT, 150.0 / 255.0);
-    fill_from_right(cr, -1.0, 4.0, 301.0, 2.0, progress);
+    fill_from_right(cr, -1.0, 4.0, 301.0, 2.0, level);
     for (i, max) in STEP_MAX.iter().enumerate() {
-        let step = (progress * 100.0).min(*max) / max;
+        let step = (level * 100.0).min(*max) / max;
         fill_from_right(cr, 255.0 + 2.0 * i as f64, 6.0 + i as f64, 45.0 - 2.0 * i as f64, 1.0, step);
     }
     let _ = cr.restore();
+    let volume_label = match volume {
+        Some(v) if v.muted => "Mute".to_string(),
+        Some(v) => format!("{}%", (v.level * 100.0).round() as i32),
+        None => "--%".to_string(),
+    };
+    // Amber like the other "active" cues, brighter under the pointer.
+    let volume_color = if ui.hover == Some(MediaHit::Mute) { MEDIA_ICON_PRESSED } else { MEDIA_ICON_AMBER };
+    draw_text(cr, &volume_label, MEDIA_VOLUME_TEXT_X, MEDIA_VOLUME_TEXT_Y, MEDIA_SMALL_TEXT_PX, Align::Right, font, volume_color, 1.0);
 
-    // Volume row.
-    draw_scaled_pixbuf(cr, &assets.media_volume_bar, 25.0, 82.0, 189.0, 18.0);
-    draw_media_sprite(cr, &assets.media_vol_down, MEDIA_VOL_DOWN_RECT, MediaHit::VolDown, ui, true, false);
-    draw_media_sprite(cr, &assets.media_vol_up, MEDIA_VOL_UP_RECT, MediaHit::VolUp, ui, true, false);
-    match audio.volume() {
-        Some(v) => {
-            let _ = cr.save();
-            set_source(cr, COLOR_FONT, 150.0 / 255.0);
-            cr.rectangle(54.0, 86.0, 131.0 * v.level.clamp(0.0, 1.0), 10.0);
-            let _ = cr.fill();
-            let _ = cr.restore();
-            let label = if v.muted { "Mute".to_string() } else { format!("Volume: {}%", (v.level * 100.0).round() as i32) };
-            draw_text(cr, &label, 91.0, 86.0, MEDIA_SMALL_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
-        }
-        None => draw_text(cr, "No audio", 91.0, 86.0, MEDIA_SMALL_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0),
-    }
+    // Progress bar (this used to be the volume bar): fills left to right, with "elapsed /
+    // length" in the middle; clicking it seeks. Loop and shuffle take the chevrons' places.
+    // Rim, flat dark (stretched to reach the row's outer ends), track, flat dark, rim.
+    let track_x0 = MEDIA_SEEK_RECT.0;
+    let track_x1 = MEDIA_SEEK_RECT.0 + MEDIA_SEEK_RECT.2;
+    let rim = 9.0;
+    let (y, h) = (MEDIA_PILL_Y, MEDIA_PILL_H);
+    draw_scaled_pixbuf(cr, &assets.media_bar[0], MEDIA_PILL_X0, y, rim, h);
+    draw_scaled_pixbuf(cr, &assets.media_bar[1], MEDIA_PILL_X0 + rim, y, track_x0 - MEDIA_PILL_X0 - rim, h);
+    draw_scaled_pixbuf(cr, &assets.media_bar[2], track_x0, y, track_x1 - track_x0, h);
+    draw_scaled_pixbuf(cr, &assets.media_bar[3], track_x1, y, MEDIA_PILL_X1 - rim - track_x1, h);
+    draw_scaled_pixbuf(cr, &assets.media_bar[4], MEDIA_PILL_X1 - rim, y, rim, h);
+    let progress = player.and_then(|p| p.progress).unwrap_or(0.0);
+    let _ = cr.save();
+    set_source(cr, COLOR_FONT, 150.0 / 255.0);
+    cr.rectangle(MEDIA_SEEK_RECT.0, 86.0, MEDIA_SEEK_RECT.2 * progress, 10.0);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    let can_seek = player.is_some_and(|p| p.can_seek);
+    draw_media_sprite(cr, &assets.media_seek_back, MEDIA_SEEK_BACK_RECT, MediaHit::SeekBack, ui, can_seek, false);
+    draw_media_sprite(cr, &assets.media_seek_fwd, MEDIA_SEEK_FWD_RECT, MediaHit::SeekForward, ui, can_seek, false);
+    let clock = match player {
+        Some(p) if p.length_us > 0 => format!("{} / {}", media::format_clock(p.position_us), media::format_clock(p.length_us)),
+        Some(p) => format!("{} / --:--", media::format_clock(p.position_us)),
+        None => "--:-- / --:--".to_string(),
+    };
+    draw_text(cr, &clock, MEDIA_SEEK_RECT.0 + MEDIA_SEEK_RECT.2 / 2.0, 86.0, MEDIA_SMALL_TEXT_PX, Align::Center, font, COLOR_FONT, 1.0);
+    let loop_mode = player.and_then(|p| p.loop_mode);
+    let shuffle = player.and_then(|p| p.shuffle);
+    draw_loop_button(cr, MEDIA_LOOP_RECT, loop_mode, ui.hover == Some(MediaHit::Loop), ui.pressed == Some(MediaHit::Loop));
+    draw_shuffle_button(cr, MEDIA_SHUFFLE_RECT, shuffle, ui.hover == Some(MediaHit::Shuffle), ui.pressed == Some(MediaHit::Shuffle));
 
     // Transport row. Prev/Next are dimmed (and ignore clicks) when the player says it
     // can't skip; Play/Pause stays enabled whenever there is a player to send it to.
@@ -1911,6 +1998,84 @@ fn draw_media_sprite(cr: &Context, frames: &[Pixbuf; 3], rect: (f64, f64, f64, f
         0
     };
     draw_scaled_pixbuf(cr, &frames[frame], rect.0, rect.1, rect.2, rect.3);
+}
+
+/// Colour and opacity of a drawn icon button: dimmed when unusable, amber when active or
+/// hovered, light amber while pressed, blue otherwise.
+fn media_icon_style(supported: bool, active: bool, hovered: bool, pressed: bool) -> (Rgb, f64) {
+    if !supported {
+        (MEDIA_ICON_BLUE, MEDIA_DISABLED_ALPHA)
+    } else if pressed {
+        (MEDIA_ICON_PRESSED, 1.0)
+    } else if active || hovered {
+        (MEDIA_ICON_AMBER, 1.0)
+    } else {
+        (MEDIA_ICON_BLUE, 1.0)
+    }
+}
+
+/// A thin amber outline around a button that is switched on, so "on" and "hovered" differ.
+fn draw_active_outline(cr: &Context, rect: (f64, f64, f64, f64)) {
+    let _ = cr.save();
+    set_source(cr, MEDIA_ICON_AMBER, 0.8);
+    cr.set_line_width(0.8);
+    cr.rectangle(rect.0 + 0.5, rect.1 + 0.5, rect.2 - 1.0, rect.3 - 1.0);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+/// Draws a line through `points` (relative to the rect) ending in a small filled arrowhead.
+/// `head` is the arrow tip, `dir` is +1 for pointing right and -1 for pointing left.
+fn draw_arrow_line(cr: &Context, origin: (f64, f64), points: &[(f64, f64)], head: (f64, f64), dir: f64) {
+    for (i, (px, py)) in points.iter().enumerate() {
+        if i == 0 {
+            cr.move_to(origin.0 + px, origin.1 + py);
+        } else {
+            cr.line_to(origin.0 + px, origin.1 + py);
+        }
+    }
+    let _ = cr.stroke();
+    cr.move_to(origin.0 + head.0, origin.1 + head.1);
+    cr.line_to(origin.0 + head.0 - dir * 3.0, origin.1 + head.1 - 2.4);
+    cr.line_to(origin.0 + head.0 - dir * 3.0, origin.1 + head.1 + 2.4);
+    cr.close_path();
+    let _ = cr.fill();
+}
+
+/// Loop button: two arrows chasing round a rectangle. `mode` None = no entry supports loop
+/// (dimmed, inert). Playlist = amber; Track = amber with a "1"; Off = blue.
+fn draw_loop_button(cr: &Context, rect: (f64, f64, f64, f64), mode: Option<media::Loop>, hovered: bool, pressed: bool) {
+    let active = matches!(mode, Some(media::Loop::Playlist | media::Loop::Track));
+    let (color, alpha) = media_icon_style(mode.is_some(), active, hovered, pressed);
+    let _ = cr.save();
+    set_source(cr, color, alpha);
+    cr.set_line_width(1.3);
+    let o = (rect.0, rect.1);
+    draw_arrow_line(cr, o, &[(4.0, 6.5), (4.0, 4.5), (5.0, 3.5), (12.0, 3.5)], (15.0, 3.5), 1.0);
+    draw_arrow_line(cr, o, &[(15.0, 5.5), (15.0, 7.5), (14.0, 8.5), (7.0, 8.5)], (4.0, 8.5), -1.0);
+    if mode == Some(media::Loop::Track) {
+        draw_text(cr, "1", rect.0 + rect.2 / 2.0, rect.1 + 3.2, 6.0, Align::Center, "Slider", color, alpha);
+    }
+    let _ = cr.restore();
+    if active {
+        draw_active_outline(cr, rect);
+    }
+}
+
+/// Shuffle button: two crossing arrows. `state` None = unsupported (dimmed, inert).
+fn draw_shuffle_button(cr: &Context, rect: (f64, f64, f64, f64), state: Option<bool>, hovered: bool, pressed: bool) {
+    let active = state == Some(true);
+    let (color, alpha) = media_icon_style(state.is_some(), active, hovered, pressed);
+    let _ = cr.save();
+    set_source(cr, color, alpha);
+    cr.set_line_width(1.3);
+    let o = (rect.0, rect.1);
+    draw_arrow_line(cr, o, &[(3.0, 3.5), (6.5, 3.5), (11.0, 8.5), (13.0, 8.5)], (16.0, 8.5), 1.0);
+    draw_arrow_line(cr, o, &[(3.0, 8.5), (6.5, 8.5), (11.0, 3.5), (13.0, 3.5)], (16.0, 3.5), 1.0);
+    let _ = cr.restore();
+    if active {
+        draw_active_outline(cr, rect);
+    }
 }
 
 /// A small filled triangle centred in `rect`, pointing left or right.
@@ -2725,7 +2890,9 @@ mod preview {
         // One image per player, so every player's metadata and cover art can be reviewed.
         let count = media.as_ref().and_then(|m| m.state().selection()).map_or(1, |(_, n)| n);
         for i in 0..count {
-            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W, MEDIA_PANEL_H).unwrap();
+            // Drawn at 3x device scale so small details (icons, the top-right text) can be inspected.
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).unwrap();
+            surface.set_device_scale(3.0, 3.0);
             {
                 let cr = Context::new(&surface).unwrap();
                 // Opaque backdrop so transparent parts of the art are visible.
@@ -2733,7 +2900,7 @@ mod preview {
                 let _ = cr.paint();
                 draw_media_panel(&cr, &assets, media.as_deref(), &audio, MediaUi::default());
             }
-            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W, MEDIA_PANEL_H).expect("surface to pixbuf");
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
             pixbuf.savev(dir.join(format!("media-preview-{i}.png")), "png", &[]).unwrap();
             if let Some(m) = media.as_ref() {
                 m.cycle_player(1);
