@@ -1,0 +1,15 @@
+# Lets the logged-in user read SMART data (the drive's temperature) from ONE drive, so the Mass Effect HUD's
+# storage panel can run `smartctl` on it without root: SanDisk Portable SSD, USB id 0781:55bb.
+#
+# "uaccess" is the standard desktop mechanism: systemd-logind adds an ACL for whoever is logged in at the
+# seat, only while they are, and only on this device node. Every other disk keeps its normal permissions
+# (unlike adding yourself to the "disk" group, which exposes all disks).
+#
+# Install (once, as root):
+#   sudo install -m 644 scripts/70-mass-effect-hud-usb-smart.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload
+# then unplug and replug the drive (or: sudo udevadm trigger --action=change --name-match=sda).
+# Undo: delete /etc/udev/rules.d/70-mass-effect-hud-usb-smart.rules and replug.
+#
+# Another USB drive needs its own line: find its ids with `lsusb` ("ID vvvv:pppp").
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ENV{ID_VENDOR_ID}=="0781", ENV{ID_MODEL_ID}=="55bb", TAG+="uaccess"

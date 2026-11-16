@@ -15,7 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const APP_ID: &str = "io.github.terminus_star.MassEffectHud";
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
@@ -261,6 +262,18 @@ struct NetSnap {
     tx_bytes: u64,
 }
 
+/// What the storage panel's top row shows for a drive that has no temperature (an SD card has no
+/// sensor and no wear counter at all, so true "drive health" does not exist for it): the
+/// filesystem's own health where it keeps some, otherwise how much has been written.
+#[derive(Clone, Copy)]
+struct DriveHealth {
+    /// ext4's `errors_count` for this filesystem; None on any other filesystem.
+    fs_errors: Option<u64>,
+    /// Bytes written: over the filesystem's whole life when `fs_errors` is Some (ext4 keeps that),
+    /// otherwise since boot (from /proc/diskstats).
+    written_bytes: u64,
+}
+
 #[derive(Clone, Default)]
 struct DriveStats {
     /// What the panel displays as the drive's name — the filesystem's real label
@@ -287,6 +300,8 @@ struct DriveStats {
     read_bps: f64,
     write_bps: f64,
     temp_c: Option<f64>,
+    /// Only set when `temp_c` is None; the panel shows it in the temperature row's place.
+    health: Option<DriveHealth>,
 }
 
 /// Sensor file paths found once by the find_* discovery walks and then reused every tick.
@@ -307,6 +322,66 @@ struct SensorPaths {
 }
 
 const SENSOR_RESCAN_TICKS: u32 = 60;
+
+/// Drive temperatures for disks with no hwmon chip (USB SSDs, SATA without the `drivetemp`
+/// module), read by running `smartctl` (smartmontools) in a BACKGROUND thread: it can take
+/// seconds, most of all when it wakes a sleeping USB drive, and the HUD's UI thread must
+/// never wait on it. The UI only ever reads the cached value (see `SmartTemps::get`).
+/// Cloning shares the same cache.
+#[derive(Default, Clone)]
+struct SmartTemps(Arc<Mutex<HashMap<String, SmartEntry>>>);
+
+#[derive(Default)]
+struct SmartEntry {
+    /// The `smartctl -d` mode that worked for this disk ("" = no -d argument, smartctl's own
+    /// guess). None until one has worked.
+    mode: Option<String>,
+    temp_c: Option<f64>,
+    /// Earliest time for the next background read; None = as soon as asked.
+    next_try: Option<Instant>,
+    /// A background read is in flight, so don't start another.
+    running: bool,
+}
+
+/// Re-read a working drive this often. Every read of a USB SSD can keep it from sleeping
+/// deeply, so this is slow on purpose.
+const SMART_POLL: Duration = Duration::from_secs(60);
+/// After a failed read (no smartctl, no permission, a bridge that passes nothing through),
+/// wait this long: it can start working later, e.g. once a udev rule gives access.
+const SMART_RETRY: Duration = Duration::from_secs(600);
+/// USB-to-NVMe/SATA bridges need to be told which SCSI command set to use. Tried in this order,
+/// and the first mode that returns a real temperature is remembered. (sntrealtek answers many
+/// drives with an all-zero table, which parse_smartctl_temp rejects, so it goes late.)
+const SMART_MODES: [&str; 5] = ["", "sntasmedia", "sntjmicron", "sntrealtek", "sat"];
+
+impl SmartTemps {
+    /// The last temperature read for the whole disk `disk` (e.g. "sda"), and starts a
+    /// background refresh when one is due. Never blocks.
+    fn get(&self, disk: &str) -> Option<f64> {
+        let mut map = self.0.lock().ok()?;
+        let entry = map.entry(disk.to_string()).or_default();
+        let result = entry.temp_c;
+        let due = !entry.running && entry.next_try.map_or(true, |t| Instant::now() >= t);
+        if due {
+            entry.running = true;
+            let known_mode = entry.mode.clone();
+            let shared = self.0.clone();
+            let disk = disk.to_string();
+            std::thread::spawn(move || {
+                let (mode, temp_c) = probe_smart_temp(&disk, known_mode);
+                if let Ok(mut map) = shared.lock() {
+                    let entry = map.entry(disk).or_default();
+                    entry.running = false;
+                    entry.mode = mode;
+                    entry.temp_c = temp_c;
+                    let wait = if temp_c.is_some() { SMART_POLL } else { SMART_RETRY };
+                    entry.next_try = Some(Instant::now() + wait);
+                }
+            });
+        }
+        result
+    }
+}
 
 #[derive(Default)]
 struct Stats {
@@ -331,9 +406,16 @@ struct Stats {
     gpu_temp_c: Option<f64>,
     vram_used: u64,
     vram_total: u64,
+    /// GTT (system RAM the GPU has mapped, i.e. VRAM overflow) in bytes; None when the
+    /// driver doesn't expose mem_info_gtt_used, so the memory row falls back to VRAM only.
+    gtt_used: Option<u64>,
+    /// GPU shader clock in GHz, from amdgpu's hwmon `freq1_input`; None when not exposed.
+    gpu_ghz: Option<f64>,
     power_watts: Option<f64>,
     last_cpu: Vec<CpuSnap>,
     drives: Vec<DriveStats>,
+    /// Background smartctl readings for drives hwmon can't see (see SmartTemps).
+    smart: SmartTemps,
     last_disk: HashMap<String, DiskSnap>,
     /// Which entry in `drives` the storage panel currently shows — set by clicking
     /// one of its selector buttons. Clamped against `drives.len()` at draw time
@@ -426,6 +508,8 @@ impl Stats {
         let (used, total) = vram.unwrap_or((0, 0));
         self.vram_used = used;
         self.vram_total = total;
+        self.gtt_used = s.gpu_device.as_deref().and_then(read_gpu_gtt);
+        self.gpu_ghz = s.gpu_device.as_deref().and_then(read_gpu_ghz);
     }
 
     fn refresh_cpu(&mut self) {
@@ -487,8 +571,29 @@ impl Stats {
                 _ => (0.0, 0.0),
             };
 
+            // hwmon first (cheap, no access needed); smartctl only for drives it can't see.
+            // The mounted device can be an encrypted/LVM mapping ("dm-1") or a partition, so
+            // the temperature is looked up for the physical disk underneath it.
+            let disk = physical_disk(&device);
+            let temp_c = read_drive_temp_c(&disk)
+                .or_else(|| whole_disk(&disk).and_then(|d| self.smart.get(&d)));
+            // No temperature: show the filesystem's health instead (ext4 counters), or else how
+            // much has been written since boot, so the row is never just "N/A".
+            let health = if temp_c.is_some() {
+                None
+            } else {
+                Some(match read_ext4_health(&device) {
+                    Some((errors, written_bytes)) => DriveHealth { fs_errors: Some(errors), written_bytes },
+                    None => DriveHealth {
+                        fs_errors: None,
+                        written_bytes: diskstats.get(&device).map_or(0, |s| s.write_sectors * 512),
+                    },
+                })
+            };
+
             drives.push(DriveStats {
-                temp_c: read_drive_temp_c(&device),
+                temp_c,
+                health,
                 used_percent: percent(used, total),
                 label,
                 mount_point,
@@ -625,44 +730,65 @@ fn read_cpu_ghz() -> Option<f64> {
 fn find_cpu_temp_path() -> Option<PathBuf> {
     let mut fallback: Option<PathBuf> = None;
 
-    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
-    for dir in hwmon.flatten() {
-        let base = dir.path();
-        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
+    for sensor in hwmon_temps(16, |_| true) {
+        let label = sensor.label();
+        let likely_cpu = sensor.chip.contains("k10temp")
+            || sensor.chip.contains("coretemp")
+            || sensor.chip.contains("zenpower")
+            || label.contains("tctl")
+            || label.contains("tdie")
+            || label.contains("package")
+            || label.contains("cpu");
 
-        for i in 1..=16 {
-            let input_path = base.join(format!("temp{i}_input"));
-            let Ok(raw) = fs::read_to_string(&input_path) else {
-                continue;
-            };
-            let Ok(milli_c) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            let c = milli_c / 1000.0;
-            if !(0.0..=130.0).contains(&c) {
-                continue;
-            }
-
-            let label = fs::read_to_string(base.join(format!("temp{i}_label")))
-                .unwrap_or_default()
-                .to_lowercase();
-
-            let likely_cpu = chip_name.contains("k10temp")
-                || chip_name.contains("coretemp")
-                || chip_name.contains("zenpower")
-                || label.contains("tctl")
-                || label.contains("tdie")
-                || label.contains("package")
-                || label.contains("cpu");
-
-            if likely_cpu {
-                return Some(input_path);
-            }
-            fallback = fallback.or(Some(input_path));
+        if likely_cpu {
+            return Some(sensor.input());
         }
+        fallback = fallback.or(Some(sensor.input()));
     }
 
     fallback
+}
+
+/// Every hwmon chip as (its sysfs directory, its lowercase `name`).
+fn hwmon_chips() -> impl Iterator<Item = (PathBuf, String)> {
+    fs::read_dir("/sys/class/hwmon").into_iter().flatten().flatten().map(|dir| {
+        let base = dir.path();
+        let name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
+        (base, name)
+    })
+}
+
+/// One hwmon temperature input that currently reads a sane value.
+struct HwmonTemp {
+    base: PathBuf,
+    index: u32,
+    /// the chip's lowercase name (`k10temp`, `amdgpu`, `nvme`, ...)
+    chip: String,
+    celsius: f64,
+}
+
+impl HwmonTemp {
+    fn input(&self) -> PathBuf {
+        self.base.join(format!("temp{}_input", self.index))
+    }
+
+    /// The sensor's lowercase label, read when asked for (empty when it has none).
+    fn label(&self) -> String {
+        fs::read_to_string(self.base.join(format!("temp{}_label", self.index))).unwrap_or_default().to_lowercase()
+    }
+}
+
+/// The temperature inputs `temp1..=temp{max_index}` of every chip `chip_wanted` accepts, that read a value in the
+/// sane range (`read_temp_c`), chip by chip. The chip filter runs BEFORE any temperature is read, which matters:
+/// some chips are slow to read (see `find_cpu_temp_path`).
+fn hwmon_temps(max_index: u32, chip_wanted: impl Fn(&str) -> bool) -> impl Iterator<Item = HwmonTemp> {
+    hwmon_chips().filter(move |(_, chip)| chip_wanted(chip)).flat_map(move |(base, chip)| {
+        (1..=max_index).filter_map(move |index| {
+            let input = base.join(format!("temp{index}_input"));
+            let celsius = read_temp_c(&input)?;
+            Some(HwmonTemp { base: base.clone(), index, chip: chip.clone(), celsius })
+        })
+    })
 }
 
 /// Reads through a cached sensor path; if the read fails, drops the path and asks for an
@@ -730,6 +856,26 @@ fn read_gpu_vram(device: &Path) -> Option<(u64, u64)> {
     (total > 0).then_some((used, total))
 }
 
+/// GTT bytes in use, from amdgpu's `mem_info_gtt_used` (bytes, like the vram files). GTT is
+/// system RAM mapped for the GPU and is counted separately from VRAM, so this is the
+/// overflow on its own, not VRAM + GTT.
+fn read_gpu_gtt(device: &Path) -> Option<u64> {
+    fs::read_to_string(device.join("mem_info_gtt_used")).ok()?.trim().parse().ok()
+}
+
+/// Current GPU shader clock in GHz. amdgpu's hwmon directory (device/hwmon/hwmonN, N varies)
+/// has `freq1_input` in Hz, labelled "sclk" in `freq1_label`.
+fn read_gpu_ghz(device: &Path) -> Option<f64> {
+    for entry in fs::read_dir(device.join("hwmon")).ok()?.flatten() {
+        if let Ok(raw) = fs::read_to_string(entry.path().join("freq1_input")) {
+            if let Ok(hz) = raw.trim().parse::<f64>() {
+                return Some(hz / 1_000_000_000.0);
+            }
+        }
+    }
+    None
+}
+
 /// Same hwmon-walking shape as read_cpu_temp_c, but matched against the GPU driver's
 /// own chip name/label instead — amdgpu labels its main sensor "edge" (die-edge
 /// temperature) rather than anything containing the word "gpu", so that's matched
@@ -737,39 +883,15 @@ fn read_gpu_vram(device: &Path) -> Option<(u64, u64)> {
 fn find_gpu_temp_path() -> Option<PathBuf> {
     let mut fallback: Option<PathBuf> = None;
 
-    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
-    for dir in hwmon.flatten() {
-        let base = dir.path();
-        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
-        let likely_gpu_chip = chip_name.contains("amdgpu") || chip_name.contains("nouveau") || chip_name.contains("nvidia");
+    let gpu_chip = |chip: &str| chip.contains("amdgpu") || chip.contains("nouveau") || chip.contains("nvidia");
+    for sensor in hwmon_temps(16, gpu_chip) {
+        let label = sensor.label();
+        let likely_gpu = label.contains("edge") || label.contains("gpu") || label.contains("junction") || label.is_empty();
 
-        for i in 1..=16 {
-            let input_path = base.join(format!("temp{i}_input"));
-            let Ok(raw) = fs::read_to_string(&input_path) else {
-                continue;
-            };
-            let Ok(milli_c) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            let c = milli_c / 1000.0;
-            if !(0.0..=130.0).contains(&c) {
-                continue;
-            }
-
-            let label = fs::read_to_string(base.join(format!("temp{i}_label")))
-                .unwrap_or_default()
-                .to_lowercase();
-
-            let likely_gpu = likely_gpu_chip
-                && (label.contains("edge") || label.contains("gpu") || label.contains("junction") || label.is_empty());
-
-            if likely_gpu {
-                return Some(input_path);
-            }
-            if likely_gpu_chip {
-                fallback = fallback.or(Some(input_path));
-            }
+        if likely_gpu {
+            return Some(sensor.input());
         }
+        fallback = fallback.or(Some(sensor.input()));
     }
 
     fallback
@@ -782,19 +904,10 @@ fn find_gpu_temp_path() -> Option<PathBuf> {
 /// that's a real reading, not a missing one, so this returns Some(0.0) rather than
 /// None in that case; only an unreadable/absent sensor returns None.
 fn find_power_path() -> Option<PathBuf> {
-    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
-    for dir in hwmon.flatten() {
-        let base = dir.path();
-        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
-        if !chip_name.starts_with("bat") {
-            continue;
-        }
-        let path = base.join("power1_input");
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    None
+    hwmon_chips()
+        .filter(|(_, chip)| chip.starts_with("bat"))
+        .map(|(base, _)| base.join("power1_input"))
+        .find(|path| path.exists())
 }
 
 fn read_power_watts(path: &Path) -> Option<f64> {
@@ -991,12 +1104,9 @@ fn label_for_drive(mount_point: &str, device: &str, labels: &HashMap<String, Str
 
 /// `$XDG_CONFIG_HOME/mass-effect-hud`, or `~/.config/mass-effect-hud` if that's
 /// unset — the standard place a Linux app keeps small bits of its own state.
+/// (`glib::user_config_dir()` applies that XDG rule; glib reads it once and keeps it.)
 fn config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("mass-effect-hud");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config").join("mass-effect-hud")
+    glib::user_config_dir().join("mass-effect-hud")
 }
 
 fn logo_presets_path() -> PathBuf {
@@ -1030,7 +1140,11 @@ fn save_logo_presets(presets: &HashMap<String, usize>) {
     for (label, idx) in presets {
         contents.push_str(&format!("{label}={idx}\n"));
     }
-    if let Err(err) = fs::write(logo_presets_path(), contents) {
+    // Write a sibling temp file, then rename it over the real one: rename is atomic on one filesystem, so a crash
+    // or power loss mid-write leaves the old presets intact instead of a truncated file.
+    let path = logo_presets_path();
+    let tmp = path.with_extension("txt.tmp");
+    if let Err(err) = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, &path)) {
         eprintln!("warning: couldn't save drive logo presets: {err}");
     }
 }
@@ -1125,24 +1239,128 @@ fn read_net_totals(interfaces: &[String]) -> NetSnap {
 /// can't tell their hwmon chips apart and just reports the first match found.
 fn read_drive_temp_c(device: &str) -> Option<f64> {
     let wanted_chip = if device.starts_with("nvme") { "nvme" } else { "drivetemp" };
+    let mut sensors = hwmon_temps(8, |chip| chip.contains(wanted_chip));
+    let first = sensors.next();
+    first.map(|sensor| sensor.celsius)
+}
 
-    let hwmon = fs::read_dir("/sys/class/hwmon").ok()?;
-    for dir in hwmon.flatten() {
-        let base = dir.path();
-        let chip_name = fs::read_to_string(base.join("name")).unwrap_or_default().to_lowercase();
-        if !chip_name.contains(wanted_chip) {
-            continue;
+/// The physical disk a mounted device sits on, read from sysfs: a device-mapper layer such as a
+/// LUKS or LVM mapping ("dm-1") lists what it is built on in `slaves/` ("nvme0n1p8"), and a
+/// partition's sysfs directory sits inside its disk's ("nvme0n1"). A plain disk, or anything this
+/// can't resolve, is returned unchanged.
+fn physical_disk(device: &str) -> String {
+    let mut name = device.to_string();
+    // Follow the mapping layers down. Bounded, so a loop in sysfs can never hang the HUD.
+    for _ in 0..8 {
+        let below = fs::read_dir(format!("/sys/class/block/{name}/slaves"))
+            .ok()
+            .and_then(|dir| dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).next());
+        match below {
+            Some(slave) => name = slave,
+            None => break,
         }
+    }
+    let sys = PathBuf::from(format!("/sys/class/block/{name}"));
+    if sys.join("partition").exists() {
+        let parent = fs::canonicalize(&sys)
+            .ok()
+            .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()));
+        if let Some(parent) = parent {
+            return parent;
+        }
+    }
+    name
+}
 
-        for i in 1..=8 {
-            let Ok(raw) = fs::read_to_string(base.join(format!("temp{i}_input"))) else {
-                continue;
-            };
-            let Ok(milli_c) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            let c = milli_c / 1000.0;
-            if (0.0..=130.0).contains(&c) {
+/// ext4 keeps per-filesystem counters in /sys/fs/ext4/<device>/: (errors_count, bytes written over
+/// the filesystem's whole life). None on any other filesystem, or a kernel without the files.
+fn read_ext4_health(device: &str) -> Option<(u64, u64)> {
+    let base = format!("/sys/fs/ext4/{device}");
+    let read = |name: &str| fs::read_to_string(format!("{base}/{name}")).ok()?.trim().parse::<u64>().ok();
+    Some((read("errors_count")?, read("lifetime_write_kbytes")? * 1024))
+}
+
+/// The three texts of the fallback row: (label, value, bar fill 0..1). With ext4 counters it is a
+/// status light, not a measurement: the bar is full while there are no errors and shrinks with each
+/// one. Without them the row says how much was written since boot, against the drive's size.
+fn health_row(health: &DriveHealth, total_bytes: u64) -> (String, String, f64) {
+    match health.fs_errors {
+        Some(errors) => {
+            let label = format!("Health ({} written)", format_bytes(health.written_bytes));
+            let value = if errors == 0 { "OK".to_string() } else { format!("{errors} err") };
+            (label, value, 1.0 / (1.0 + errors as f64))
+        }
+        None => (
+            "Written since boot".to_string(),
+            format_bytes(health.written_bytes),
+            if total_bytes == 0 { 0.0 } else { (health.written_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) },
+        ),
+    }
+}
+
+/// "sda2" -> Some("sda"). Only SCSI/SATA-style names: NVMe drives have their own hwmon chip,
+/// and SD cards ("mmcblk0") and zram have no SMART at all.
+fn whole_disk(device: &str) -> Option<String> {
+    if !(device.starts_with("sd") || device.starts_with("vd") || device.starts_with("hd")) {
+        return None;
+    }
+    Some(device.trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
+}
+
+/// Reads `disk`'s temperature through smartctl: the remembered `known` mode first, otherwise
+/// each of SMART_MODES in turn, twice (a USB drive that was asleep answers its first command
+/// with "device will be ready soon"). Returns the mode that worked and the temperature.
+fn probe_smart_temp(disk: &str, known: Option<String>) -> (Option<String>, Option<f64>) {
+    if let Some(mode) = known {
+        if let Some(t) = run_smartctl(disk, &mode) {
+            return (Some(mode), Some(t));
+        }
+    }
+    for round in 0..2 {
+        for mode in SMART_MODES {
+            if let Some(t) = run_smartctl(disk, mode) {
+                return (Some(mode.to_string()), Some(t));
+            }
+        }
+        if round == 0 {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    }
+    (None, None)
+}
+
+/// One `smartctl -A [-d mode] /dev/<disk>` run. smartctl's exit status is a bit mask that is
+/// non-zero for many harmless reasons, so only its output is looked at.
+fn run_smartctl(disk: &str, mode: &str) -> Option<f64> {
+    let mut command = std::process::Command::new("smartctl");
+    command.arg("-A");
+    if !mode.is_empty() {
+        command.args(["-d", mode]);
+    }
+    command.arg(format!("/dev/{disk}"));
+    let output = command.output().ok()?;
+    parse_smartctl_temp(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The temperature in smartctl's `-A` text output: the NVMe "Temperature:   35 Celsius" line, the
+/// SCSI "Current Drive Temperature:" line, or the ATA attribute table's Temperature_Celsius (194)
+/// / Airflow_Temperature_Cel (190) raw value. A "-" or an implausible number (0 or over 130, which
+/// a bridge that fakes the table reports) counts as no reading.
+fn parse_smartctl_temp(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let line = line.trim();
+        let value = if let Some(rest) = line.strip_prefix("Temperature:") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = line.strip_prefix("Current Drive Temperature:") {
+            rest.split_whitespace().next()
+        } else if line.contains("Temperature_Celsius") || line.contains("Airflow_Temperature_Cel") {
+            // ID# NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW_VALUE
+            line.split_whitespace().nth(9)
+        } else {
+            None
+        };
+        if let Some(c) = value.and_then(|v| v.parse::<f64>().ok()) {
+            if (1.0..=130.0).contains(&c) {
                 return Some(c);
             }
         }
@@ -2223,21 +2441,47 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // tightly-packed defaults do. Row spacing (40px) and the value/bar offset from
     // its label (+18) grew together so the bars stay aligned with their values.
     let font = "Slider";
-    draw_text(cr, "CPU:", 20.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, "CPU Speed:", 150.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, "Total RAM:", 150.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "APU:", 20.0, 32.0, 16.0, Align::Left, font, COLOR_FONT, 1.0);
+    // Total RAM and Power Drain took the top two slots (y=26 was "CPU Speed:"); the slot that
+    // freed up under them (y=52) holds the CPU/GPU frequency line, drawn further down.
+    // (The "Total RAM:" label itself is drawn below, once the value's width is known.)
     // Power Drain sits right under Total RAM — the slot "Total Swap" used to occupy
     // before the CPU/GPU-bars pass moved it to the panel's bottom; moved back up here
     // per request, same column layout (x=150/198, size 10) as its two neighbors.
-    draw_text(cr, "Power Drain:", 150.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, "Power Drain:", 150.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
 
-    draw_text(cr, &format!("{:.2} Ghz", stats.cpu_ghz), 198.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format_bytes(stats.mem_total), 198.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    // "0.5GB+30.5GB": the GPU's VRAM allocation plus the system RAM that remains (MemTotal), each in
+    // GiB with a whole number's ".0" dropped. Without a readable VRAM total it is the old plain figure.
+    let total_ram = if stats.vram_total > 0 {
+        format!("{}GB+{}GB", gib_label(stats.vram_total), gib_label(stats.mem_total))
+    } else {
+        format_bytes(stats.mem_total)
+    };
+    draw_text(cr, &total_ram, 198.0, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    // The label sits right before the value, placed by the value's measured width, so it slides left
+    // when the figure grows (another digit, a larger VRAM) instead of being overdrawn by it.
+    let total_ram_x = 198.0 - measure_text_width(cr, &total_ram, font, 10.0) - 4.0;
+    draw_text(cr, "Total RAM:", total_ram_x, 26.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
     let power_label = match stats.power_watts {
         Some(w) => format!("{w:.1} W"),
         None => "N/A".to_string(),
     };
-    draw_text(cr, &power_label, 198.0, 52.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+    draw_text(cr, &power_label, 198.0, 39.0, 10.0, Align::Right, font, COLOR_FONT, 1.0);
+
+    // The frequency line: starts at the left margin (x=22, like the panel's other labels) instead
+    // of the right-aligned x=150 label column, with the CPU clock (green) and the GPU clock
+    // (orange, only when the driver exposes it) right after its colon, placed by measured width.
+    let freq_label = "CPU/GPU Frequency:";
+    draw_text(cr, freq_label, 22.0, 52.0, 10.0, Align::Left, font, COLOR_FONT, 1.0);
+    // The two values are size 8, not 10: at 10 the pair ran past the panel's inner frame (x~207).
+    // Their y is 1.5 lower so their baseline matches the size-10 label's.
+    let mut freq_x = 22.0 + measure_text_width(cr, freq_label, font, 10.0) + 4.0;
+    let cpu_clock = format!("{:.2}GHz", stats.cpu_ghz);
+    draw_text(cr, &cpu_clock, freq_x, 53.5, 8.0, Align::Left, font, COLOR_BAR, 1.0);
+    freq_x += measure_text_width(cr, &cpu_clock, font, 8.0) + 3.0;
+    if let Some(ghz) = stats.gpu_ghz {
+        draw_text(cr, &format!("{:.2}GHz", ghz), freq_x, 53.5, 8.0, Align::Left, font, COLOR_DOWNLOAD, 1.0);
+    }
 
     draw_core_cluster(cr, assets, stats);
 
@@ -2301,9 +2545,25 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // (format_bytes's own "GB" suffix is skipped here since the label already states
     // the unit and format_bytes doesn't match GiB's exact 1024^3 wording anyway).
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    draw_text(cr, "Memory Usage (GiB)", 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    draw_text(cr, &format!("{:.1}", stats.vram_used as f64 / GIB), 68.0, 186.0, 8.0, Align::Right, font, COLOR_ROUND, 1.0);
-    draw_text(cr, &format!("{:.1}", stats.mem_used as f64 / GIB), 68.0, 195.0, 8.0, Align::Right, font, COLOR_BAR, 1.0);
+    let memory_label = "Memory Usage (GiB)";
+    draw_text(cr, memory_label, 22.0, 170.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    // ":6.2/31" straight after the label, placed by its measured width: everything in use (VRAM +
+    // RAM; GTT is already inside RAM) over everything there is (VRAM + RAM, the same sum as the
+    // "Total RAM" line up top).
+    let memory_used = stats.vram_used + stats.mem_used;
+    let memory_total = stats.vram_total + stats.mem_total;
+    draw_text(
+        cr, &format!(":{}/{}", gib_label(memory_used), gib_label(memory_total)),
+        22.0 + measure_text_width(cr, memory_label, font, 11.0) + 1.0, 171.0, 9.0,
+        Align::Left, font, COLOR_FONT, 1.0,
+    );
+    // The cyan counter is VRAM plus GTT (the GPU's system-RAM overflow) when the driver exposes it.
+    let gpu_mem_used = stats.vram_used + stats.gtt_used.unwrap_or(0);
+    draw_text(cr, &format!("{:.1}", gpu_mem_used as f64 / GIB), 68.0, 186.0, 8.0, Align::Right, font, COLOR_ROUND, 1.0);
+    // The green counter is the RAM used by everything but the GPU: GTT lives inside mem_used,
+    // and is already counted in the cyan number, so it is taken out here to avoid counting it twice.
+    let cpu_ram_used = stats.mem_used.saturating_sub(stats.gtt_used.unwrap_or(0));
+    draw_text(cr, &format!("{:.1}", cpu_ram_used as f64 / GIB), 68.0, 195.0, 8.0, Align::Right, font, COLOR_BAR, 1.0);
     let combined_total = (stats.vram_used + stats.mem_total).max(1) as f64;
     let vram_frac = stats.vram_used as f64 / combined_total;
     let ram_used_frac = stats.mem_used as f64 / combined_total;
@@ -2311,6 +2571,37 @@ fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
         cr, 72.0, 184.0, 125.0, 17.0,
         &[(vram_frac, COLOR_ROUND), (ram_used_frac, COLOR_BAR)],
     );
+
+    // The bar's geometry below (x 72, y 184, 125 x 17, 2 px frame) is repeated from the
+    // draw_segmented_bar call above, since that function keeps it private.
+    // GTT, when exposed: the top half of the track, in the VRAM colour, starting where the VRAM
+    // chunk ends so the two read as one connected bar. It sits inside the green RAM-used chunk
+    // (GTT pages are system RAM), so its width is capped at that chunk's.
+    if let Some(gtt) = stats.gtt_used {
+        let gtt_frac = (gtt as f64 / combined_total).min(ram_used_frac);
+        let _ = cr.save();
+        set_source(cr, COLOR_ROUND, 1.0);
+        cr.rectangle(72.0 + 2.0 + (125.0 - 4.0) * vram_frac, 184.0 + 2.0, (125.0 - 4.0) * gtt_frac, (17.0 - 4.0) / 2.0);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
+
+    // Free RAM, drawn on top of the row above (nothing there is changed): an unlabelled
+    // counter left of the VRAM/RAM-used readouts, vertically between their two lines
+    // (y 186 and 195), and a white underline along the bottom of the bar's free (unpainted)
+    // part, starting where the used chunks end.
+    let free_white = Rgb(255, 255, 255);
+    draw_text(
+        cr, &format!("{:.1}", stats.mem_total.saturating_sub(stats.mem_used) as f64 / GIB),
+        46.0, 190.5, 8.0, Align::Right, font, free_white, 1.0,
+    );
+    let free_start_x = 72.0 + 2.0 + (125.0 - 4.0) * (vram_frac + ram_used_frac).clamp(0.0, 1.0);
+    let free_end_x = 72.0 + 125.0 - 2.0;
+    let _ = cr.save();
+    set_source(cr, free_white, 1.0);
+    cr.rectangle(free_start_x, 184.0 + 17.0 - 2.0 - 2.0, free_end_x - free_start_x, 2.0);
+    let _ = cr.fill();
+    let _ = cr.restore();
 }
 
 /// Which drive-selector button (if any) contains the point (x, y) in panel-local
@@ -2398,13 +2689,15 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
     // Row Y positions match draw_cpu_panel's exactly — see the comment there. Storage's
     // background art has a very slightly tighter bottom border (≈204 vs CPU's ≈210),
     // so these values are the ones both panels are built around.
-    draw_text(cr, "Temperature", 37.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
-    let temp_label = match drive.temp_c {
-        Some(c) => format!("{c:.0} C"),
-        None => "N/A".to_string(),
+    // The first row is the temperature; a drive without one (an SD card) shows its health instead.
+    let (row_label, row_value, row_fill) = match (drive.temp_c, drive.health) {
+        (Some(c), _) => ("Temperature".to_string(), format!("{c:.0} C"), (c / 100.0).clamp(0.0, 1.0)),
+        (None, Some(health)) => health_row(&health, drive.total),
+        (None, None) => ("Temperature".to_string(), "N/A".to_string(), 0.0),
     };
-    draw_text(cr, &temp_label, 83.0, 120.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
-    draw_bar(cr, 87.0, 120.0, 125.0, 17.0, (drive.temp_c.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0));
+    draw_text(cr, &row_label, 37.0, 106.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
+    draw_text(cr, &row_value, 83.0, 120.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
+    draw_bar(cr, 87.0, 120.0, 125.0, 17.0, row_fill);
 
     draw_text(cr, "Capacity Used", 37.0, 138.0, 11.0, Align::Left, font, COLOR_FONT, 1.0);
     draw_text(cr, &format!("{:.0}%", drive.used_percent), 83.0, 152.0, 13.0, Align::Right, font, COLOR_BAR, 1.0);
@@ -2868,6 +3161,12 @@ fn set_source(cr: &Context, rgb: Rgb, alpha: f64) {
     );
 }
 
+/// Bytes in GiB with one decimal and a whole number's ".0" dropped: 31.0 -> "31", 30.5 -> "30.5".
+fn gib_label(bytes: u64) -> String {
+    let s = format!("{:.1}", bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+    s.strip_suffix(".0").map_or(s.clone(), str::to_string)
+}
+
 fn format_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -2928,6 +3227,55 @@ mod preview {
         }
         audio.shutdown();
     }
+
+    /// Renders the CPU/RAM panel off-screen to scratch/cpu-preview.png from this machine's
+    /// real readings (read-only), at 3x scale: `cargo test render_cpu_panel -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_cpu_panel() {
+        load_bundled_font();
+        let assets = Assets::load();
+        let mut stats = Stats::new();
+        stats.refresh();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, CPU_PANEL_W * 3, CPU_PANEL_H * 3).unwrap();
+        surface.set_device_scale(3.0, 3.0);
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.15, 0.15, 0.2);
+            let _ = cr.paint();
+            draw_cpu_panel(&cr, &assets, &stats);
+        }
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, CPU_PANEL_W * 3, CPU_PANEL_H * 3).expect("surface to pixbuf");
+        pixbuf.savev(dir.join("cpu-preview.png"), "png", &[]).unwrap();
+    }
+
+    /// Renders the storage panel off-screen to scratch/storage-preview-N.png, one per drive, from this
+    /// machine's real readings (read-only), at 3x scale: `cargo test render_storage_panel -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_storage_panel() {
+        load_bundled_font();
+        let assets = Assets::load();
+        let mut stats = Stats::new();
+        stats.refresh();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..stats.drives.len() {
+            stats.selected_drive = i;
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, CPU_PANEL_W * 3, CPU_PANEL_H * 3).unwrap();
+            surface.set_device_scale(3.0, 3.0);
+            {
+                let cr = Context::new(&surface).unwrap();
+                cr.set_source_rgb(0.15, 0.15, 0.2);
+                let _ = cr.paint();
+                draw_storage_panel(&cr, &assets, &stats);
+            }
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, CPU_PANEL_W * 3, CPU_PANEL_H * 3).expect("surface to pixbuf");
+            pixbuf.savev(dir.join(format!("storage-preview-{i}.png")), "png", &[]).unwrap();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2951,5 +3299,126 @@ mod font_tests {
     #[test]
     fn empty_text_has_no_runs() {
         assert!(font_runs("", "Slider").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod smart_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_nvme_temperature_line() {
+        let text = "SMART/Health Information (NVMe Log 0x02, NSID 0xffffffff)\nCritical Warning:                   0x00\nTemperature:                        35 Celsius\nAvailable Spare:                    100%\n";
+        assert_eq!(parse_smartctl_temp(text), Some(35.0));
+    }
+
+    #[test]
+    fn rejects_a_bridge_that_fakes_an_empty_table() {
+        // What `-d sntrealtek` printed for the SanDisk USB SSD: a table with "-" and zeros.
+        assert_eq!(parse_smartctl_temp("Temperature:                        -\nAvailable Spare:                    0%\n"), None);
+        assert_eq!(parse_smartctl_temp("Temperature:                        0 Celsius\n"), None);
+    }
+
+    #[test]
+    fn reads_the_ata_attribute_table() {
+        let text = "ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE\n190 Airflow_Temperature_Cel 0x0032   071   060   045    Old_age   Always       -       29 (Min/Max 20/40)\n194 Temperature_Celsius     0x0022   029   040   000    Old_age   Always       -       29\n";
+        assert_eq!(parse_smartctl_temp(text), Some(29.0));
+    }
+
+    #[test]
+    fn errors_and_empty_output_are_no_reading() {
+        assert_eq!(parse_smartctl_temp("Read NVMe Identify Controller failed: scsi error unsupported scsi opcode\n"), None);
+        assert_eq!(parse_smartctl_temp(""), None);
+    }
+
+    #[test]
+    fn only_scsi_style_partitions_map_to_a_whole_disk() {
+        assert_eq!(whole_disk("sda2"), Some("sda".to_string()));
+        assert_eq!(whole_disk("sda"), Some("sda".to_string()));
+        assert_eq!(whole_disk("nvme0n1p3"), None);
+        assert_eq!(whole_disk("mmcblk0p1"), None);
+    }
+}
+
+#[cfg(test)]
+mod drive_temp_live {
+    use super::*;
+
+    /// Read-only, uses this machine's real drives: for each drive the storage panel lists, the
+    /// device it mounts, the physical disk that resolves to, and the hwmon temperature (smartctl
+    /// is not run here). `cargo test live_drive_temps -- --ignored --nocapture`
+    /// Read-only: which hwmon files the CPU, GPU and battery finders pick on this machine, plus each drive's
+    /// temperature. Run before and after touching the hwmon walking code and compare the output.
+    /// `cargo test live_hwmon_picks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_hwmon_picks() {
+        println!("cpu   = {:?}", find_cpu_temp_path());
+        println!("gpu   = {:?}", find_gpu_temp_path());
+        println!("power = {:?}", find_power_path());
+        for device in ["nvme0n1", "sda", "sdb"] {
+            println!("drive {device} = {:?}", read_drive_temp_c(device));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_drive_temps() {
+        let labels = read_disk_labels();
+        for (label, device) in read_mounted_drives(&labels) {
+            let disk = physical_disk(&device);
+            println!(
+                "{label:<14} device={device:<12} disk={disk:<10} hwmon={:?} ext4(errors, bytes written)={:?}",
+                read_drive_temp_c(&disk),
+                read_ext4_health(&device)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn ext4_without_errors_is_ok_with_a_full_bar() {
+        let h = DriveHealth { fs_errors: Some(0), written_bytes: 95 * GIB };
+        assert_eq!(health_row(&h, 60 * GIB), ("Health (95.0GB written)".to_string(), "OK".to_string(), 1.0));
+    }
+
+    #[test]
+    fn each_ext4_error_shrinks_the_bar() {
+        let h = DriveHealth { fs_errors: Some(3), written_bytes: GIB };
+        let (_, value, fill) = health_row(&h, 60 * GIB);
+        assert_eq!(value, "3 err");
+        assert_eq!(fill, 0.25);
+    }
+
+    #[test]
+    fn other_filesystems_show_written_since_boot_against_the_drive_size() {
+        let h = DriveHealth { fs_errors: None, written_bytes: 10 * GIB };
+        let (label, value, fill) = health_row(&h, 100 * GIB);
+        assert_eq!((label.as_str(), value.as_str()), ("Written since boot", "10.0GB"));
+        assert!((fill - 0.1).abs() < 1e-9);
+        // Unknown size or more written than the drive holds never leaves the 0..1 range.
+        assert_eq!(health_row(&h, 0).2, 0.0);
+        assert_eq!(health_row(&h, GIB).2, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod gib_label_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn drops_a_whole_numbers_decimal_and_keeps_one_otherwise() {
+        assert_eq!(gib_label(31 * GIB), "31");
+        assert_eq!(gib_label(GIB / 2), "0.5");
+        assert_eq!(gib_label(30 * GIB + GIB / 2), "30.5");
+        assert_eq!(gib_label(0), "0");
     }
 }
