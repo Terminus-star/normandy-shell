@@ -3,6 +3,10 @@
 
     gen_icons.py <out-dir>            write <out-dir>/YAMIS-Citadel, YAMIS-Omega, YAMIS-MassEffect-Apps
     gen_icons.py <out-dir> --install  also copy them into ~/.local/share/icons (nothing is activated)
+    gen_icons.py <out-dir> --green-only   build only YAMIS-Citadel-Green (HUD green; see GREEN_PALETTES)
+    gen_icons.py <out-dir> --dark-only    build only YAMIS-Citadel-Dark (black to blue; see DARK_PALETTES)
+    gen_icons.py <out-dir> --hologram-only  build only YAMIS-Citadel-Hologram (Citadel + scanlines, bloom, ghost)
+    (a normal run also builds YAMIS-Citadel-Green, -Dark and -Hologram after the others)
 
 YAMIS (yet-another-monochrome-icon-set, by Dirn) is GPL-3.0, so this is read from the installed copy
 at generation time and the result is never stored in this repo. The forks keep its LICENSE, Authors
@@ -28,6 +32,7 @@ solid mid-gradient colour instead, and are counted.
 
 Icons that already carry their own colours (app logos) are left as they are.
 """
+import copy
 import math
 import os
 import re
@@ -190,8 +195,92 @@ def transform_icon(data, pal):
         made[key] = f"url(#{gid})"
         return made[key]
 
+    # ---- optional hologram / CRT effects (a palette's "hologram" settings; none for the other packs) ----
+    # Qt's SVG renderer has no blur or filter support, so each effect is a plain copy of the shape:
+    #   glow   under the icon: the shape again, widened by a stroke, in the pale colour at low opacity (a bloom)
+    #   ghost  under the icon: the shape again, nudged sideways, in the blue at low opacity (misregistration)
+    #   scan   over the icon:  the shape again, filled with a REPEATING gradient of soft dark stripes
+    #          (spreadMethod="repeat"), which a copy clips to the shape's own outline: the scanlines
+    fx = pal.get("hologram")
+    target_set = set(targets)
+
+    def scan_for(M):
+        key = ("scan", tuple(round(v, 6) for v in M))
+        if key in made:
+            return made[key]
+        x, y, w, h = box
+        gid = f"me-s{len(made)}"
+        g = etree.SubElement(defs, q("linearGradient"), {
+            "id": gid, "gradientUnits": "userSpaceOnUse", "spreadMethod": "repeat",
+            "x1": f"{x:.4f}", "y1": f"{y:.4f}", "x2": f"{x:.4f}", "y2": f"{y + h / fx['scan_lines']:.4f}"})
+        if M != IDENT:
+            g.set("gradientTransform", "matrix(" + " ".join(f"{v:.6f}" for v in minv(M)) + ")")
+        for off, alpha in (("0", 0.0), ("0.5", fx["scan_alpha"]), ("1", 0.0)):
+            etree.SubElement(g, q("stop"), {"offset": off, "stop-color": pal["bg"], "stop-opacity": f"{alpha:.3f}"})
+        made[key] = f"url(#{gid})"
+        return made[key]
+
+    def restyle(node, decls):
+        """Appends CSS declarations to node's style (they win over its presentation attributes)."""
+        old = (node.get("style") or "").rstrip("; ")
+        node.set("style", (old + ";" if old else "") + ";".join(decls))
+
+    def clone(el, values):
+        """A copy of el for an effect. `values` is the paint each of fill/stroke gets. Shapes INSIDE a copied
+        group still carry their own currentColor paint, so those are replaced too (the copy of a group must
+        not draw in the colour scheme's colour)."""
+        c = copy.deepcopy(el)
+        default = next(iter(values.values()))
+        for n in c.iter():
+            if not isinstance(n.tag, str):
+                continue
+            n.attrib.pop("id", None)  # ids must stay unique in the document
+            for attr, v in values.items():
+                if n.get(attr) == "currentColor":
+                    n.set(attr, v)
+            st = n.get("style")
+            if st and "currentColor" in st:
+                n.set("style", re.sub(r"(fill|stroke)(\s*:\s*)currentColor",
+                                      lambda m: f"{m.group(1)}{m.group(2)}{values.get(m.group(1), default)}", st))
+        return c
+
+    def add_effects(el, fam, M, paints):
+        x, y, w, h = box
+        u = h / 22.0  # the amounts are written for a 22-unit icon and scale with the icon
+        hi = fam == "hi"
+        glow_c = pal["icon_hi_top" if hi else "icon_top"]
+        ghost_c = pal["icon_hi_bottom" if hi else "icon_bottom"]
+        sw = 0.0
+        if "stroke" in paints:
+            m = re.search(r"stroke-width\s*[:=]\s*\"?([0-9.]+)", (el.get("style") or "") + " " + (el.get("stroke-width") or "stroke-width=1"))
+            sw = float(m.group(1)) if m else 1.0
+        glow = clone(el, {p: glow_c for p in paints})
+        d = [f"{p}:{glow_c}" for p in paints] + [f"{p}-opacity:{fx['glow_alpha']}" for p in paints] + ["stroke-linejoin:round"]
+        if "stroke" in paints:
+            d.append(f"stroke-width:{sw + 2 * fx['glow_px'] * u:.3f}")
+        else:
+            d += [f"stroke:{glow_c}", f"stroke-opacity:{fx['glow_alpha']}", f"stroke-width:{2 * fx['glow_px'] * u:.3f}"]
+        restyle(glow, d)
+        ghost = clone(el, {p: ghost_c for p in paints})
+        restyle(ghost, [f"{p}:{ghost_c}" for p in paints] + [f"{p}-opacity:{fx['ghost_alpha']}" for p in paints])
+        old_t = ghost.get("transform")
+        ghost.set("transform", f"translate({fx['ghost_px'] * u:.3f} 0)" + (f" {old_t}" if old_t else ""))
+        scan = clone(el, {p: scan_for(M) for p in paints})
+        restyle(scan, [f"{p}:{scan_for(M)}" for p in paints])
+        parent = el.getparent()
+        i = parent.index(el)
+        parent.insert(i, glow)
+        parent.insert(i + 1, ghost)
+        parent.insert(i + 3, scan)  # el itself moved to i + 2
+
     for el in targets:
         fam = family(el)
+        paints = set()
+        for part in re.finditer(r"(fill|stroke)\s*:\s*currentColor", el.get("style") or ""):
+            paints.add(part.group(1))
+        for attr in ("fill", "stroke"):
+            if el.get(attr) == "currentColor":
+                paints.add(attr)
         paint = None
         if box is not None:
             M = ctm(el, root)
@@ -208,6 +297,10 @@ def transform_icon(data, pal):
         for attr in ("fill", "stroke"):
             if el.get(attr) == "currentColor":
                 el.set(attr, paint)
+        # (effects go on the OUTERMOST target of a nest only: its copies already contain the shapes inside it)
+        if fx and paints and paint.startswith("url(") and el.getparent() is not None \
+                and not any(a in target_set for a in el.iterancestors()):
+            add_effects(el, fam, M, paints)
 
     # Keep the embedded colour-scheme stylesheet in step with the variant, for anything left on currentColor.
     for style in root.iter(q("style")):
@@ -229,7 +322,77 @@ def check_icon_contrast(pal):
     return rows
 
 
-def build(name, pal, out_dir):
+# ---- Green variant ---------------------------------------------------------------------------------
+# FLAT HUD green: every icon part, accent parts included, is COLOR_BAR from src/main.rs
+# (Rgb(82, 226, 128) = #52E280, the green the HUD bars, icons and values are drawn in). The generator still
+# writes a gradient per shape (the Citadel/Omega code path), but with the same colour at both ends it renders
+# as one flat colour. Everything else (surfaces used for the contrast checks) is Citadel's.
+HUD_GREEN = "#52E280"
+GREEN_PALETTES = {
+    "me1-green": {**THEMES["me1"], "name": "Citadel-Green", "title": "Mass Effect Citadel (HUD green, flat)",
+                  "icon_top": HUD_GREEN, "icon_bottom": HUD_GREEN,
+                  "icon_hi_top": HUD_GREEN, "icon_hi_bottom": HUD_GREEN},
+}
+
+# ---- Dark variant ----------------------------------------------------------------------------------
+# Citadel's gradient, mirrored: where Citadel has a soft pale cyan on top (#CCFFFF, lightness 0.90, 0.30 above
+# its blue #4DB3E6 at 0.60), this has a soft navy 0.30 BELOW the blue (lightness 0.30) in the hue and
+# saturation of the theme's navy surfaces (panel2 #0F2540): #1D487C. Accent parts do the same around the
+# orange (Citadel: #FFC48F, lightness 0.78, over #FF9241 at 0.63): a deeper orange 0.15 below it, #F06600.
+# That mirrored pair (#1D487C to #4DB3E6, accent #F06600 to #FF9241) was too dim overall, so the WHOLE
+# gradient is then brightened: both ends of each pair move up by the same lightness (hue and saturation
+# unchanged) until the pair's average lightness equals the original Citadel pair's: text +0.30
+# (#1D487C to #5A93D8, #4DB3E6 to #D3ECF9), accent +0.155 (#F06600 to #FF9140, #FF9241 to #FFBF90). The
+# fade keeps its size and direction, it just sits at the original's brightness; the contrast checks pass.
+# Then the blue tint is raised at the SAME lightness: the text pair's saturation goes up (top 0.62 to 0.85,
+# bottom 0.75 to 1.00, the most colour a pale end can hold) and the hue moves toward blue (213 to 215 on
+# top, 200 to 205 at the bottom): #5A93D8 becomes #428BF0 and #D3ECF9 becomes #CCEAFF. Finally the hue is
+# pulled back toward the original's cyan at the same lightness and saturation (top 203, bottom 185; the
+# original's pale end is 180 and its blue 200): #42ADF0 and #CCFBFF. The accent pair is unchanged. The
+# numbers come from scratch/icon-green/navy_probe.py.
+DARK_PALETTES = {
+    "me1-dark": {**THEMES["me1"], "name": "Citadel-Dark", "title": "Mass Effect Citadel (navy-mirrored, brightened, cyan-ward)",
+                 "icon_top": "#42ADF0", "icon_bottom": "#CCFBFF",
+                 "icon_hi_top": "#FF9140", "icon_hi_bottom": "#FFBF90"},
+}
+
+# ---- Hologram / CRT variant ------------------------------------------------------------------------
+# Exactly Citadel's colours (pale cyan #CCFFFF to blue #4DB3E6, orange accents) plus the effects described in
+# transform_icon(): scanlines (soft dark stripes, scan_lines of them per icon height, scan_alpha darkest),
+# a bloom under the shape (glow_px wide at glow_alpha) and a ghost copy nudged sideways (ghost_px at
+# ghost_alpha). The widths are in units of a 22-unit icon and scale with the icon. No animation (flicker):
+# KDE draws icons as still pictures.
+HOLOGRAM_PALETTES = {
+    "me1-hologram": {**THEMES["me1"], "name": "Citadel-Hologram", "title": "Mass Effect Citadel (hologram / CRT)",
+                     "hologram": {"scan_lines": 11, "scan_alpha": 0.30, "glow_px": 0.9, "glow_alpha": 0.16,
+                                  "ghost_px": 0.5, "ghost_alpha": 0.28}},
+}
+
+# The Systems Alliance start-menu logo is NOT recoloured in the green pack: the flat icon-additions file is
+# skipped and replaced by an SVG that embeds the game's own rendered emblem (third-party art: PRIVATE use
+# only, never publish it; see scratch/icon-green/NOTES.md). The PNG lives outside the tracked tree.
+ALLIANCE_NAME = "systems-alliance.svg"
+ALLIANCE_PNG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scratch", "icon-green",
+                            "alliance3d", "systems-alliance-3d.png")
+
+
+def alliance_3d_svg(png_path):
+    """64x64 scalable icon around the PNG: 56 units tall (4 margin), width from the PNG's aspect ratio."""
+    import base64
+    import struct
+    raw = open(png_path, "rb").read()
+    w, h = struct.unpack(">II", raw[16:24])
+    ih = 56.0
+    iw = ih * w / h
+    b64 = base64.b64encode(raw).decode("ascii")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+            'width="64" height="64" viewBox="0 0 64 64">\n'
+            f'<image x="{(64 - iw) / 2:.3f}" y="4" width="{iw:.3f}" height="{ih:.3f}" '
+            f'preserveAspectRatio="xMidYMid meet" xlink:href="data:image/png;base64,{b64}"/>\n</svg>\n')
+
+
+def build(name, pal, out_dir, alliance_png=None):
     dest = os.path.join(out_dir, name)
     if os.path.exists(dest):
         shutil.rmtree(dest)
@@ -278,6 +441,11 @@ def build(name, pal, out_dir):
             if not f.endswith(".svg"):
                 continue
             src, dst = os.path.join(dp, f), os.path.join(out, f)
+            if alliance_png and f == ALLIANCE_NAME:
+                # exception: the original 3D emblem instead of the green flat gradient
+                open(dst, "w", encoding="utf-8").write(alliance_3d_svg(alliance_png))
+                totals["3d exception"] = totals.get("3d exception", 0) + 1
+                continue
             totals["svg"] += 1
             totals["additions"] += 1
             new, st = transform_icon(open(src, "rb").read(), pal)
@@ -298,6 +466,10 @@ def build(name, pal, out_dir):
                  f"{pal['icon_hi_top']} to {pal['icon_hi_bottom']}), generated by `theme/gen_icons.py` in the "
                  "mass-effect-hud project. Icons that carry their own colours are unchanged. "
                  "This variant is designed for dark surfaces.\n")
+        if totals.get("3d exception"):
+            fh.write("\nException: `apps/scalable/systems-alliance.svg` is not recoloured; it embeds a PNG of "
+                     "the Systems Alliance emblem rendered by Mass Effect 2 (BioWare/EA art, private use only, "
+                     "do not redistribute).\n")
     return dest, totals
 
 
@@ -421,6 +593,110 @@ def build_additions_theme(out_dir):
             "transparent), then vector-traced with `potrace` (clean straight-edge polygons, no curve "
             "fitting needed) and repositioned into this file's own 64x64 canvas via a single transform "
             "on potrace's own unedited path data, to avoid hand-transcribing the coordinates.\n"
+            "- `solidworks-2022.svg` - SOLIDWORKS 2022's own application icon (the red cube with "
+            "\"SW\" and a \"2022\" badge), named after `Icon=solidworks-2022` in "
+            "`~/.local/share/applications/solidworks-2022.desktop`. It is icon group 11, the first "
+            "icon resource of `SLDWORKS.exe`, read from the exe itself (the app runs under Wine and "
+            "ships no icon file); the 256 px frame is pixel-identical (0 differing pixels) whether "
+            "extracted with a hand-written PE resource reader or with icoutils' `wrestool`, and to "
+            "the `hicolor/256x256/apps/solidworks-2022.png` the launcher export installed. Redrawn, "
+            "not copied: red = `currentColor` and white = transparent (the \"SW\" letters are real "
+            "holes). It is ONE shape at full strength, so the generated gradient runs unbroken across "
+            "the whole icon; the cube's three faces are told apart by a transparent \"Y\" cut along its "
+            "three inner edges (two arms up to the top face's side corners, one stem down), not by "
+            "colour tones. The \"2022\" from the original badge is filled with `currentColor`, kept "
+            "smaller than the cube (55% of its width, `YEAR_SHARE` in the script) and right-aligned "
+            "with it at the bottom, hanging off its lower-right corner like the original badge, with a "
+            "transparent border around it cut out of the cube behind (the cube is scaled down only if "
+            "the \"S\" and \"W\" would come within one icon unit of that border; here it is ~0.92 of the "
+            "full content size). The part of the right face the "
+            "old badge covered is recovered by mirroring the left half. Built by "
+            "`scratch/solidworks-icon/make_icon.py` from the 4x-upscaled frame as black/white masks "
+            "(thresholds on its channels, morphological opening to drop anti-aliasing specks, round "
+            "dilation for the Y and the border), traced once with `potrace` and placed in this file's "
+            "64x64 canvas with the transform baked into the coordinates, 8% margin like the other "
+            "additions. The \"2022\" is part of the shape, so it is out of date for another SolidWorks "
+            "version.\n"
+            "- `angrysearch.svg` - ANGRYsearch's icon (`Icon=angrysearch` in "
+            "`/usr/share/applications/angrysearch.desktop`), inverted on purpose: the app's own svg "
+            "(`/usr/share/angrysearch/angrysearch.svg`) is a black plate with four soft red glowing "
+            "dots in its lower left, and here the PLATE is the `currentColor` mark while the four "
+            "dots are transparent rounded-square holes cut through it (one path, even-odd fill). Redrawn "
+            "rather than traced: dot size and positions measured on that svg rendered at 700 px (dots "
+            "~118 px wide, centres at x = 147 and 369, y = 335 and 552), the plate scaled to fill the "
+            "canvas with the 8% margin, given a soft corner radius (the original plate is sharp) to go "
+            "with the rounded dots (radius 0.27 of their side).\n"
+            "- `com.github.persepolisdm.persepolis.svg` - Persepolis Download Manager's cuneiform "
+            "mark (`Icon=com.github.persepolisdm.persepolis`). The five wedge paths are upstream's own, "
+            "copied from `hicolor/scalable/apps/com.github.persepolisdm.persepolis.svg` (white on a red "
+            "circle there); the circle, its shadow and rim are dropped, the group's `scale(2)` is baked "
+            "into the numbers (a path's first `m` is absolute, which matters when transforming), and the "
+            "mark is refitted to the canvas. Stock YAMIS only has the tray glyph `persepolis-tray`.\n"
+            "- `ghidra.svg` - Ghidra's dragon (`Icon=ghidra`), traced with `potrace` from "
+            "`hicolor/256x256/apps/ghidra.png` (a raster; the app ships no vector). The white tile and "
+            "the dark ring are dropped by colour (the dragon is red/orange/brown, those are neutral); the "
+            "red and brown body is full strength, the orange stripe and the binary digits are "
+            "`fill-opacity` 0.55 under it. The mask is blurred slightly before tracing so the upscaled "
+            "raster's staircase edges don't cost a node each.\n"
+            "- `ideamaker.svg` - ideaMaker's red hexagon with the \"i\" "
+            "(`~/.local/share/applications/ideamaker.desktop`), traced from the 128 px png "
+            "`~/AppImages/.icons/ideamaker`. The light \"i\" is a real transparent hole, the dark inner "
+            "panel is `fill-opacity` 0.6 and the brighter rim 1.0. NOTE: that launcher sets `Icon=` to "
+            "that ABSOLUTE FILE PATH, not a theme name, so no icon theme can supply this icon until the "
+            "launcher says `Icon=ideamaker`.\n"
+            "- `ltspice.svg` - LTspice's \"LT\" mark with its triangle outline (`Icon=ltspice`), traced from "
+            "`/usr/share/pixmaps/ltspice.png` (256 px, transparent background). The maroon mark and the "
+            "black outline become one `currentColor` shape.\n"
+            "- `com.github.mtkennerly.ludusavi.svg` - Ludusavi's own mark (a square frame with four "
+            "dots, an L-shaped bracket and two dots; `Icon=com.github.mtkennerly.ludusavi` in the "
+            "Flatpak's launcher). Its upstream icon "
+            "(`.../export/share/icons/hicolor/scalable/apps/com.github.mtkennerly.ludusavi.svg`, "
+            "drawn in Krita) is already one flat colour, `#ff6daf`, so nothing is traced or redrawn: "
+            "the shapes are kept exactly as drawn, with their own transforms and strokes, the pink "
+            "swapped for `currentColor` (as attributes, which this script converts like any other), the "
+            "`id`s dropped (two shapes shared one), and only the viewBox changed - moved and sized so "
+            "the mark, measured from a render, is centred with the 8% margin (it sat off-centre in "
+            "upstream's square). Neither stock YAMIS nor Papirus has an icon for it.\n"
+            "- `appimagekit-teams-for-linux.svg` - Teams for Linux (a tile with a \"T\" and two people), "
+            "built from a flat orange-pink 256 px logo the user supplied as the base (it replaced an "
+            "earlier pink variant from another image). Named after `Icon=appimagekit-teams-for-linux` "
+            "in `~/.local/share/applications/com.github.IsmaelMartinez.teams_for_linux.desktop`; stock "
+            "YAMIS has flat Teams icons only under `teams-for-linux` and "
+            "`com.github.IsmaelMartinez.teams_for_linux`, not under the key this launcher uses. "
+            "The base has REAL transparency (the \"T\" and the gaps between the shapes are empty in "
+            "its alpha channel; the lattice seen in an image viewer is only a ~1% alpha watermark, "
+            "far below the 50% threshold), so the alpha channel is the mask. Monotone, like the rest "
+            "of YAMIS: ONE shape at full-strength `currentColor`, so the Citadel/Omega gradient runs "
+            "across the whole logo. No tones, no extra thickening: the base's own gaps and \"T\" are "
+            "already as wide as the earlier version after it was eroded by 12 px. Traced with "
+            "`potrace` (mask blurred slightly first) like the other raster-sourced icons, fitted to "
+            "the 8% margin. The source is 256 px, so edges are slightly soft.\n"
+            "- `com.jaoushingan.WaydroidHelper.svg` - Waydroid Helper's robot head "
+            "(`Icon=com.jaoushingan.WaydroidHelper`; stock YAMIS has only a different, generic "
+            "`waydroid.svg`). Taken from a 1024 px render of the app's own (261 KB) svg: a purple dome "
+            "with antennae over a dark lower half with a white \"H\". Monotone, white = transparent: ONE "
+            "shape, the \"H\" a hole, and the dome and the lower half separated by a thin transparent "
+            "line (each part is eroded 8 px of the 1024 px canvas, 0.5 icon unit, so they end 1 unit "
+            "apart; the same erosion thickens the \"H\"), because with no tone left that line is all "
+            "that tells them apart. The fit is enlarged by that much first so the size is unchanged.\n"
+            "- `hplip.svg` - HP Device Manager (`hplip.desktop`) as the HP logo: a plain disc with the "
+            "slanted \"hp\" letters transparent (white = transparent; the chrome shading and sphere "
+            "gloss are dropped), traced from `/usr/share/hplip/data/images/256x256/hp_logo.png`. NOTE: that "
+            "launcher sets `Icon=` to the ABSOLUTE PATH `/usr/share/hplip/data/images/128x128/hp_logo.png`, "
+            "which no icon theme can intercept; the icon only shows once the launcher says `Icon=hplip`.\n"
+            "- `nextcloud_desktop.svg` - Nextcloud's logo as a disc with its three white rings "
+            "transparent, traced from the 512 px png `~/AppImages/.icons/nextcloud_desktop`. Stock YAMIS "
+            "already has `nextcloud.svg` (the three rings alone), so this is the app's own disc version "
+            "under the AppImage icon's name. NOTE: `nextcloud_desktop.desktop` sets `Icon=` to that "
+            "ABSOLUTE PATH, so it only shows once the launcher says `Icon=nextcloud_desktop` (or "
+            "`Icon=nextcloud`, YAMIS's own).\n"
+            "- `solaar.svg` - Solaar (`Icon=solaar`; stock YAMIS has only its tray glyphs). Reused as "
+            "drawn from `hicolor/scalable/apps/solaar.svg`: upstream's rounded frame and six-spoke star "
+            "are ONE path, filled the same teal and told apart only by a dark outline. With an even-odd "
+            "fill the frame is the filled `currentColor` shape and the star is a transparent hole, and "
+            "upstream's separate centre circle stays as a solid disc inside the hole (so the core is "
+            "ringed by a gap, like a sun); the dark outlines are dropped. Only the viewBox changes, "
+            "centred with the 8% margin; no coordinate is rewritten.\n"
         )
     return dest, n
 
@@ -431,9 +707,24 @@ def main():
     out = sys.argv[1]
     failed = False
     installs = []
-    for key, pal in THEMES.items():
+    green_only = "--green-only" in sys.argv  # build just the green pack, leave the other outputs untouched
+    alliance = os.path.normpath(ALLIANCE_PNG)
+    if not os.path.isfile(alliance):
+        print(f"note: {alliance} missing, the green pack gets the flat gradient Systems Alliance icon")
+        alliance = None
+    dark_only = "--dark-only" in sys.argv    # build just the dark pack
+    holo_only = "--hologram-only" in sys.argv    # build just the hologram / CRT pack
+    only = green_only or dark_only or holo_only
+    packs = {k: (p, None) for k, p in THEMES.items()} if not only else {}
+    if not only or green_only:
+        packs.update({k: (p, alliance) for k, p in GREEN_PALETTES.items()})
+    if not only or dark_only:
+        packs.update({k: (p, None) for k, p in DARK_PALETTES.items()})
+    if not only or holo_only:
+        packs.update({k: (p, None) for k, p in HOLOGRAM_PALETTES.items()})
+    for key, (pal, alli) in packs.items():
         name = f"YAMIS-{pal['name']}"
-        dest, totals = build(name, pal, out)
+        dest, totals = build(name, pal, out, alli)
         print(f"{name}: " + ", ".join(f"{v} {k}" for k, v in totals.items()))
         for label, ratio, need in check_icon_contrast(pal):
             if ratio < need:
@@ -441,9 +732,10 @@ def main():
                 print(f"   LOW {ratio:4.2f}:1 (need {need})  {label}")
         installs.append(name)
 
-    add_dest, add_n = build_additions_theme(out)
-    print(f"{ADDITIONS_NAME}: {add_n} svg (inherits the rest from YAMIS)")
-    installs.append(ADDITIONS_NAME)
+    if not only:
+        add_dest, add_n = build_additions_theme(out)
+        print(f"{ADDITIONS_NAME}: {add_n} svg (inherits the rest from YAMIS)")
+        installs.append(ADDITIONS_NAME)
 
     if "--install" in sys.argv:
         home = os.path.expanduser("~/.local/share/icons")

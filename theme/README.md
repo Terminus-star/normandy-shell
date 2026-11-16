@@ -150,7 +150,12 @@ following along.
 ```
 python3 theme/gen_plasma_style.py /tmp/me-style --install
 plasma-apply-desktoptheme MassEffectCitadel   # or MassEffectOmega
+systemctl --user restart plasma-plasmashell   # after RE-installing over a theme that is in use
 ```
+
+Reinstalling replaces the theme's files under a running plasmashell, which keeps its own cached
+copy of the SVGs and their element rectangles; the result can be missing or mismatched pieces
+(for example start-menu highlights that vanish) until the shell is restarted.
 
 This is the "Plasma Style" in System Settings > Appearance (internally called the desktoptheme) —
 a fork of the system's active **Breeze** (by the KDE Visual Design Group, LGPL), read from
@@ -275,7 +280,7 @@ surfaces.
 ### App icons YAMIS doesn't cover: `theme/icon-additions/`
 
 A few apps used on this machine (MATLAB, Euro Office Lite, Cloudflare One Client, OpenSnitch, Claude
-Desktop, DistroShelf) had no YAMIS icon at all, so their desktop entries fell back to their raw
+Desktop, DistroShelf, SOLIDWORKS, AngrySearch, Persepolis, Ghidra, ideaMaker, LTspice, Ludusavi, Teams for Linux, Waydroid Helper, HP Device Manager, Nextcloud, Solaar) had no YAMIS icon at all, so their desktop entries fell back to their raw
 multi-colour brand icons instead of YAMIS's flat style. `theme/icon-additions/` holds hand-built
 replacements, redrawn (not auto-traced) in YAMIS's own flat `currentColor` convention, split across
 two directories that mirror YAMIS's own layout: `apps/scalable/` for window/taskbar/app-menu icons
@@ -351,6 +356,112 @@ no change since they copy YAMIS's own `index.theme`, which already lists `status
   exclamation badge) exist too but weren't converted — a faithful version would need the badge on its
   own `class="ColorScheme-Highlight"` so it takes the accent gradient separately from the cloud body,
   which wasn't done here.
+- `solidworks-2022.svg` (apps) — SOLIDWORKS 2022's own application icon: a red cube with a white
+  "SW" and a "2022" badge. The name is the `Icon=` key of `~/.local/share/applications/solidworks-2022.desktop`
+  (so the theme now supplies the launcher's icon; the PNGs the launcher export put in `hicolor/` stay
+  as the fallback for themes without it). The artwork is icon group 11, the first icon resource of
+  `SLDWORKS.exe`: the app runs under Wine and ships no icon file, so it was read out of the exe.
+  Done twice as a cross-check, with `scratch/solidworks-icon/extract_pe_icons.py` (a small PE
+  resource-tree reader, standard library only: type → id → language, then the `.ico` header
+  rebuilt from `RT_GROUP_ICON` + `RT_ICON`) and with icoutils' `wrestool --extract --type=14`: the
+  same nine groups come out, the `.ico` directories and every image byte match (icoutils only
+  appends a short trailer after the images), and the 256 px frame has 0 differing pixels against
+  both (`magick compare -metric AE`) and against the installed
+  `hicolor/256x256/apps/solidworks-2022.png`. Redrawn from that frame, not copied. Colour mapping,
+  as requested: **red = the dynamic colour, white = transparent** (the "SW" letters are real
+  holes). The whole icon is ONE shape at full strength, so the generated gradient runs unbroken
+  across the icon; the cube's three faces (originally top `#EA2629`, left `#B82025`, right
+  `#540404`) are no longer told apart by tone but by a transparent **Y** cut along the cube's three
+  inner edges: two arms up to the top face's side corners and a stem down, 1.6 icon units wide,
+  taken out of the side faces so the top face keeps its size. The "2022" is **filled** with
+  `currentColor`, kept smaller than the cube (55% of its width, about 28 icon units; `YEAR_SHARE`
+  in the script, a starting guess for legibility, not a measured limit: readable at 64 px, not at
+  16–22 px) and **right-aligned** with the cube's right edge at the bottom margin, so it hangs off
+  the cube's lower-right corner like the original badge; its **border is transparent**, a 1.3-unit
+  ring around the digits cut out of the cube behind. The cube stays near full size (scale ~0.92);
+  the script would shrink it if the "S" and "W" came within one unit of that ring (with a
+  full-width year it had to go down to ~0.7, which is why that was changed). The part of the right face the old badge
+  covered is recovered by mirroring the (fully visible) left half about the cube's axis. All done as
+  black/white masks on a 1024 px canvas (16 px per icon unit) by
+  `scratch/solidworks-icon/make_icon.py`: min = AND, max = OR, "A minus B" = min(A, not B), a round
+  `Dilate` gives the Y and the border their constant width, an `Open` drops anti-aliasing specks
+  (a pale fringe round the "S" fooled the top-face threshold, and a stray pixel above the "0" became
+  a dot once it got its own border); then one `potrace` trace, transform baked into the
+  coordinates, 8% margin as for the other additions. Rendered through the generated Citadel (blue)
+  and Omega (amber) gradients. The "2022" is part of the shape, so it is stale for another
+  SolidWorks version. The launcher declares `StartupWMClass=steam_proton`, which is what should tie
+  the running window to this entry (and so to this icon in the taskbar); not checked, SolidWorks
+  was not running when this was written, so the window's real class is unconfirmed.
+- `angrysearch.svg`, `com.github.persepolisdm.persepolis.svg`, `ghidra.svg`, `ideamaker.svg`,
+  `ltspice.svg` (apps) — five more, each named after the `Icon=` key of its launcher, all built by
+  `scratch/new-app-icons/make_apps.py` (helpers shared with the SolidWorks script), rendered
+  through the generated Citadel/Omega gradients before installing. The convention is the pack's
+  own: background tile dropped, the mark in `currentColor`, tones as `fill-opacity`, 8% margin.
+  - **AngrySearch** — *inverted*, as asked: the app's own svg is a black plate with four soft red
+    glowing dots in its lower left; here the **plate** is the mark and the four dots are
+    **transparent** rounded-square holes cut through it (one path, even-odd). *Redrawn*, not traced:
+    dot size and positions measured on that svg rendered at 700 px (dots ~118 px wide, centres at
+    x 147 / 369, y 335 / 552), plate filling the content box with a soft corner radius (the
+    original plate is sharp).
+  - **Persepolis** — upstream's own five cuneiform wedge paths (white on a red circle in
+    `hicolor/scalable/apps/`), circle/shadow/rim dropped, the group's `scale(2)` baked into the
+    numbers, refitted. (First attempt was off: a path's first `m` is *absolute*, I had treated it as
+    relative and three of the five wedges came out shifted.) Stock YAMIS only had the tray glyph.
+  - **Ghidra** — the dragon, traced with `potrace` from the 256 px png (no vector ships). White
+    tile and dark ring are dropped by colour (red/orange/brown vs neutral); red/brown body at full
+    strength, the orange stripe and the binary digits at 0.55 under it.
+  - **ideaMaker** — the red hexagon traced from the 128 px png; the light "i" is a transparent hole,
+    the dark inner panel 0.6, the brighter rim 1.0. **Its launcher uses an absolute file path as
+    `Icon=`** (`~/AppImages/.icons/ideamaker`), which no icon theme can intercept: the
+    icon is in the packs but only shows once that line says `Icon=ideamaker`.
+  - **LTspice** — the "LT" mark and its triangle outline, traced from `/usr/share/pixmaps/ltspice.png`
+    (256 px) as one shape.
+  - **Ludusavi** (`com.github.mtkennerly.ludusavi.svg`) — its own mark: a square frame with four
+    dots, an L-shaped bracket and two dots. The Flatpak's vector icon (drawn in Krita) is already
+    one flat colour (`#ff6daf`), so it is neither traced nor redrawn: shapes kept exactly as drawn
+    (own transforms and strokes included), pink → `currentColor` as attributes (which `gen_icons.py`
+    turns into a gradient, strokes too), the `id`s dropped (two shapes both had `shape0`), and only
+    the viewBox changed so the mark, measured from a render, is centred with the 8% margin. Script:
+    `scratch/new-app-icons/make_ludusavi.py`. Stock YAMIS and Papirus have nothing for it.
+  - **Teams for Linux** (`appimagekit-teams-for-linux.svg`) — a tile with a "T" and two people, built
+    from a flat orange-pink 256 px logo the user supplied as the base (it replaced a pink variant
+    from an earlier image). Named after the `Icon=` of
+    `com.github.IsmaelMartinez.teams_for_linux.desktop`; stock YAMIS has Teams icons only under
+    `teams-for-linux` / `com.github.IsmaelMartinez.teams_for_linux`, not this key (Papirus has it).
+    The base has **real transparency**: the "T" and the gaps between the shapes are empty in its
+    alpha channel (the lattice an image viewer shows is a ~1% alpha watermark, far below the 50%
+    threshold), so the alpha channel is the mask. **Monotone**, like the global YAMIS style: one
+    shape at full-strength `currentColor`, so the Citadel/Omega gradient runs across the whole
+    logo. No tones, and no extra thickening of the gaps: the base's own gaps and "T" are already as
+    wide as the earlier version after it had been eroded by 12 px. Same raster pipeline as the other
+    raster-sourced icons (blurred mask, `potrace`, fitted to the 8% margin); script:
+    `scratch/new-app-icons/make_teams2.py` (the earlier pink build, `make_teams.py`, is kept in
+    scratch: it cut each shape out by flood fill, added the "T" hole by hand, and had a `GAP_GROW`
+    erosion for thicker gaps). Source is 256 px, so edges are slightly soft.
+  - **Waydroid Helper, HP Device Manager, Nextcloud, Solaar** — four more, built by
+    `scratch/new-app-icons/make_four.py` (white = transparent, one shape each):
+    - `com.jaoushingan.WaydroidHelper.svg` — the robot head from a 1024 px render of the app's own
+      261 KB svg (stock YAMIS has only a generic `waydroid.svg`): purple dome + antennae over a dark
+      lower half, the white "H" a hole. Monotone has no tone to tell dome from lower half, so a thin
+      transparent line separates them (each part eroded 8 px of the 1024 px canvas, so they end 1
+      unit apart; the same erosion thickens the "H"), with the fit enlarged first to keep the size.
+    - `hplip.svg` — the HP logo as a plain disc with the slanted "hp" transparent (chrome shading and
+      gloss dropped), from `hp_logo.png` (256 px). **`hplip.desktop` uses an absolute path as
+      `Icon=`** (`/usr/share/hplip/data/images/128x128/hp_logo.png`), so a theme can't supply it
+      until that line says `Icon=hplip`.
+    - `nextcloud_desktop.svg` — the app's disc with its three white rings transparent, from the
+      512 px png the AppImage launcher uses. Stock YAMIS already has `nextcloud.svg` (the rings
+      alone); this is the disc version under the AppImage icon's name. **Same absolute-path caveat**:
+      `nextcloud_desktop.desktop` needs `Icon=nextcloud_desktop` (or YAMIS's own `Icon=nextcloud`).
+    - `solaar.svg` — reused as drawn from `hicolor/scalable/apps/solaar.svg`: upstream's rounded frame
+      and six-spoke star are one path, the same teal either way, told apart only by a dark outline.
+      With an even-odd fill the frame is the filled shape and the **star is a transparent hole**,
+      while upstream's separate centre circle stays as a **solid disc** inside it (the core is ringed
+      by a gap, like a sun); outlines dropped, only the viewBox changed (centred, 8% margin).
+  Tracing rasters here: the mask is blurred slightly (`-blur 0x2.5`) and thresholded before `potrace`
+  (`--turdsize 25 --alphamax 1.2 --opttolerance 1.0`), because tracing the raw upscale made 70–90 KB
+  files out of staircase edges; the results are 13–23 KB, still bigger than the hand-built ones
+  (1–4 KB).
 
 `gen_icons.py`'s `build()` walks `icon-additions/` as a second source after the installed YAMIS copy,
 so `YAMIS-Citadel`/`YAMIS-Omega` gradient-colour every file above the same as everything else
@@ -370,9 +481,17 @@ YAMIS-style conversions of the actual glyphs, useful if any of these apps change
 tray icon, or for any app that does support themed status icons.
 
 `matlab.svg` and `euro-office-lite.svg` (not Cloudflare, already covered by upstream) were prepared as
-a real contribution back to upstream YAMIS on Bitbucket — a fork-and-PR from this environment turned
-out to need the user's own Bitbucket credentials (SSH push works for git operations; opening a PR
-needs the account itself), so that's tracked outside this repo, not as a file here.
+a real contribution back to upstream YAMIS on Bitbucket. The first attempt stopped at credentials: SSH
+push works for git operations, but forking and opening a PR are account actions. A retry through the
+user's logged-in Bitbucket session found the actual blocker: Bitbucket Cloud refuses the fork with
+**"Forking to a different workspace is not allowed"**, because Atlassian deprecated cross-workspace
+forks (new forks only inside the parent repository's workspace, effective 1 July 2026 after a delay from
+27 February, per Atlassian's "Fork a repository" page). That is a server-side rule, so no CLI or API
+route changes it: an outside contributor can no longer open a fork-based PR on Bitbucket at all, and
+upstream has no issue tracker either. What is prepared instead (in `scratch/`, not in this repo's
+tracked files): a one-commit patch of nine icons made to upstream's monochrome convention (the two that
+use opacity tones in the packs, Ghidra and ideaMaker, as flat one-tone versions) and a draft message to
+the maintainer. Nothing was sent.
 
 **Limit that matters:** YAMIS only contains about 38 action icons and inherits the rest from
 `Papirus-Dark`, `breeze-dark` and others. Icons that come from those (toolbar glyphs such as
