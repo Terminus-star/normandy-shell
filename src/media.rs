@@ -13,7 +13,7 @@
 use gdk_pixbuf::Pixbuf;
 use gtk::gio::{self, prelude::*};
 use gtk::glib;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -29,6 +29,10 @@ const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PLAYERCTLD: &str = "org.mpris.MediaPlayer2.playerctld";
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
+/// MPRIS-PRIME's own developer/tab-management interface (host: `Dev`): Discard, Forget, ReloadExtension.
+const DEV_IFACE: &str = "org.mpris_prime.Dev";
+/// Bus-name prefix of every MPRIS-PRIME tab entry.
+const PRIME_PREFIX: &str = "org.mpris.MediaPlayer2.mpris_prime.";
 const ROOT_IFACE: &str = "org.mpris.MediaPlayer2";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const BUS_NAME: &str = "org.freedesktop.DBus";
@@ -38,6 +42,30 @@ const CALL_TIMEOUT_MS: i32 = 2000;
 /// browser needs a moment to switch tabs first, and the window title the compositor matches on
 /// changes with the tab.
 const RAISE_SETTLE_MS: u64 = 150;
+/// The HUD-run loop (see `MediaState::soft_loop_due`): how often the end of the video is checked,
+/// how long before the end it jumps back, and how long it ignores the same video afterwards.
+const SOFT_LOOP_TICK_MS: u64 = 250;
+/// How long after Play the HUD waits for something to be playing before it falls back to the last playback that was.
+const FALLBACK_CHECK_MS: u64 = 1000;
+/// How often a press that is waiting for a tab to wake is checked again.
+const WAKE_POLL_MS: u64 = 500;
+/// How long a Play for a tab that is loading, being woken or not responding is waited for before it counts as dead
+/// (the extension itself gives up reviving a tab after 20 s).
+const WAKE_PATIENCE: Duration = Duration::from_secs(30);
+/// How long a tab that still reports "asleep" after a Play is waited for: its wake-up should start within moments.
+const ASLEEP_PATIENCE: Duration = Duration::from_secs(5);
+/// How long a tab that reports ready (or an entry of another program) is given to start playing after a Play. A
+/// healthy page can take two or three seconds (buffering, an ad, a slow network); it is not "dead" before this.
+const READY_PATIENCE: Duration = Duration::from_secs(4);
+/// A ready tab that did not start in `READY_PATIENCE` gets one strike; a second one within this window makes the press
+/// count as dead and lets the selection fall back. One slow start must not move the selection away from a good page.
+const STRIKE_WINDOW: Duration = Duration::from_secs(120);
+/// How many playbacks `MediaState::played` remembers.
+const PLAYED_KEEP: usize = 8;
+/// How long a playback that started nothing is kept out of the fallbacks.
+const DEAD_MEMORY: Duration = Duration::from_secs(600);
+const SOFT_LOOP_LEAD_US: i64 = 800_000;
+const SOFT_LOOP_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Side length, in pixels, cover art is decoded to. The panel shows it at half this size, so
 /// it stays sharp on a 2x display; it is stretched to a square like the original skin does.
@@ -86,6 +114,27 @@ impl Loop {
             Self::Track => Self::None,
         }
     }
+
+    /// Like `next`, but for a playback that may have no playlist: then "loop the playlist" means
+    /// nothing, so the first press goes straight to looping the video (video -> off -> video).
+    pub fn next_in(self, playlist: bool) -> Self {
+        match (self, playlist) {
+            (Self::None, false) => Self::Track,
+            (Self::Playlist, false) => Self::None,
+            _ => self.next(),
+        }
+    }
+}
+
+/// What a browser tab says it can do, from the `prime:can_loop` / `prime:can_shuffle` /
+/// `prime:can_playlist_loop` metadata keys of an MPRIS-PRIME entry (the browser extension). MPRIS has
+/// no property for these, and an entry that merely HAS `LoopStatus` / `Shuffle` looks capable even
+/// on a page where the buttons would do nothing, so for such an entry these keys decide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimeCaps {
+    loop_: bool,
+    shuffle: bool,
+    playlist_loop: bool,
 }
 
 pub struct Player {
@@ -109,6 +158,8 @@ pub struct Player {
     /// every property change.
     art_fetching: bool,
     art_failed: bool,
+    /// When `art_url` last changed: which entry's cover is the freshest (see `pick_art`).
+    art_changed: Instant,
     pub length_us: i64,
     /// `kde:pid` of the metadata (set by plasma-browser-integration): the PID of the browser it
     /// speaks for, which is how its entry is matched to the browser's own native entry.
@@ -120,12 +171,33 @@ pub struct Player {
     /// MPRIS CanGoNext / CanGoPrevious: browsers and single-track players often report false.
     pub can_next: bool,
     pub can_previous: bool,
+    /// What can_next / can_previous last said while the player was Playing. Browsers drop both
+    /// to false while PAUSED even inside a playlist, so the buttons use this while paused.
+    skip_next_when_playing: bool,
+    skip_previous_when_playing: bool,
     /// MPRIS CanSeek, and `mpris:trackid` (the object path SetPosition needs).
     can_seek: bool,
     trackid: String,
     /// LoopStatus / Shuffle as reported; None when the player doesn't have the property.
     loop_status: Option<Loop>,
     shuffle: Option<bool>,
+    /// The `prime:can_*` capability keys of an MPRIS-PRIME entry; None for every other entry.
+    prime: Option<PrimeCaps>,
+    /// `prime:pid` of an MPRIS-PRIME entry: the browser process the tab belongs to, which is how the
+    /// browser's own entry and Plasma Integration's are recognised as the same browser's (see `superseded`).
+    prime_pid: Option<u32>,
+    /// `prime:phase` of an MPRIS-PRIME entry: what the BROWSER says about the tab ("ready", "loading", "asleep",
+    /// "reviving", "stuck"); empty for every other entry.
+    phase: String,
+    /// `xesam:url` of the metadata (browser entries): a YouTube playlist has `list=` in it.
+    url: String,
+    /// A bridge entry's title as it arrived (a doubling collapsed): tells "the same text sent again"
+    /// from a new title, whose glued-on previous title `strip_stale_prefix` removes. `title` is the cleaned one.
+    raw_title: String,
+    /// A loop the HUD runs itself for a playback no entry can loop (see `MediaState::soft_loop_due`),
+    /// and when it last jumped back, so one end of the video causes one jump.
+    soft_loop: bool,
+    soft_jump: Option<Instant>,
     position_us: i64,
     stamp: Instant,
     rate: f64,
@@ -182,16 +254,26 @@ impl Player {
             art: None,
             art_fetching: false,
             art_failed: false,
+            art_changed: Instant::now(),
             length_us: 0,
             kde_pid: None,
             browser_tag: String::new(),
             conn_pid: None,
             can_next: true,
             can_previous: true,
+            skip_next_when_playing: false,
+            skip_previous_when_playing: false,
             can_seek: false,
             trackid: String::new(),
             loop_status: None,
             shuffle: None,
+            prime: None,
+            prime_pid: None,
+            phase: String::new(),
+            url: String::new(),
+            raw_title: String::new(),
+            soft_loop: false,
+            soft_jump: None,
             position_us: 0,
             stamp: Instant::now(),
             rate: 1.0,
@@ -214,12 +296,32 @@ impl Player {
     /// Loop and shuffle are used only from entries known to act on them. The mprisence bridge
     /// reports LoopStatus="None" and Shuffle=false but ignores writes (tried live: the value
     /// read back unchanged), so offering the buttons on its account would be a dead control.
+    ///
+    /// An MPRIS-PRIME entry states what its tab can really do (`prime:can_*`), and that decides:
+    /// the property being there proves nothing, since the host exposes both on every tab.
     fn supports_loop(&self) -> bool {
-        self.loop_status.is_some() && self.kind() != Kind::Bridge
+        match self.prime {
+            Some(caps) => caps.loop_ && self.loop_status.is_some(),
+            None => self.loop_status.is_some() && self.kind() != Kind::Bridge,
+        }
     }
 
     fn supports_shuffle(&self) -> bool {
-        self.shuffle.is_some() && self.kind() != Kind::Bridge
+        match self.prime {
+            Some(caps) => caps.shuffle && self.shuffle.is_some(),
+            None => self.shuffle.is_some() && self.kind() != Kind::Bridge,
+        }
+    }
+
+    /// This entry plays from a playlist: its page url has a `list=` (YouTube), or it was seen
+    /// able to skip (browsers report CanGoNext/CanGoPrevious true only inside a playlist). An
+    /// MPRIS-PRIME entry says so itself: it reports Next/Previous as available on almost every tab
+    /// (a plain page can skip to its end), which says nothing about a playlist.
+    fn in_playlist(&self) -> bool {
+        match self.prime {
+            Some(caps) => caps.playlist_loop,
+            None => self.url.contains("list=") || self.skip_next() || self.skip_previous(),
+        }
     }
 
     /// Playback progress 0.0..=1.0, or None when the player reports no usable length (live
@@ -285,7 +387,22 @@ impl Player {
                 _ => {}
             }
         }
+        // After the loop, so the order of PlaybackStatus and CanGo* inside one batch can't matter.
+        if self.status == Status::Playing {
+            self.skip_next_when_playing = self.can_next;
+            self.skip_previous_when_playing = self.can_previous;
+        }
         refetch
+    }
+
+    /// Whether Next / Previous should be offered: what the player says, or, while it is merely
+    /// paused, what it said last time it was playing (it reports false for a pause).
+    pub fn skip_next(&self) -> bool {
+        self.can_next || (self.status == Status::Paused && self.skip_next_when_playing)
+    }
+
+    pub fn skip_previous(&self) -> bool {
+        self.can_previous || (self.status == Status::Paused && self.skip_previous_when_playing)
     }
 
     fn apply_metadata(&mut self, value: &glib::Variant) {
@@ -293,14 +410,39 @@ impl Player {
             return;
         };
         let text = |key: &str| md.get(key).and_then(|v| v.get::<String>()).unwrap_or_default();
-        self.title = text("xesam:title");
+        let title = text("xesam:title");
         if self.kind() == Kind::Bridge {
-            self.title = undouble_title(&self.title);
+            let raw = undouble_title(&title);
+            // The same bridge text again (a position or status update re-sends the metadata) keeps
+            // the cleaned title; a new one may have the previous title glued in front of it.
+            if raw != self.raw_title || self.title.is_empty() {
+                self.title = strip_stale_prefix(&self.title, &raw);
+                self.raw_title = raw;
+            }
+        } else {
+            self.title = title;
         }
         self.album = text("xesam:album");
-        self.browser_tag = text("mprisence:browser");
+        // The bridge's own browser tag, or the one an MPRIS-PRIME entry carries ("brave", ...).
+        self.browser_tag = Some(text("mprisence:browser")).filter(|t| !t.is_empty()).unwrap_or_else(|| text("prime:browser"));
+        self.prime_pid = md.get("prime:pid").and_then(|v| v.get::<u32>());
+        self.phase = text("prime:phase");
+        // The tab's capabilities, only on an MPRIS-PRIME entry (any of the keys present marks it).
+        let flag = |key: &str| md.get(key).and_then(|v| v.get::<bool>());
+        self.prime = match (flag("prime:can_loop"), flag("prime:can_shuffle"), flag("prime:can_playlist_loop")) {
+            (None, None, None) => None,
+            (l, s, p) => Some(PrimeCaps { loop_: l.unwrap_or(false), shuffle: s.unwrap_or(false), playlist_loop: p.unwrap_or(false) }),
+        };
         // mpris:trackid is an object path ('o'), not a string, so read it with str().
-        self.trackid = md.get("mpris:trackid").and_then(|v| v.str().map(String::from)).unwrap_or_default();
+        let trackid = md.get("mpris:trackid").and_then(|v| v.str().map(String::from)).unwrap_or_default();
+        let url = text("xesam:url");
+        // A different video (the bridge's track id and the page url both change with it, e.g. when
+        // YouTube autoplays the next one) ends a loop the HUD is running for this one.
+        if (!self.trackid.is_empty() && self.trackid != trackid) || (!self.url.is_empty() && self.url != url) {
+            self.soft_loop = false;
+        }
+        self.trackid = trackid;
+        self.url = url;
         self.kde_pid = md.get("kde:pid").and_then(|v| v.get::<i32>()).and_then(|n| u32::try_from(n).ok());
         // xesam:artist is an array of strings in the spec, but some players send a plain string.
         self.artist = md
@@ -325,8 +467,40 @@ impl Player {
             self.art_url = art_url;
             self.art_fetching = false;
             self.art_failed = false;
+            self.art_changed = Instant::now();
         }
     }
+
+    /// An https cover that is still to be downloaded (or is downloading): there is no picture
+    /// YET, as opposed to a file cover that failed to load or a download that failed.
+    fn art_pending(&self) -> bool {
+        self.art.is_none() && !self.art_failed && self.art_url.starts_with("https://")
+    }
+}
+
+/// Entries whose art changed within this long of each other count as updating together.
+const ART_TIE: Duration = Duration::from_secs(1);
+
+/// The cover to show: the one from the entry whose art URL changed most recently, because an
+/// entry that keeps an older URL is describing an earlier track (plasma-browser-integration
+/// updates the title first and the artwork later, so for a while it has the new title with the
+/// old cover). Entries changing within `ART_TIE` of the freshest tie, and the order of `members`
+/// breaks the tie. If the freshest tier has no picture yet (an https download in flight) there is
+/// no cover rather than an older entry's; if its pictures all failed, the next tier is tried.
+fn pick_art(members: &[&Player]) -> Option<Pixbuf> {
+    let mut left: Vec<&Player> = members.iter().copied().filter(|p| !p.art_url.is_empty()).collect();
+    while let Some(newest) = left.iter().map(|p| p.art_changed).max() {
+        let (tier, rest): (Vec<&Player>, Vec<&Player>) =
+            left.into_iter().partition(|p| newest.duration_since(p.art_changed) <= ART_TIE);
+        if let Some(art) = tier.iter().find_map(|p| p.art.clone()) {
+            return Some(art);
+        }
+        if tier.iter().any(|p| p.art_pending()) {
+            return None;
+        }
+        left = rest;
+    }
+    None
 }
 
 /// Where a relative seek lands: `pos + delta`, kept inside 0..=length (a seek to exactly the end
@@ -346,6 +520,24 @@ pub fn format_clock(us: i64) -> String {
     }
 }
 
+/// The bridge can glue the PREVIOUS title of a playlist in front of the new one (seen live: a tab that
+/// moved to the next item sent "Violet Evergarden Ost - Never Coming Back (1 Hour Extended)[東方]
+/// Touhou Alternative Hiphop Chillout Mix" for the Touhou mix, and the widget, which cuts long
+/// titles, only showed the Violet Evergarden part). When the title the HUD had for this entry is the
+/// start of the new one and nothing separates them, only the rest is the new title.
+///
+/// The conditions keep real titles safe: "Song" then "Song (Remix)" has a space at the join, and a
+/// rest shorter than 3 characters ("Song" then "Song2") is not a title.
+fn strip_stale_prefix(previous: &str, new: &str) -> String {
+    if previous.chars().count() >= 3 && new.len() > previous.len() && new.starts_with(previous) {
+        let rest = &new[previous.len()..];
+        if !rest.starts_with(char::is_whitespace) && rest.chars().count() >= 3 {
+            return rest.to_string();
+        }
+    }
+    new.to_string()
+}
+
 /// Some bridges send the title twice back to back, differing only in case ("Song (feat. X)Song
 /// (feat. x)"). Returns one copy when the text is exactly such a doubling, otherwise unchanged.
 fn undouble_title(title: &str) -> String {
@@ -356,6 +548,17 @@ fn undouble_title(title: &str) -> String {
         }
     }
     title.to_string()
+}
+
+/// The video id of a YouTube page url (`watch?v=ID...` or `youtu.be/ID`), if it is one.
+fn youtube_id(url: &str) -> Option<String> {
+    let id = if let Some(rest) = url.split_once("v=").map(|(_, r)| r) {
+        rest
+    } else {
+        url.split_once("youtu.be/")?.1
+    };
+    let id: String = id.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (id.len() >= 6).then_some(id)
 }
 
 /// A title reduced to what identifies the content, for comparing the entries of one playback:
@@ -525,14 +728,22 @@ const LENGTH_TOLERANCE_US: i64 = 1_000_000;
 /// microsecond is a very strong signal; without the extra condition two unrelated players
 /// that happen to share a length would be merged.)
 fn same_session(a: &Player, b: &Player) -> bool {
+    let linked = |pbi: &Player, other: &Player| pbi.kde_pid.is_some() && pbi.kde_pid == other.conn_pid;
+    let same_browser = linked(a, b) || linked(b, a);
+    // The extension entry's length can be plain wrong (seen live: 116 s and a matching
+    // position of 87 s, against 4524 s for Brave's own entry and the bridge, for the same
+    // titled video), which split one playback into two. The extension's own PID link to the
+    // other entry plus an agreeing title is stronger evidence than the length, so it wins.
+    if same_browser && titles_agree(&a.title, &b.title) {
+        return true;
+    }
     if a.length_us <= 0 || (a.length_us - b.length_us).abs() > LENGTH_TOLERANCE_US {
         return false;
     }
     if a.kind() == Kind::Bridge || b.kind() == Kind::Bridge {
         return browsers_compatible(a, b);
     }
-    let linked = |pbi: &Player, other: &Player| pbi.kde_pid.is_some() && pbi.kde_pid == other.conn_pid;
-    linked(a, b) || linked(b, a)
+    same_browser
 }
 
 /// "chromium" or "firefox" when it can be told: from the bridge's own tag, or from the
@@ -568,6 +779,19 @@ fn group_status(players: &[Player], group: &[usize]) -> Status {
     }
 }
 
+/// The three facts the HUD's own Play/Pause and Pause keys decide from (see `mediakeys::decide`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyState {
+    /// a playback is selected (shown in the widget)
+    pub has_selected: bool,
+    /// the selected playback is playing
+    pub selected_playing: bool,
+    /// at least one playback, selected or not, is playing
+    pub any_playing: bool,
+    /// some entry exists that the Play/Pause key can toggle even though nothing is selected
+    pub last_available: bool,
+}
+
 /// What the widget shows for the selected playback: the best of every merged entry.
 pub struct View {
     pub identity: String,
@@ -588,6 +812,37 @@ pub struct View {
     /// None = no entry of this playback supports it (the button is dimmed).
     pub loop_mode: Option<Loop>,
     pub shuffle: Option<bool>,
+    /// What the browser says about the tab: "ready", "loading", "asleep", "reviving" or "stuck". Empty when the
+    /// playback is not a browser tab of MPRIS-PRIME (nothing is known, and the tab buttons are not offered).
+    pub phase: String,
+}
+
+/// The words the browser extension reports for a tab (`prime:phase`).
+fn phase_known(phase: &str) -> bool {
+    matches!(phase, "ready" | "loading" | "asleep" | "reviving" | "stuck")
+}
+
+/// A phase in which a tab may be about to start playing on its own: asleep (a Play wakes it), loading, being woken or
+/// not responding. A Play sent to such a tab is waited for instead of being given up on after a second.
+pub fn phase_is_waking(phase: &str) -> bool {
+    matches!(phase, "asleep" | "loading" | "reviving" | "stuck")
+}
+
+/// A phase that is a wait in progress: the widget shows the orbiting circle for these.
+pub fn phase_is_busy(phase: &str) -> bool {
+    matches!(phase, "loading" | "reviving" | "stuck")
+}
+
+/// The line the widget shows instead of the album while the tab is not simply ready, so downtime is visible: what
+/// the browser reports (`prime:phase`) in words. None for "ready", for an unknown word and for no report at all.
+pub fn phase_label(phase: &str) -> Option<&'static str> {
+    match phase {
+        "loading" => Some("Tab is loading..."),
+        "asleep" => Some("Tab is asleep, Play wakes it"),
+        "reviving" => Some("Waking the tab, please wait..."),
+        "stuck" => Some("Tab is not responding..."),
+        _ => None,
+    }
 }
 
 /// See `MediaState::raise_plan`.
@@ -605,12 +860,58 @@ pub struct MediaState {
     /// Bus name of one entry of the selected playback (any member will do: the playback is
     /// found by looking up which group contains it).
     selected: Option<String>,
+    /// Bus name of the entry that was last SHOWN (selected while it still had something to show). It outlives the
+    /// selection: when the last media is stopped and blank nothing is selected any more, but the Play/Pause key can
+    /// still toggle this entry (`last_available_target`).
+    last_seen: Option<String>,
+    /// One bus name per playback that was seen Playing, most recent first (at most `PLAYED_KEEP`). Unlike `last_seen`
+    /// it only follows real playback, so it names what really worked: the Play/Pause key falls back to the first of
+    /// these that is still usable and has not just failed (`fallback_target`), pausing selects the front one
+    /// (`select_last_playing`), and the automatic re-pick prefers it over the first paused entry by bus name.
+    played: Vec<String>,
+    /// Entries that were sent Play and started nothing, with when (`mark_dead`). They are skipped as fallbacks for
+    /// `DEAD_MEMORY`, or until they play for real again.
+    dead: HashMap<String, Instant>,
+    /// Entries that were sent Play, were ready, and did not start within `READY_PATIENCE`, with when (a first strike).
+    strikes: HashMap<String, Instant>,
     /// True once the user has picked a playback by hand: auto-follow of "whichever is playing"
     /// then stops until that playback goes away.
     manual: bool,
+    /// The clean title of each YouTube video the HUD has seen described by a non-bridge entry (the
+    /// extension gives the page's own title, with the video id in its url), by video id. A tab that
+    /// only the bridge sees can have the wrong title glued on (`strip_stale_prefix`) and no
+    /// extension entry to read the right one from; this remembers it from when there was one.
+    known_titles: HashMap<String, String>,
 }
 
+/// When an MPRIS-PRIME entry exists for a browser, the browser's own entry, Plasma Integration's and the
+/// mprisence bridge's for that SAME browser are hidden: ours describes every tab separately and
+/// completely, while the others each see part of it (the browser's own entry follows one tab at a time).
+/// Set to false for the old behaviour, where every source is merged: that code is all still here.
+/// Without an MPRIS-PRIME entry nothing is hidden, so the widget keeps working on a machine without it.
+const PREFER_MPRIS_PRIME: bool = true;
+
 impl MediaState {
+    /// Whether `p` is hidden because an MPRIS-PRIME entry covers the same browser (see `PREFER_MPRIS_PRIME`).
+    fn superseded(&self, p: &Player) -> bool {
+        self.superseded_with(PREFER_MPRIS_PRIME, p)
+    }
+
+    fn superseded_with(&self, prefer: bool, p: &Player) -> bool {
+        if !prefer || p.prime.is_some() {
+            return false;
+        }
+        let mut ours = self.players.iter().filter(|q| q.prime.is_some() && !q.is_blank());
+        match p.kind() {
+            // the browser's own entry: its bus connection is the browser process itself
+            Kind::Native => p.conn_pid.is_some_and(|pid| ours.any(|q| q.prime_pid == Some(pid))),
+            // Plasma Integration states the browser's pid in `kde:pid`
+            Kind::Pbi => p.kde_pid.is_some_and(|pid| ours.any(|q| q.prime_pid == Some(pid))),
+            // the bridge only knows the browser family
+            Kind::Bridge => browser_family(p).is_some_and(|f| ours.any(|q| browser_family(q) == Some(f))),
+        }
+    }
+
     /// Entries grouped into playbacks (indices into `players`), ordered by first member.
     fn groups(&self) -> Vec<Vec<usize>> {
         let n = self.players.len();
@@ -635,7 +936,7 @@ impl MediaState {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut slot: HashMap<usize, usize> = HashMap::new();
         for i in 0..n {
-            if self.players[i].is_blank() {
+            if self.players[i].is_blank() || self.superseded(&self.players[i]) {
                 continue;
             }
             let r = find(&mut root, i);
@@ -656,65 +957,6 @@ impl MediaState {
     fn current_group(&self) -> Option<Vec<usize>> {
         let idx = self.selected_index()?;
         self.groups().into_iter().find(|g| g.contains(&idx))
-    }
-
-    /// Members of the selected playback ordered by `order` (kinds not listed are dropped).
-    fn members_by(&self, order: &[Kind]) -> Vec<&Player> {
-        let Some(group) = self.current_group() else {
-            return Vec::new();
-        };
-        order
-            .iter()
-            .flat_map(|k| group.iter().map(|&i| &self.players[i]).filter(move |p| p.kind() == *k))
-            .collect()
-    }
-
-    /// The selected playback, combining its entries: each text field comes from the first
-    /// entry that has it in the order extension (clean title, "Artist - Topic") > bridge >
-    /// native (raw page title); art from the first entry that has any; progress from the
-    /// native entry (the real player's own clock) before the others; skipping is possible if
-    /// ANY entry can skip.
-    pub fn current_view(&self) -> Option<View> {
-        let group = self.current_group()?;
-        let text = self.members_by(&[Kind::Pbi, Kind::Bridge, Kind::Native]);
-        let clock = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
-        let first = |field: fn(&Player) -> &str| {
-            text.iter().map(|p| field(p)).find(|s| !s.is_empty()).unwrap_or("").to_string()
-        };
-        // The name of the browser/app: from a non-bridge entry of this playback if there is one.
-        // A playback made only of bridge entries (a second tab) would otherwise be labelled with
-        // the bridge's generic site name ("Firefox", "Youtube"), so it borrows the identity of
-        // the real browser's own entry of the same family ("Ablaze floorp", "Brave").
-        let identity = clock
-            .iter()
-            .find(|p| p.kind() != Kind::Bridge)
-            .map(|p| p.identity.clone())
-            .or_else(|| {
-                let family = text.first().and_then(|b| browser_family(b))?;
-                self.players
-                    .iter()
-                    .find(|p| p.kind() == Kind::Native && browser_family(p) == Some(family))
-                    .map(|p| p.identity.clone())
-            })
-            .or_else(|| text.first().map(|p| p.identity.clone()))
-            .unwrap_or_default();
-        let timed = clock.iter().find(|p| p.progress().is_some());
-        Some(View {
-            identity,
-            title: first(|p| p.title.as_str()),
-            artist: first(|p| p.artist.as_str()),
-            album: first(|p| p.album.as_str()),
-            art: text.iter().find_map(|p| p.art.clone()),
-            status: group_status(&self.players, &group),
-            progress: timed.and_then(|p| p.progress()),
-            position_us: timed.map_or(0, |p| p.position_now()),
-            length_us: timed.map_or(0, |p| p.length_us),
-            can_seek: clock.iter().any(|p| p.can_seek && p.length_us > 0),
-            loop_mode: clock.iter().find(|p| p.supports_loop()).and_then(|p| p.loop_status),
-            shuffle: clock.iter().find(|p| p.supports_shuffle()).and_then(|p| p.shuffle),
-            can_next: group.iter().any(|&i| self.players[i].can_next),
-            can_previous: group.iter().any(|&i| self.players[i].can_previous),
-        })
     }
 
     /// The members that supply the TEXT and cover of the selected playback, in order of
@@ -740,6 +982,197 @@ impl MediaState {
             others.len() >= 2 && unsupported && others_agree
         };
         members.into_iter().filter(|p| !odd_one_out(p)).collect()
+    }
+
+    /// The members whose clock (length, position, seeking) is used, in order of preference
+    /// (native, extension, bridge), without an entry whose length contradicts the rest: the same
+    /// odd-one-out rule as `text_members`, with "agree" meaning within `LENGTH_TOLERANCE_US`.
+    /// Seen live: the extension entry said 116 s for a video the other two gave as 4524 s.
+    /// Entries without a length don't vote. With fewer than three lengths there is no majority
+    /// and the normal preference order stands.
+    fn timing_members(&self) -> Vec<&Player> {
+        let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
+        let lengths: Vec<(String, i64)> =
+            members.iter().filter(|p| p.length_us > 0).map(|p| (p.bus_name.clone(), p.length_us)).collect();
+        let agree = |a: i64, b: i64| (a - b).abs() <= LENGTH_TOLERANCE_US;
+        let odd_one_out = |p: &Player| -> bool {
+            let others: Vec<i64> = lengths.iter().filter(|(name, _)| *name != p.bus_name).map(|(_, l)| *l).collect();
+            let unsupported = p.length_us > 0 && others.iter().all(|&o| !agree(p.length_us, o));
+            let others_agree = others.iter().enumerate().any(|(i, &a)| others[i + 1..].iter().any(|&b| agree(a, b)));
+            others.len() >= 2 && unsupported && others_agree
+        };
+        members.into_iter().filter(|p| !odd_one_out(p)).collect()
+    }
+
+    /// Notes the clean title of every YouTube video a non-bridge entry describes right now
+    /// (see `known_titles`). Runs on every change of an entry.
+    fn remember_titles(&mut self) {
+        for p in &self.players {
+            if p.kind() != Kind::Bridge && !p.title.is_empty() {
+                if let Some(id) = youtube_id(&p.url) {
+                    self.known_titles.insert(id, p.title.clone());
+                }
+            }
+        }
+    }
+
+    /// The title to show for an entry: its own, except that a bridge entry whose title contains
+    /// the title the HUD knows for the same video (a stale one glued in front) shows the known one.
+    fn display_title(&self, p: &Player) -> String {
+        if p.kind() == Kind::Bridge {
+            if let Some(known) = youtube_id(&p.url).and_then(|id| self.known_titles.get(&id)) {
+                if p.title != *known && p.title.contains(known.as_str()) {
+                    return known.clone();
+                }
+            }
+        }
+        p.title.clone()
+    }
+
+    /// Whether "loop the playlist" means anything for the selected playback. A browser playback
+    /// only has a playlist when its url has `list=` or an entry was seen able to skip; any other
+    /// player (Spotify, VLC, ...) keeps the full playlist -> video -> off cycle.
+    pub fn loop_playlist_available(&self) -> bool {
+        let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
+        let browser = members.iter().any(|p| p.kind() != Kind::Native || browser_family(p).is_some());
+        !browser || members.iter().any(|p| p.in_playlist())
+    }
+
+    /// The selected playback can be looped by the HUD itself: no entry can loop, but one can seek.
+    fn soft_loop_capable(&self) -> bool {
+        let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
+        !members.iter().any(|p| p.supports_loop()) && self.timing_members().iter().any(|p| p.can_seek && p.length_us > 0)
+    }
+
+    /// The loops the HUD runs itself that have reached the end of the video and must jump back to
+    /// the start now, as (bus name of the entry to seek, its track id, its position). Covers every
+    /// playback, selected or not: a second tab keeps looping while another one is shown.
+    ///
+    /// A browser's own loop cannot be switched from here for a tab that only the mprisence bridge
+    /// sees (it ignores `LoopStatus` writes), so the HUD does the looping: while the flag is on and
+    /// the video plays, it seeks to 0 SOFT_LOOP_LEAD_US before the end. One jump per end
+    /// (SOFT_LOOP_COOLDOWN), and a different video ends it (`apply_metadata`).
+    pub fn soft_loop_due(&self) -> Vec<(String, String, i64)> {
+        let mut due = Vec::new();
+        for group in self.groups() {
+            if !group.iter().any(|&i| self.players[i].soft_loop) || group_status(&self.players, &group) != Status::Playing {
+                continue;
+            }
+            let seeker = [Kind::Native, Kind::Pbi, Kind::Bridge]
+                .iter()
+                .flat_map(|k| group.iter().map(|&i| &self.players[i]).filter(move |p| p.kind() == *k))
+                .find(|p| p.can_seek && p.length_us > 0);
+            let Some(p) = seeker else { continue };
+            let position = p.position_now();
+            let cooled = p.soft_jump.map_or(true, |t| t.elapsed() > SOFT_LOOP_COOLDOWN);
+            if p.length_us - position <= SOFT_LOOP_LEAD_US && cooled {
+                due.push((p.bus_name.clone(), p.trackid.clone(), position));
+            }
+        }
+        due
+    }
+
+    /// Members of the selected playback ordered by `order` (kinds not listed are dropped).
+    fn members_by(&self, order: &[Kind]) -> Vec<&Player> {
+        let Some(group) = self.current_group() else {
+            return Vec::new();
+        };
+        order
+            .iter()
+            .flat_map(|k| group.iter().map(|&i| &self.players[i]).filter(move |p| p.kind() == *k))
+            .collect()
+    }
+
+    /// The selected playback, combining its entries: each text field comes from the first
+    /// entry that has it in the order extension (clean title, "Artist - Topic") > bridge >
+    /// native (raw page title); art from the first entry that has any; progress from the
+    /// native entry (the real player's own clock) before the others; skipping is possible if
+    /// ANY entry can skip.
+    pub fn current_view(&self) -> Option<View> {
+        let group = self.current_group()?;
+        let text = self.text_members();
+        let clock = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
+        let first = |field: fn(&Player) -> &str| {
+            text.iter().map(|p| field(p)).find(|s| !s.is_empty()).unwrap_or("").to_string()
+        };
+        // The name of the browser/app: from a non-bridge entry of this playback if there is one.
+        // A playback made only of bridge entries (a second tab) would otherwise be labelled with
+        // the bridge's generic site name ("Firefox", "Youtube"), so it borrows the identity of
+        // the real browser's own entry of the same family ("Ablaze floorp", "Brave").
+        let identity = clock
+            .iter()
+            .find(|p| p.kind() != Kind::Bridge)
+            .map(|p| p.identity.clone())
+            .or_else(|| {
+                let family = text.first().and_then(|b| browser_family(b))?;
+                self.players
+                    .iter()
+                    .find(|p| p.kind() == Kind::Native && browser_family(p) == Some(family))
+                    .map(|p| p.identity.clone())
+            })
+            .or_else(|| text.first().map(|p| p.identity.clone()))
+            .unwrap_or_default();
+        let timing = self.timing_members();
+        let timed = timing.iter().find(|p| p.progress().is_some());
+        // Loop: what an entry that can loop reports; with none, the HUD's own loop (off or on) when
+        // some entry can seek, else None (the button is dimmed).
+        let real_loop = clock.iter().find(|p| p.supports_loop()).and_then(|p| p.loop_status);
+        let soft_capable = !clock.iter().any(|p| p.supports_loop()) && timing.iter().any(|p| p.can_seek && p.length_us > 0);
+        let loop_mode = real_loop.or_else(|| soft_capable.then(|| if clock.iter().any(|p| p.soft_loop) { Loop::Track } else { Loop::None }));
+        Some(View {
+            identity,
+            title: text.iter().find(|p| !p.title.is_empty()).map(|p| self.display_title(p)).unwrap_or_default(),
+            artist: first(|p| p.artist.as_str()),
+            album: first(|p| p.album.as_str()),
+            art: pick_art(&text),
+            status: group_status(&self.players, &group),
+            progress: timed.and_then(|p| p.progress()),
+            position_us: timed.map_or(0, |p| p.position_now()),
+            length_us: timed.map_or(0, |p| p.length_us),
+            can_seek: timing.iter().any(|p| p.can_seek && p.length_us > 0),
+            loop_mode,
+            shuffle: clock.iter().find(|p| p.supports_shuffle()).and_then(|p| p.shuffle),
+            can_next: group.iter().any(|&i| self.players[i].skip_next()),
+            can_previous: group.iter().any(|&i| self.players[i].skip_previous()),
+            // the first entry of the playback that reports a wait or sleep, else "ready" when one reports at all
+            // (only MPRIS-PRIME entries report)
+            phase: {
+                let reported = || group.iter().map(|&i| self.players[i].phase.as_str()).filter(|p| phase_known(p));
+                reported().find(|p| phase_label(p).is_some()).or_else(|| reported().next()).unwrap_or("").to_string()
+            },
+        })
+    }
+
+    /// The MPRIS-PRIME tab entry of the selected playback, the one the tab buttons (discard, remove) talk to.
+    /// None for a playback that is not a browser tab of MPRIS-PRIME.
+    pub fn prime_target(&self) -> Option<String> {
+        let group = self.current_group()?;
+        group.iter().map(|&i| &self.players[i].bus_name).find(|n| n.starts_with(PRIME_PREFIX)).cloned()
+    }
+
+    /// What the browser says about the tab behind `name` (one of its bus names): the same choice as `View::phase`.
+    /// Empty when it is not an MPRIS-PRIME tab, or is gone or blank.
+    pub fn phase_of(&self, name: &str) -> String {
+        let Some(group) = self.usable_group_of(name) else { return String::new() };
+        let reported = || group.iter().map(|&i| self.players[i].phase.as_str()).filter(|p| phase_known(p));
+        reported().find(|p| phase_label(p).is_some()).or_else(|| reported().next()).unwrap_or("").to_string()
+    }
+
+    /// Which bus name a command should go to: Next/Previous to an entry that says it can skip
+    /// (the native one), loop/shuffle/seek to the first entry that supports them, play/pause to the bridge entry when there is one (it addresses that
+    /// exact tab) and otherwise to the first entry.
+    pub fn target_for(&self, method: &str) -> Option<String> {
+        let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
+        let timing = self.timing_members();
+        let pick = match method {
+            "Next" => members.iter().find(|p| p.skip_next()),
+            "Previous" => members.iter().find(|p| p.skip_previous()),
+            "Loop" => members.iter().find(|p| p.supports_loop()),
+            "Shuffle" => members.iter().find(|p| p.supports_shuffle()),
+            "Seek" => timing.iter().find(|p| p.can_seek && p.length_us > 0),
+            _ => members.iter().find(|p| p.kind() == Kind::Bridge).or(members.first()),
+        };
+        pick.map(|p| p.bus_name.clone())
     }
 
     /// What a click on the cover does for the selected playback: which entries get an MPRIS
@@ -781,22 +1214,6 @@ impl MediaState {
         })
     }
 
-    /// Which bus name a command should go to: Next/Previous to an entry that says it can skip
-    /// (the native one), loop/shuffle/seek to the first entry that supports them, play/pause to the bridge entry when there is one (it addresses that
-    /// exact tab) and otherwise to the first entry.
-    pub fn target_for(&self, method: &str) -> Option<String> {
-        let members = self.members_by(&[Kind::Native, Kind::Pbi, Kind::Bridge]);
-        let pick = match method {
-            "Next" => members.iter().find(|p| p.can_next),
-            "Previous" => members.iter().find(|p| p.can_previous),
-            "Loop" => members.iter().find(|p| p.supports_loop()),
-            "Shuffle" => members.iter().find(|p| p.supports_shuffle()),
-            "Seek" => members.iter().find(|p| p.can_seek && p.length_us > 0),
-            _ => members.iter().find(|p| p.kind() == Kind::Bridge).or(members.first()),
-        };
-        pick.map(|p| p.bus_name.clone())
-    }
-
     /// (1-based position of the selected playback, how many playbacks there are).
     pub fn selection(&self) -> Option<(usize, usize)> {
         let idx = self.selected_index()?;
@@ -809,9 +1226,53 @@ impl MediaState {
         self.current_group().is_some_and(|g| group_status(&self.players, &g) == Status::Playing)
     }
 
+    /// What the Play/Pause and Pause keys need to know: is a playback selected, is it playing, is anything?
+    pub fn key_state(&self) -> KeyState {
+        KeyState {
+            has_selected: self.current_group().is_some(),
+            selected_playing: self.is_playing(),
+            any_playing: self.playing_playbacks() > 0,
+            last_available: self.last_available_target().is_some(),
+        }
+    }
+
+    /// The bus names to send Pause to so that EVERY playing playback pauses: one entry per playing playback, chosen
+    /// as `target_for`'s default does (the bridge entry, which addresses that exact tab, else the first entry).
+    pub fn pause_targets_of_playing(&self) -> Vec<String> {
+        self.groups()
+            .into_iter()
+            .filter(|g| group_status(&self.players, g) == Status::Playing)
+            .filter_map(|g| {
+                let ordered: Vec<&Player> = [Kind::Native, Kind::Pbi, Kind::Bridge]
+                    .iter()
+                    .flat_map(|k| g.iter().map(|&i| &self.players[i]).filter(move |p| p.kind() == *k))
+                    .collect();
+                ordered.iter().find(|p| p.kind() == Kind::Bridge).or(ordered.first()).map(|p| p.bus_name.clone())
+            })
+            .collect()
+    }
+
+    /// How many playbacks are playing right now, across ALL players (not just the selected one). Entries of one
+    /// browser tab are merged first, so a tab described by three entries counts once. The pop-up compares this
+    /// number before and after a media key to tell a pause from a resume.
+    pub fn playing_playbacks(&self) -> usize {
+        self.groups().iter().filter(|g| group_status(&self.players, g) == Status::Playing).count()
+    }
+
     /// Repairs the selection after any change: forgets a playback that went away, and - unless
     /// the user chose one by hand - follows whichever playback is currently playing.
     fn reselect(&mut self) {
+        self.remember_titles();
+        // remember every playback that is playing (blank entries are not in `groups`, so these are all usable ones)
+        for group in self.groups().into_iter().rev() {
+            if group_status(&self.players, &group) == Status::Playing {
+                self.note_played(&group);
+            }
+        }
+        // remember what was last shown, before the selection can be dropped below
+        if self.current_group().is_some() {
+            self.last_seen = self.selected.clone();
+        }
         // The selection is dropped when its entry is gone OR has turned blank (the last media
         // tab closed): either way there is nothing to show for it any more.
         if self.current_group().is_none() {
@@ -830,13 +1291,22 @@ impl MediaState {
             if self.current_group().is_some_and(|g| group_status(&self.players, &g) != Status::Stopped) {
                 return None;
             }
-            groups
-                .iter()
-                .find(|g| status(g) == Status::Paused)
+            // The most recent playback that really played comes first; the first paused entry BY BUS NAME is the
+            // oldest tab, which is often the dead one, so it is only the last resort and skips failed entries.
+            let recent = self.played.iter().find_map(|name| {
+                let i = self.players.iter().position(|p| &p.bus_name == name)?;
+                groups.iter().find(|g| g.contains(&i))
+            });
+            let alive = |g: &&Vec<usize>| status(g) == Status::Paused && !g.iter().any(|&i| self.is_dead(&self.players[i].bus_name));
+            recent
+                .filter(alive)
+                .or_else(|| groups.iter().find(alive))
+                .or_else(|| groups.iter().find(|g| status(g) == Status::Paused))
                 .or_else(|| if self.selected.is_none() { groups.first() } else { None })
         });
         if let Some(g) = pick {
             self.selected = Some(self.players[g[0]].bus_name.clone());
+            self.last_seen = self.selected.clone();
         }
     }
 
@@ -850,8 +1320,142 @@ impl MediaState {
         let current = idx.and_then(|i| groups.iter().position(|g| g.contains(&i))).unwrap_or(0) as i32;
         let next = (current + delta).rem_euclid(n) as usize;
         self.selected = Some(self.players[groups[next][0]].bus_name.clone());
+        self.last_seen = self.selected.clone();
         self.manual = true;
     }
+
+    /// The entry the Play/Pause key can still toggle when no playback is selected (nothing visible, for example
+    /// the last media was stopped and went blank): the entry that was last shown if it still exists on the bus,
+    /// else the newest entry there is (the list is sorted by bus name and a browser tab's name grows with its tab
+    /// id, so the last one is the most recently created; this is a guess). None when no entry exists at all.
+    pub fn last_available_target(&self) -> Option<String> {
+        if let Some(name) = &self.last_seen {
+            if self.players.iter().any(|p| &p.bus_name == name) {
+                return Some(name.clone());
+            }
+        }
+        self.players.last().map(|p| p.bus_name.clone())
+    }
+
+    /// What became of a Play sent to `failed`, `elapsed` after it was sent (see `Media::schedule_check`). The fallback
+    /// is deliberately hard to trigger, because a slow but healthy page must keep the selection:
+    ///   Started: something plays (and any strike against the entry is cleared);
+    ///   Wait:    its tab is waking (asleep, loading, being woken, not responding) and the patience is not used up:
+    ///            the entry stays selected and there is NO fallback;
+    ///   Pending: a ready tab (or another program's entry) that has not started yet, within `READY_PATIENCE`;
+    ///   Doubt:   it did not start in `READY_PATIENCE`, for the first time: only the widget is shown, nothing changes;
+    ///   Dead:    strong evidence: a tab that was waking and did not make it, or a second doubt within
+    ///            `STRIKE_WINDOW`. `failed` is marked dead and the selection moves to the fallback, if there is one.
+    pub fn judge_press(&mut self, failed: &str, elapsed: Duration) -> PressVerdict {
+        if self.playing_playbacks() > 0 {
+            self.strikes.remove(failed);
+            return PressVerdict::Started;
+        }
+        let phase = self.phase_of(failed);
+        if phase_is_waking(&phase) {
+            let patience = if phase == "asleep" { ASLEEP_PATIENCE } else { WAKE_PATIENCE };
+            if elapsed < patience {
+                self.select_named(failed);
+                return PressVerdict::Wait;
+            }
+            return self.declare_dead(failed);
+        }
+        if elapsed < READY_PATIENCE {
+            return PressVerdict::Pending;
+        }
+        let second_strike = self.strikes.get(failed).is_some_and(|since| since.elapsed() < STRIKE_WINDOW);
+        if second_strike {
+            return self.declare_dead(failed);
+        }
+        self.strikes.insert(failed.to_string(), Instant::now());
+        PressVerdict::Doubt
+    }
+
+    fn declare_dead(&mut self, failed: &str) -> PressVerdict {
+        self.strikes.remove(failed);
+        self.mark_dead(failed); // asked to play and did not: keep it out of the fallbacks for a while
+        if let Some(name) = self.fallback_target(failed) {
+            self.select_named(&name);
+        }
+        PressVerdict::Dead
+    }
+
+    /// The playback to fall back to when `failed` (an entry that was sent Play) did not start: the most recently played
+    /// one that still exists, is not blank (it has a title and a length, else it is not in `groups`), is not the
+    /// playback `failed` belongs to and did not itself just fail (`dead`). One of its bus names, or None.
+    pub fn fallback_target(&self, failed: &str) -> Option<String> {
+        let failed_idx = self.players.iter().position(|p| p.bus_name == failed);
+        self.played.iter().find_map(|name| {
+            let group = self.usable_group_of(name)?;
+            if failed_idx.is_some_and(|i| group.contains(&i)) {
+                return None;
+            }
+            if group.iter().any(|&i| self.is_dead(&self.players[i].bus_name)) {
+                return None;
+            }
+            Some(self.players[group[0]].bus_name.clone())
+        })
+    }
+
+    /// The (non-blank) playback `name` belongs to, as indices into `players`.
+    fn usable_group_of(&self, name: &str) -> Option<Vec<usize>> {
+        let idx = self.players.iter().position(|p| p.bus_name == name)?;
+        self.groups().into_iter().find(|g| g.contains(&idx))
+    }
+
+    /// Records that a playback is playing now: it goes to the front of `played`, and it is no longer dead.
+    fn note_played(&mut self, group: &[usize]) {
+        let names: Vec<String> = group.iter().map(|&i| self.players[i].bus_name.clone()).collect();
+        self.played.retain(|n| !names.contains(n));
+        self.played.insert(0, names[0].clone());
+        self.played.truncate(PLAYED_KEEP);
+        for n in &names {
+            self.dead.remove(n);
+        }
+    }
+
+    /// Whether `name` was sent Play recently and started nothing.
+    fn is_dead(&self, name: &str) -> bool {
+        self.dead.get(name).is_some_and(|since| since.elapsed() < DEAD_MEMORY)
+    }
+
+    /// Records that a Play sent to `name` started nothing.
+    pub fn mark_dead(&mut self, name: &str) {
+        self.dead.insert(name.to_string(), Instant::now());
+    }
+
+    /// Selects the playback `name` belongs to and holds it by hand (`manual`), so auto-follow does not move off it.
+    /// False when it no longer exists or is blank.
+    pub fn select_named(&mut self, name: &str) -> bool {
+        if self.usable_group_of(name).is_none() {
+            return false;
+        }
+        self.selected = Some(name.to_string());
+        self.last_seen = Some(name.to_string());
+        self.manual = true;
+        true
+    }
+
+    /// Selects the playback that was playing most recently. Used after a pause: the next Play/Pause must resume what
+    /// was just paused, not an unrelated entry the widget happened to be showing. False when none is usable.
+    pub fn select_last_playing(&mut self) -> bool {
+        let Some(name) = self.played.first().cloned() else { return false };
+        self.select_named(&name)
+    }
+}
+
+/// The outcome of checking a Play that was sent to an entry (`MediaState::judge_press`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressVerdict {
+    Started,
+    /// the tab is waking: hold the entry, show the widget, no fallback
+    Wait,
+    /// a ready tab that has not started yet: keep checking quietly (nothing is shown or changed)
+    Pending,
+    /// a ready tab did not start in time, for the first time: show the widget, but leave the selection alone
+    Doubt,
+    /// strong evidence it is dead: mark it, fall back to the last playable entry, show the widget
+    Dead,
 }
 
 pub struct Media {
@@ -860,9 +1464,25 @@ pub struct Media {
     on_change: Box<dyn Fn()>,
     /// The live D-Bus signal subscriptions (dropping one cancels it).
     subscriptions: RefCell<Vec<gio::SignalSubscription>>,
+    /// Set when a Play did not start anything within `FALLBACK_CHECK_MS` (see `check_started`); the owner reads it
+    /// with `take_dead_press` to show the widget, so a dead press is never silent.
+    dead_press: Cell<bool>,
+    /// The entry a Play was sent to while its tab is asleep, loading or being woken, until it plays, gives up or is
+    /// declared dead (`watch_start`). While set, the owner keeps the widget popped up and the entry selected.
+    waiting: RefCell<Option<String>>,
 }
 
 impl Media {
+    /// True once after a fallback happened, then false again.
+    /// True while a Play is waiting for a tab to wake up (see `waiting`).
+    pub fn is_waking(&self) -> bool {
+        self.waiting.borrow().is_some()
+    }
+
+    pub fn take_dead_press(&self) -> bool {
+        self.dead_press.replace(false)
+    }
+
     /// Connects to the session bus and starts tracking players. `on_change` runs on the main
     /// loop after every state change, so the owner can queue redraws. None when there is no
     /// session bus (the widget then just shows "No player").
@@ -873,10 +1493,28 @@ impl Media {
             state: RefCell::new(MediaState::default()),
             on_change: Box::new(on_change),
             subscriptions: RefCell::new(Vec::new()),
+            dead_press: Cell::new(false),
+            waiting: RefCell::new(None),
         });
         media.subscribe();
         media.discover();
+        // The HUD-run loop needs a clock; a weak reference so this timer never keeps `Media` alive.
+        let weak = Rc::downgrade(&media);
+        glib::timeout_add_local(Duration::from_millis(SOFT_LOOP_TICK_MS), move || match weak.upgrade() {
+            Some(media) => {
+                media.soft_loop_tick();
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
         Some(media)
+    }
+
+    /// How many playbacks are playing now, or None if the state is being modified at this very moment (the
+    /// on_change callback can run inside such a moment, and then a normal borrow would panic; the next change
+    /// event reports the number again).
+    pub fn playing_playbacks(&self) -> Option<usize> {
+        self.state.try_borrow().ok().map(|s| s.playing_playbacks())
     }
 
     pub fn state(&self) -> Ref<'_, MediaState> {
@@ -897,13 +1535,19 @@ impl Media {
         self.command("Previous");
     }
 
-    /// Steps the loop mode (playlist -> video -> off). Does nothing when no entry supports it.
+    /// Steps the loop mode: playlist -> video -> off, or just video -> off when the playback has no
+    /// playlist. With no entry that can loop it toggles the HUD's own loop instead (see
+    /// `MediaState::soft_loop_due`); does nothing when nothing can seek either.
     pub fn cycle_loop(&self) {
         let (name, next) = {
             let st = self.state.borrow();
-            let Some(name) = st.target_for("Loop") else { return };
+            let Some(name) = st.target_for("Loop") else {
+                drop(st);
+                self.toggle_soft_loop();
+                return;
+            };
             let current = st.players.iter().find(|p| p.bus_name == name).and_then(|p| p.loop_status).unwrap_or(Loop::None);
-            (name, current.next())
+            (name, current.next_in(st.loop_playlist_available()))
         };
         self.set_property(&name, "LoopStatus", next.as_str().to_variant());
         // Show the new mode at once; the player's own PropertiesChanged confirms or corrects it.
@@ -911,6 +1555,52 @@ impl Media {
             p.loop_status = Some(next);
         }
         self.changed();
+    }
+
+    /// Turns the HUD's own loop on or off for the selected playback (all of its entries carry the flag).
+    fn toggle_soft_loop(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            if !st.soft_loop_capable() {
+                return;
+            }
+            let Some(group) = st.current_group() else { return };
+            let on = !group.iter().any(|&i| st.players[i].soft_loop);
+            for &i in &group {
+                st.players[i].soft_loop = on;
+                st.players[i].soft_jump = None;
+            }
+        }
+        self.changed();
+    }
+
+    /// Runs every SOFT_LOOP_TICK_MS: jumps the playbacks whose HUD-run loop reached the end back to 0.
+    fn soft_loop_tick(&self) {
+        let due = self.state.borrow().soft_loop_due();
+        for (name, trackid, position) in due {
+            // SetPosition when the entry gave a track id, else a relative Seek back by the position.
+            let (method, params) = match glib::variant::ObjectPath::try_from(trackid.as_str()) {
+                Ok(path) if !trackid.is_empty() => ("SetPosition", (path, 0i64).to_variant()),
+                _ => ("Seek", (-position,).to_variant()),
+            };
+            self.connection.call(
+                Some(&name),
+                MPRIS_PATH,
+                PLAYER_IFACE,
+                method,
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+            if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
+                p.set_position(0);
+                p.soft_jump = Some(Instant::now());
+            }
+            self.changed();
+        }
     }
 
     pub fn toggle_shuffle(&self) {
@@ -1017,6 +1707,34 @@ impl Media {
         });
     }
 
+    /// The HUD's "sleep" button: the browser discards the selected tab now (frees its memory; Play wakes it).
+    /// Does nothing for a playback that is not an MPRIS-PRIME tab.
+    pub fn discard_selected(&self) {
+        self.call_dev("Discard");
+    }
+
+    /// The HUD's X button: closes the selected tab in the browser (Ctrl+Shift+T there brings it back). It used to only
+    /// hide the entry (`Forget`), which a tab that was still playing undid at once.
+    pub fn close_selected(&self) {
+        self.call_dev("CloseTab");
+    }
+
+    fn call_dev(&self, method: &str) {
+        let Some(name) = self.state.borrow().prime_target() else { return };
+        self.connection.call(
+            Some(&name),
+            MPRIS_PATH,
+            DEV_IFACE,
+            method,
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            CALL_TIMEOUT_MS,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
     /// Selects the next (+1) or previous (-1) player, wrapping around.
     pub fn cycle_player(&self, delta: i32) {
         self.state.borrow_mut().cycle(delta);
@@ -1034,8 +1752,13 @@ impl Media {
         let Some(name) = self.state.borrow().target_for(method) else {
             return;
         };
+        self.call_player(&name, method);
+    }
+
+    /// Sends one argument-less MPRIS Player method to one bus name, without waiting for the reply.
+    fn call_player(&self, name: &str, method: &str) {
         self.connection.call(
-            Some(&name),
+            Some(name),
             MPRIS_PATH,
             PLAYER_IFACE,
             method,
@@ -1046,6 +1769,109 @@ impl Media {
             gio::Cancellable::NONE,
             |_| {},
         );
+    }
+
+    /// The HUD's Play/Pause and Pause keys (mediakeys.rs): pause the selected playback.
+    pub fn pause_selected(&self) {
+        self.command("Pause");
+    }
+
+    /// Play the selected playback (the target picked in the pop-up). If nothing is playing a second later (the
+    /// entry was dead, or a sleeping tab did not wake), play the last playback seen Playing instead.
+    pub fn play_selected(self: &Rc<Self>) {
+        let Some(name) = self.state.borrow().target_for("Play") else { return };
+        self.call_player(&name, "Play");
+        self.watch_start(name);
+    }
+
+    /// Nothing is selected: toggle (PlayPause) the last available entry, so the key still does something, with
+    /// the same watching and fallback as `play_selected`. Returns whether there was an entry to send it to.
+    pub fn toggle_last(self: &Rc<Self>) -> bool {
+        let Some(name) = self.state.borrow().last_available_target() else { return false };
+        self.call_player(&name, "PlayPause");
+        self.watch_start(name);
+        true
+    }
+
+    /// Starts watching a Play that was just sent to `name`. If its tab is asleep, loading or being woken, the entry is
+    /// SELECTED and held, and `is_waking` turns true at once, so the owner keeps the widget up on it for the whole
+    /// wake-up. Then the first check runs after `FALLBACK_CHECK_MS`.
+    fn watch_start(self: &Rc<Self>, name: String) {
+        let phase = self.state.borrow().phase_of(&name);
+        if phase_is_waking(&phase) {
+            self.state.borrow_mut().select_named(&name);
+            *self.waiting.borrow_mut() = Some(name.clone());
+            (self.on_change)();
+        }
+        self.schedule_check(name, Instant::now(), FALLBACK_CHECK_MS);
+    }
+
+    /// One check of a Play (`since` = when it was sent), after `delay_ms`:
+    ///   - something plays: it worked, the wait (if any) ends;
+    ///   - the tab is waking (`phase_is_waking`) and the patience (`WAKE_PATIENCE`, `ASLEEP_PATIENCE`) is not used up:
+    ///     keep the entry selected and look again in `WAKE_POLL_MS`; NO fallback, the tab is being woken;
+    ///   - otherwise the press was dead: the owner shows the widget, and the selection moves to
+    ///     `MediaState::fallback_target` (the last playback seen playing). That entry is only SELECTED, not played: no
+    ///     command is sent to it, so the tab that was asked to play is the only one that can start.
+    /// `glib::timeout_add_local_once` runs on the main loop; the weak reference lets it do nothing if `Media` is gone.
+    fn schedule_check(self: &Rc<Self>, failed: String, since: Instant, delay_ms: u64) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+            let Some(this) = weak.upgrade() else { return };
+            let verdict = {
+                let Ok(mut state) = this.state.try_borrow_mut() else {
+                    // the state is being modified at this very moment: look again shortly instead of dropping the check
+                    this.schedule_check(failed, since, 250);
+                    return;
+                };
+                state.judge_press(&failed, since.elapsed())
+            };
+            let waiting_here = |this: &Media| this.waiting.borrow().as_deref() == Some(failed.as_str());
+            match verdict {
+                PressVerdict::Wait => {
+                    *this.waiting.borrow_mut() = Some(failed.clone());
+                    (this.on_change)();
+                    this.schedule_check(failed, since, WAKE_POLL_MS);
+                }
+                // a ready tab that may still start: look again, change and show nothing
+                PressVerdict::Pending => this.schedule_check(failed, since, WAKE_POLL_MS),
+                // slow for the first time: the widget shows (a press is never silent), the selection stays
+                PressVerdict::Doubt => {
+                    this.dead_press.set(true);
+                    (this.on_change)();
+                }
+                PressVerdict::Started => {
+                    if waiting_here(&this) {
+                        *this.waiting.borrow_mut() = None;
+                        (this.on_change)();
+                    }
+                }
+                PressVerdict::Dead => {
+                    if waiting_here(&this) {
+                        *this.waiting.borrow_mut() = None;
+                    }
+                    this.dead_press.set(true); // nothing started: the owner shows the widget, with or without a fallback
+                    (this.on_change)();
+                }
+            }
+        });
+    }
+
+    /// Pause every playing playback (one entry each), then select the one that was playing so the next
+    /// Play/Pause resumes it rather than an unrelated entry the widget was showing.
+    pub fn pause_playing(&self) {
+        let names = self.state.borrow().pause_targets_of_playing();
+        for name in names {
+            self.call_player(&name, "Pause");
+        }
+        if self.state.borrow_mut().select_last_playing() {
+            (self.on_change)();
+        }
+    }
+
+    /// What the Play/Pause and Pause keys decide from, or None while the state is being modified.
+    pub fn key_state(&self) -> Option<KeyState> {
+        self.state.try_borrow().ok().map(|s| s.key_state())
     }
 
     fn subscribe(self: &Rc<Self>) {
@@ -1387,6 +2213,87 @@ mod tests {
         assert_eq!(p.length_us, 200_000_000);
     }
 
+    /// Metadata of an MPRIS-PRIME entry: the usual keys plus the browser tag and the capability flags.
+    fn prime_metadata(can_loop: bool, can_shuffle: bool, can_playlist_loop: bool) -> glib::Variant {
+        props(vec![
+            ("xesam:title", "Song".to_variant()),
+            ("mpris:length", 200_000_000i64.to_variant()),
+            ("prime:browser", "brave".to_variant()),
+            ("prime:can_loop", can_loop.to_variant()),
+            ("prime:can_shuffle", can_shuffle.to_variant()),
+            ("prime:can_playlist_loop", can_playlist_loop.to_variant()),
+        ])
+        .to_variant()
+    }
+
+    #[test]
+    fn mpris_prime_capability_keys_are_read_from_the_metadata() {
+        let mut p = player();
+        assert_eq!(p.prime, None, "an ordinary entry has none");
+        p.apply(&props(vec![("Metadata", prime_metadata(true, false, true))]));
+        assert_eq!(p.prime, Some(PrimeCaps { loop_: true, shuffle: false, playlist_loop: true }));
+        assert_eq!(browser_family(&p), Some("chromium"), "its browser tag says which browser it is");
+        p.apply(&props(vec![("Metadata", metadata("Song", &["A"], 200_000_000))]));
+        assert_eq!(p.prime, None, "metadata without the keys clears it again");
+    }
+
+    #[test]
+    fn an_mpris_prime_entry_decides_loop_and_shuffle_by_its_own_flags() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.mpris_prime.p1_t2".into(), ":1.9".into(), "youtube.com".into());
+        // The host exposes both properties on every tab, so merely having them proves nothing.
+        p.loop_status = Some(Loop::None);
+        p.shuffle = Some(false);
+        p.can_next = true; // MPRIS-PRIME reports Next as available on almost every tab
+        assert!(p.supports_loop() && p.supports_shuffle(), "without flags it is judged like any entry");
+
+        p.prime = Some(PrimeCaps { loop_: true, shuffle: false, playlist_loop: false });
+        assert!(p.supports_loop());
+        assert!(!p.supports_shuffle(), "a tab without a shuffle control must not light the button");
+        assert!(!p.in_playlist(), "being able to skip says nothing about a playlist for such an entry");
+
+        p.prime = Some(PrimeCaps { loop_: false, shuffle: false, playlist_loop: false });
+        assert!(!p.supports_loop(), "a Web Audio tab cannot loop");
+
+        p.prime = Some(PrimeCaps { loop_: true, shuffle: true, playlist_loop: true });
+        assert!(p.supports_loop() && p.supports_shuffle() && p.in_playlist());
+        // and without the properties there is nothing to write to, flags or not
+        p.shuffle = None;
+        assert!(!p.supports_shuffle());
+    }
+
+    #[test]
+    fn an_mpris_prime_entry_hides_the_other_sources_of_the_same_browser_only() {
+        let mut native = entry("org.mpris.MediaPlayer2.brave.instance1", ":1.1", 100_000_000, Status::Playing);
+        native.conn_pid = Some(100);
+        let mut pbi = entry("org.mpris.MediaPlayer2.plasma-browser-integration", ":1.2", 100_000_000, Status::Playing);
+        pbi.kde_pid = Some(100);
+        let mut ours = entry("org.mpris.MediaPlayer2.mpris_prime.p100_t7", ":1.3", 100_000_000, Status::Playing);
+        ours.prime = Some(PrimeCaps { loop_: true, shuffle: false, playlist_loop: false });
+        ours.prime_pid = Some(100);
+        ours.browser_tag = "brave".into();
+        let mut other = entry("org.mpris.MediaPlayer2.firefox.instance2", ":1.4", 50_000_000, Status::Playing);
+        other.conn_pid = Some(200);
+
+        let mut st = MediaState::default();
+        st.players = vec![native, pbi, ours, other];
+        let shown: Vec<usize> = st.groups().into_iter().flatten().collect();
+        assert_eq!(shown, vec![2, 3], "ours and another browser's entry stay; Brave's own and Plasma Integration's go");
+        assert!(!st.superseded_with(false, &st.players[0]), "with the switch off nothing is hidden");
+        assert!(!st.superseded_with(true, &st.players[2]), "an MPRIS-PRIME entry is never hidden by itself");
+
+        // Without an MPRIS-PRIME entry nothing is hidden: the widget works on a machine without it.
+        st.players.remove(2);
+        let shown: Vec<usize> = st.groups().into_iter().flatten().collect();
+        assert_eq!(shown, vec![0, 1, 2], "the old sources are all still listed");
+
+        // An MPRIS-PRIME entry that is blank (no media) hides nothing either.
+        let mut empty = entry("org.mpris.MediaPlayer2.mpris_prime.p100_t9", ":1.5", 0, Status::Stopped);
+        empty.prime = Some(PrimeCaps { loop_: false, shuffle: false, playlist_loop: false });
+        empty.prime_pid = Some(100);
+        st.players.push(empty);
+        assert!(!st.superseded(&st.players[0]), "a blank MPRIS-PRIME entry does not hide the browser's own");
+    }
+
     #[test]
     fn artist_may_be_a_plain_string() {
         let mut p = player();
@@ -1429,6 +2336,311 @@ mod tests {
         st.players.remove(0);
         st.reselect();
         assert_eq!(st.selection(), Some((1, 1)), "a vanished selection falls back to auto");
+    }
+
+    #[test]
+    fn playing_playbacks_counts_every_player_that_is_playing() {
+        let mut st = MediaState::default();
+        assert_eq!(st.playing_playbacks(), 0);
+        let mut a = Player::new("a".into(), ":1.1".into(), "A".into());
+        let mut b = Player::new("b".into(), ":1.2".into(), "B".into());
+        a.title = "A".into();
+        b.title = "B".into();
+        a.status = Status::Playing;
+        b.status = Status::Playing;
+        st.players = vec![a, b];
+        st.reselect();
+        assert_eq!(st.playing_playbacks(), 2, "both count, not only the selected one");
+        st.players[0].status = Status::Paused;
+        assert_eq!(st.playing_playbacks(), 1, "pausing one drops the count by one");
+        st.players[1].status = Status::Stopped;
+        assert_eq!(st.playing_playbacks(), 0);
+    }
+
+    #[test]
+    fn the_last_available_target_is_the_last_shown_entry_else_the_newest_entry() {
+        let mut st = MediaState::default();
+        assert_eq!(st.last_available_target(), None, "no entry at all");
+        let mut a = Player::new("a".into(), ":1.1".into(), "A".into());
+        let mut b = Player::new("b".into(), ":1.2".into(), "B".into());
+        a.title = "A".into();
+        b.title = "B".into();
+        a.status = Status::Playing;
+        b.status = Status::Paused;
+        st.players = vec![a, b];
+        st.reselect(); // auto picks the playing one, "a"
+        assert!(st.key_state().has_selected && st.key_state().last_available);
+        assert_eq!(st.last_available_target().as_deref(), Some("a"));
+
+        // everything stops and goes blank (stopped, no title, no length): nothing is selected any more ...
+        for p in st.players.iter_mut() {
+            p.status = Status::Stopped;
+            p.title.clear();
+        }
+        st.reselect();
+        let k = st.key_state();
+        assert!(!k.has_selected && !k.any_playing, "nothing selected, nothing playing");
+        // ... but the key can still toggle the entry that was last shown
+        assert!(k.last_available);
+        assert_eq!(st.last_available_target().as_deref(), Some("a"));
+
+        // the remembered entry goes away: the newest remaining entry takes over
+        st.players.remove(0);
+        assert_eq!(st.last_available_target().as_deref(), Some("b"));
+        st.players.clear();
+        assert_eq!(st.last_available_target(), None);
+        assert!(!st.key_state().last_available);
+    }
+
+    #[test]
+    fn the_fallback_is_the_last_playback_seen_playing_and_never_the_failed_one() {
+        let mut st = MediaState::default();
+        let mut a = Player::new("a".into(), ":1.1".into(), "A".into());
+        let mut b = Player::new("b".into(), ":1.2".into(), "B".into());
+        a.title = "A".into();
+        b.title = "B".into();
+        a.status = Status::Playing;
+        b.status = Status::Paused;
+        st.players = vec![a, b];
+        st.reselect(); // "a" plays: remembered
+        assert_eq!(st.fallback_target("b").as_deref(), Some("a"));
+        assert_eq!(st.fallback_target("a"), None, "the entry that failed is not its own fallback");
+
+        // "a" pauses, the user picks "b" by hand: the fallback is still "a"
+        st.players[0].status = Status::Paused;
+        st.cycle(1);
+        st.reselect();
+        assert_eq!(st.selected.as_deref(), Some("b"));
+        assert_eq!(st.fallback_target("b").as_deref(), Some("a"));
+
+        // "a" goes blank: nothing usable to fall back to
+        st.players[0].status = Status::Stopped;
+        st.players[0].title.clear();
+        assert_eq!(st.fallback_target("b"), None);
+    }
+
+    #[test]
+    fn select_last_playing_moves_the_selection_back_to_what_was_playing() {
+        let mut st = MediaState::default();
+        let mut a = Player::new("a".into(), ":1.1".into(), "A".into());
+        let mut b = Player::new("b".into(), ":1.2".into(), "B".into());
+        a.title = "A".into();
+        b.title = "B".into();
+        a.status = Status::Playing;
+        b.status = Status::Paused;
+        st.players = vec![a, b];
+        st.reselect();
+        st.cycle(1); // the user looks at "b", which is not playing
+        assert_eq!(st.selected.as_deref(), Some("b"));
+        st.players[0].status = Status::Paused; // "a" gets paused by the key
+        assert!(st.select_last_playing());
+        assert_eq!(st.selected.as_deref(), Some("a"));
+        st.reselect();
+        assert_eq!(st.selected.as_deref(), Some("a"), "held by hand: auto-follow does not move off it");
+        st.players.remove(0);
+        assert!(!st.select_last_playing(), "the playback is gone");
+    }
+
+    #[test]
+    fn the_tab_phase_reaches_the_view_and_has_a_label_unless_ready() {
+        let mut st = MediaState::default();
+        let mut tab = Player::new("org.mpris.MediaPlayer2.mpris_prime.p1_t7".into(), ":1.1".into(), "Youtube".into());
+        tab.title = "T".into();
+        tab.length_us = 1_000_000;
+        tab.status = Status::Paused;
+        st.players = vec![tab];
+        st.reselect();
+        assert_eq!(st.current_view().unwrap().phase, "", "no report: nothing known, no tab buttons");
+        // (word, shown as a text line, expected view phase)
+        for (word, labelled, expected) in [
+            ("loading", true, "loading"),
+            ("asleep", true, "asleep"),
+            ("reviving", true, "reviving"),
+            ("stuck", true, "stuck"),
+            ("ready", false, "ready"),
+            ("???", false, ""),
+        ] {
+            st.players[0].phase = word.to_string();
+            assert_eq!(phase_label(word).is_some(), labelled, "{word}");
+            assert_eq!(st.current_view().unwrap().phase, expected, "{word}");
+        }
+        assert!(phase_is_busy("loading") && phase_is_busy("reviving") && phase_is_busy("stuck"));
+        assert!(!phase_is_busy("ready") && !phase_is_busy("asleep") && !phase_is_busy(""));
+    }
+
+    #[test]
+    fn the_tab_buttons_talk_to_the_selected_mpris_prime_entry_only() {
+        let mut st = MediaState::default();
+        let mut tab = Player::new("org.mpris.MediaPlayer2.mpris_prime.p1_t7".into(), ":1.1".into(), "Youtube".into());
+        let mut other = Player::new("org.mpris.MediaPlayer2.spotify".into(), ":1.2".into(), "Spotify".into());
+        for p in [&mut tab, &mut other] {
+            p.title = "T".into();
+            p.length_us = 1_000_000;
+            p.status = Status::Paused;
+        }
+        st.players = vec![other, tab];
+        st.selected = Some("org.mpris.MediaPlayer2.spotify".into());
+        assert_eq!(st.prime_target(), None, "a player that is not a browser tab has no tab buttons");
+        st.selected = Some("org.mpris.MediaPlayer2.mpris_prime.p1_t7".into());
+        assert_eq!(st.prime_target().as_deref(), Some("org.mpris.MediaPlayer2.mpris_prime.p1_t7"));
+    }
+
+    /// Two tabs: "wake" (the one being played) and "good" (played properly before); `phase` is wake's phase.
+    fn waking_setup(phase: &str) -> MediaState {
+        let mut st = MediaState::default();
+        for (name, owner) in [("org.mpris.MediaPlayer2.mpris_prime.p1_t1", ":1.1"), ("org.mpris.MediaPlayer2.mpris_prime.p1_t2", ":1.2")] {
+            let mut p = Player::new(name.into(), owner.into(), "Youtube".into());
+            p.title = name.rsplit('_').next().unwrap().to_string();
+            p.length_us = 1_000_000;
+            p.status = Status::Paused;
+            p.phase = "ready".into();
+            st.players.push(p);
+        }
+        st.players[1].status = Status::Playing; // "good" plays, so it is remembered ...
+        st.reselect();
+        st.players[1].status = Status::Paused; // ... then pauses
+        st.players[0].phase = phase.to_string();
+        st.select_named("org.mpris.MediaPlayer2.mpris_prime.p1_t1"); // the user shows the tab to wake
+        st
+    }
+
+    const WAKE: &str = "org.mpris.MediaPlayer2.mpris_prime.p1_t1";
+    const GOOD: &str = "org.mpris.MediaPlayer2.mpris_prime.p1_t2";
+
+    #[test]
+    fn a_tab_that_is_waking_is_waited_for_and_stays_selected() {
+        for phase in ["reviving", "loading", "stuck"] {
+            let mut st = waking_setup(phase);
+            assert_eq!(st.judge_press(WAKE, Duration::from_secs(1)), PressVerdict::Wait, "{phase} at 1 s");
+            assert_eq!(st.judge_press(WAKE, Duration::from_secs(25)), PressVerdict::Wait, "{phase} at 25 s");
+            assert_eq!(st.selected.as_deref(), Some(WAKE), "{phase}: the woken tab stays selected, no fallback to the last played");
+            assert!(!st.is_dead(WAKE), "{phase}: not marked dead while waking");
+        }
+    }
+
+    #[test]
+    fn a_tab_that_stays_asleep_or_waking_too_long_is_given_up_on() {
+        let mut st = waking_setup("asleep");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(4)), PressVerdict::Wait, "asleep for 4 s: its wake-up may still start");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(6)), PressVerdict::Dead, "asleep for 6 s: nothing woke it");
+        assert_eq!(st.selected.as_deref(), Some(GOOD), "then the selection falls back to the last playable one");
+        let mut st = waking_setup("reviving");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(31)), PressVerdict::Dead, "a wake that takes over 30 s is dead");
+        assert!(st.is_dead(WAKE));
+    }
+
+    #[test]
+    fn a_slow_ready_tab_keeps_the_selection_until_it_has_failed_twice() {
+        let mut st = waking_setup("ready");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(1)), PressVerdict::Pending, "1 s: a healthy page may still be starting");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(3)), PressVerdict::Pending, "3 s: still within the patience");
+        assert_eq!(st.selected.as_deref(), Some(WAKE));
+        // first time it did not start in 4 s: a doubt, the widget shows, nothing changes
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(4)), PressVerdict::Doubt);
+        assert_eq!(st.selected.as_deref(), Some(WAKE), "one slow start must not move the selection off a good page");
+        assert!(!st.is_dead(WAKE), "and it is not marked dead");
+        // pressed again and again it did not start: now it is dead and the selection falls back
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(4)), PressVerdict::Dead);
+        assert_eq!(st.selected.as_deref(), Some(GOOD));
+        assert!(st.is_dead(WAKE));
+    }
+
+    #[test]
+    fn a_tab_that_starts_late_clears_its_strike() {
+        let mut st = waking_setup("ready");
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(5)), PressVerdict::Doubt);
+        st.players[0].status = Status::Playing; // it did start, a little late
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(6)), PressVerdict::Started);
+        st.players[0].status = Status::Paused;
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(5)), PressVerdict::Doubt, "the next slow start is a first strike again");
+        assert_eq!(st.selected.as_deref(), Some(WAKE));
+    }
+
+    #[test]
+    fn a_playing_tab_that_was_waking_is_fine() {
+        let mut st = waking_setup("reviving");
+        st.players[0].status = Status::Playing; // the woken tab started
+        assert_eq!(st.judge_press(WAKE, Duration::from_secs(8)), PressVerdict::Started);
+        assert!(!st.is_dead(WAKE));
+    }
+
+    #[test]
+    fn the_phase_of_an_entry_is_what_its_tab_reports() {
+        let st = waking_setup("loading");
+        assert_eq!(st.phase_of(WAKE), "loading");
+        assert_eq!(st.phase_of(GOOD), "ready");
+        assert_eq!(st.phase_of("nobody"), "");
+        assert!(phase_is_waking("asleep") && phase_is_waking("loading") && phase_is_waking("reviving") && phase_is_waking("stuck"));
+        assert!(!phase_is_waking("ready") && !phase_is_waking(""));
+    }
+
+    /// Three browser tabs a < b < c (bus-name order), all with a title and a length.
+    fn three_tabs() -> MediaState {
+        let mut st = MediaState::default();
+        for (name, owner) in [("a", ":1.1"), ("b", ":1.2"), ("c", ":1.3")] {
+            let mut p = Player::new(name.into(), owner.into(), name.to_uppercase());
+            p.title = name.to_uppercase();
+            p.length_us = 1_000_000;
+            p.status = Status::Paused;
+            st.players.push(p);
+        }
+        st
+    }
+
+    #[test]
+    fn the_fallback_is_the_most_recently_played_and_skips_entries_that_just_failed() {
+        let mut st = three_tabs();
+        // a played first, then b: b is the most recent
+        st.players[0].status = Status::Playing;
+        st.reselect();
+        st.players[0].status = Status::Paused;
+        st.players[1].status = Status::Playing;
+        st.reselect();
+        st.players[1].status = Status::Paused;
+        st.reselect();
+        assert_eq!(st.fallback_target("c").as_deref(), Some("b"), "the most recent, not the first by name");
+        st.mark_dead("b");
+        assert_eq!(st.fallback_target("c").as_deref(), Some("a"), "b just failed: the next most recent");
+        st.mark_dead("a");
+        assert_eq!(st.fallback_target("c"), None, "everything known failed: nothing to fall back to");
+        // b really plays again: it is trusted again
+        st.players[1].status = Status::Playing;
+        st.reselect();
+        assert_eq!(st.fallback_target("c").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_dead_tab_that_plays_for_a_moment_does_not_hide_the_real_fallback() {
+        // p played properly; d (the dead one) plays for a moment while it is revived, then is paused again.
+        let mut st = three_tabs();
+        st.players[2].status = Status::Playing; // c is the good one
+        st.reselect();
+        st.players[2].status = Status::Paused;
+        st.players[0].status = Status::Playing; // a, the dead tab, flickers on
+        st.reselect();
+        st.players[0].status = Status::Paused;
+        st.reselect();
+        // pressing Play on a (selected, dead) starts nothing: it must NOT come back to a, it goes to c
+        st.mark_dead("a");
+        assert_eq!(st.fallback_target("a").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn the_automatic_pick_prefers_what_played_over_the_oldest_tab() {
+        let mut st = three_tabs();
+        st.players[2].status = Status::Playing;
+        st.reselect();
+        st.players[2].status = Status::Paused;
+        st.reselect();
+        assert_eq!(st.selected.as_deref(), Some("c"));
+        // the selected entry vanishes for a moment (a tab reloading): the pick must not fall to the oldest tab "a"
+        let c = st.players.remove(2);
+        st.reselect();
+        st.players.push(c);
+        st.selected = None;
+        st.manual = false;
+        st.reselect();
+        assert_eq!(st.selected.as_deref(), Some("c"), "c played most recently; a is merely the first by name");
     }
 
     #[test]
@@ -1539,6 +2751,34 @@ mod tests {
         assert!(!p.can_next && p.can_previous);
     }
 
+    /// Seen live: inside a playlist a browser says true/true while playing and false/false while
+    /// paused. The buttons stay lit through the pause, but only once it was seen skipping while
+    /// playing (a lone video that never could skip stays dim), and go dim again if it stops
+    /// being able to skip while playing.
+    #[test]
+    fn prev_next_stay_lit_through_a_pause_once_seen_playing() {
+        let status = |s: &str| ("PlaybackStatus", s.to_variant());
+        let flags = |n: bool, p: bool| [("CanGoNext", n.to_variant()), ("CanGoPrevious", p.to_variant())];
+
+        let mut p = player();
+        p.apply(&props(vec![status("Paused"), flags(false, false)[0].clone(), flags(false, false)[1].clone()]));
+        assert!(!p.skip_next() && !p.skip_previous(), "paused and never seen skipping: dim");
+
+        p.apply(&props(vec![status("Playing"), flags(true, true)[0].clone(), flags(true, true)[1].clone()]));
+        assert!(p.skip_next() && p.skip_previous());
+
+        p.apply(&props(vec![status("Paused"), flags(false, false)[0].clone(), flags(false, false)[1].clone()]));
+        assert!(!p.can_next && !p.can_previous, "the raw flags still say what the player said");
+        assert!(p.skip_next() && p.skip_previous(), "paused: lit from memory");
+
+        p.apply(&props(vec![status("Stopped")]));
+        assert!(!p.skip_next() && !p.skip_previous(), "stopped is not a pause: dim");
+
+        p.apply(&props(vec![status("Playing"), flags(false, true)[0].clone(), flags(false, true)[1].clone()]));
+        p.apply(&props(vec![status("Paused"), flags(false, false)[0].clone(), flags(false, false)[1].clone()]));
+        assert!(!p.skip_next() && p.skip_previous(), "memory follows the last playing report, per button");
+    }
+
     fn entry(bus: &str, owner: &str, length: i64, status: Status) -> Player {
         let mut p = Player::new(bus.into(), owner.into(), "Brave".into());
         p.length_us = length;
@@ -1564,6 +2804,151 @@ mod tests {
         bridge.can_previous = false;
         bridge.title = "Feather (bridge)".into();
         vec![native, pbi, bridge]
+    }
+
+    #[test]
+    fn entries_of_one_tab_merge_into_one_playback() {
+        let mut st = MediaState::default();
+        st.players = brave_tab();
+        st.reselect();
+        assert_eq!(st.groups().len(), 1);
+        assert_eq!(st.selection(), Some((1, 1)));
+        let v = st.current_view().unwrap();
+        assert_eq!(v.title, "Feather", "extension title beats the raw native one");
+        assert_eq!(v.artist, "Nujabes - Topic");
+        assert!(v.can_next && v.can_previous, "native entry can skip");
+    }
+
+    /// Seen live: the extension entry said 116 s for the video Brave and the bridge both gave as
+    /// 4524 s, and showed up as a second playback of the same title.
+    #[test]
+    fn an_extension_entry_with_a_wrong_length_still_joins_its_browsers_playback_if_the_title_agrees() {
+        let mut st = MediaState::default();
+        st.players = brave_tab();
+        for p in st.players.iter_mut() {
+            p.length_us = 4_524_477_823;
+        }
+        st.players[0].title = "Super Eurobeat Mix Vol. 2 (Reupload) - YouTube".into();
+        st.players[1].length_us = 116_099_772;
+        st.players[1].title = "SUPER EUROBEAT MIX Vol. 2 (Reupload)".into();
+        st.players[2].title = "Super Eurobeat Mix Vol. 2 (Reupload)".into();
+        st.reselect();
+        assert_eq!(st.groups().len(), 1, "one video, not two playbacks");
+
+        // ...but a different title with a different length is still another playback
+        st.players[1].title = "Nujabes - Voice of Autumn".into();
+        assert_eq!(st.groups().len(), 2);
+    }
+
+    /// The length follows the same majority rule as the text: the odd one out is not used for
+    /// the bar even when it is the preferred (native) entry; with no majority the order stands.
+    #[test]
+    fn the_length_is_taken_from_the_majority_not_just_the_preferred_entry() {
+        let mut st = MediaState::default();
+        st.players = brave_tab();
+        for p in st.players.iter_mut() {
+            p.can_seek = true;
+            p.length_us = 4_524_477_823;
+        }
+        st.players[0].length_us = 116_099_772; // native, normally preferred, is the odd one out
+        st.reselect();
+        assert_eq!(st.groups().len(), 1);
+        let v = st.current_view().unwrap();
+        assert_eq!(v.length_us, 4_524_477_823);
+        assert_eq!(st.target_for("Seek").as_deref(), Some("org.mpris.MediaPlayer2.plasma-browser-integration"));
+
+        // only two lengths vote: no majority, so the preference order (native first) stands
+        st.players[2].length_us = 0;
+        let v = st.current_view().unwrap();
+        assert_eq!(v.length_us, 116_099_772);
+    }
+
+    /// Seen live: the extension entry had the new title but still the old cover, and came first
+    /// in the order, so the cover belonged to the previous track.
+    #[test]
+    fn the_cover_comes_from_the_entry_whose_art_changed_most_recently() {
+        let cover = |side: i32| Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, side, side).expect("pixbuf");
+        let width = |art: Option<Pixbuf>| art.map(|a| a.width());
+        let t0 = Instant::now();
+        let mut pbi = entry("org.mpris.MediaPlayer2.plasma-browser-integration", ":1.2", 100, Status::Playing);
+        pbi.kde_pid = Some(1);
+        pbi.art_url = "file:///old.jpg".into();
+        pbi.art = Some(cover(10));
+        pbi.art_changed = t0; // the previous track's cover
+        let mut bridge = entry("org.mpris.MediaPlayer2.mprisence_web.youtube.p1", ":1.3", 100, Status::Playing);
+        bridge.art_url = "https://i.ytimg.com/new.jpg".into();
+        bridge.art_changed = t0 + Duration::from_secs(30); // the new one, still downloading
+
+        assert_eq!(width(pick_art(&[&pbi, &bridge])), None, "no cover yet beats the old track's cover");
+
+        bridge.art = Some(cover(20));
+        assert_eq!(width(pick_art(&[&pbi, &bridge])), Some(20));
+
+        // both changed together: the order of the list decides, as before
+        pbi.art_changed = t0 + Duration::from_secs(30);
+        assert_eq!(width(pick_art(&[&pbi, &bridge])), Some(10));
+        assert_eq!(width(pick_art(&[&bridge, &pbi])), Some(20));
+
+        // the freshest entry's download failed: the next freshest cover is used
+        pbi.art_changed = t0;
+        bridge.art = None;
+        bridge.art_failed = true;
+        assert_eq!(width(pick_art(&[&pbi, &bridge])), Some(10));
+    }
+
+    #[test]
+    fn titles_agree_across_the_usual_differences() {
+        assert!(titles_agree("Feather", "Feather - YouTube"));
+        assert!(titles_agree("Feather", "Nujabes - Feather"), "one contained in the other");
+        assert!(titles_agree("SUPER EUROBEAT MIX", "Super Eurobeat Mix - YouTube"));
+        assert!(!titles_agree("Nujabes - Voice of Autumn [Official Audio]", "Super Eurobeat Mix"));
+        assert!(!titles_agree("", "Super Eurobeat Mix"), "an empty title agrees with nothing");
+        assert!(!titles_agree("ab", "ab"), "too short to count");
+    }
+
+    /// Seen live: plasma-browser-integration kept describing an earlier track (Nujabes) while Brave's
+    /// own entry and the bridge both said "Super Eurobeat Mix"; only the seek bar was right.
+    #[test]
+    fn an_extension_entry_that_contradicts_the_other_two_is_ignored_for_text_and_cover() {
+        let mut st = MediaState::default();
+        let mut native = entry("org.mpris.MediaPlayer2.brave.instance1", ":1.1", 3_995_620_136, Status::Playing);
+        native.conn_pid = Some(100);
+        native.title = "Super Eurobeat Mix - YouTube".into();
+        let mut pbi = entry("org.mpris.MediaPlayer2.plasma-browser-integration", ":1.2", 3_995_620_136, Status::Playing);
+        pbi.kde_pid = Some(100);
+        pbi.title = "Nujabes - Voice of Autumn [Official Audio]".into();
+        pbi.artist = "Nujabes".into();
+        let mut bridge = entry("org.mpris.MediaPlayer2.mprisence_web.youtube.p1", ":1.3", 3_995_620_000, Status::Playing);
+        bridge.browser_tag = "chromium".into();
+        bridge.title = "Super Eurobeat Mix".into();
+        bridge.artist = "KingMNE94".into();
+        st.players = vec![native, pbi, bridge];
+        st.reselect();
+        assert_eq!(st.groups().len(), 1, "same length: one playback");
+        let v = st.current_view().unwrap();
+        assert_eq!(v.title, "Super Eurobeat Mix", "not the stale extension title");
+        assert_eq!(v.artist, "KingMNE94", "and not its artist either");
+        assert_eq!(st.raise_plan().unwrap().window.title, "Super Eurobeat Mix");
+    }
+
+    #[test]
+    fn the_extension_text_stays_when_it_agrees_or_there_is_no_majority_against_it() {
+        // all three agree (the normal case): the extension's clean title still wins
+        let mut st = MediaState::default();
+        st.players = brave_tab();
+        st.reselect();
+        assert_eq!(st.current_view().unwrap().title, "Feather");
+        // only two entries and they disagree: nobody can be outvoted, the preference order stands
+        let mut native = entry("org.mpris.MediaPlayer2.brave.instance1", ":1.1", 175_000_000, Status::Playing);
+        native.conn_pid = Some(100);
+        native.title = "Something Else - YouTube".into();
+        let mut pbi = entry("org.mpris.MediaPlayer2.plasma-browser-integration", ":1.2", 175_000_000, Status::Playing);
+        pbi.kde_pid = Some(100);
+        pbi.title = "Feather".into();
+        let mut st = MediaState::default();
+        st.players = vec![native, pbi];
+        st.reselect();
+        assert_eq!(st.current_view().unwrap().title, "Feather");
     }
 
     #[test]
@@ -1614,19 +2999,6 @@ mod tests {
     }
 
     #[test]
-    fn entries_of_one_tab_merge_into_one_playback() {
-        let mut st = MediaState::default();
-        st.players = brave_tab();
-        st.reselect();
-        assert_eq!(st.groups().len(), 1);
-        assert_eq!(st.selection(), Some((1, 1)));
-        let v = st.current_view().unwrap();
-        assert_eq!(v.title, "Feather", "extension title beats the raw native one");
-        assert_eq!(v.artist, "Nujabes - Topic");
-        assert!(v.can_next && v.can_previous, "native entry can skip");
-    }
-
-    #[test]
     fn relative_seeks_stay_inside_the_track() {
         assert_eq!(relative_seek_target(60_000_000, 10_000_000, 200_000_000), 70_000_000);
         assert_eq!(relative_seek_target(60_000_000, -10_000_000, 200_000_000), 50_000_000);
@@ -1650,6 +3022,99 @@ mod tests {
         assert_eq!(Loop::Track.next(), Loop::None);
         assert_eq!(Loop::parse("Playlist"), Some(Loop::Playlist));
         assert_eq!(Loop::parse("bogus"), None);
+    }
+
+    #[test]
+    fn without_a_playlist_the_loop_goes_straight_to_the_video() {
+        assert_eq!(Loop::None.next_in(false), Loop::Track);
+        assert_eq!(Loop::Track.next_in(false), Loop::None);
+        assert_eq!(Loop::Playlist.next_in(false), Loop::None, "a leftover playlist state is switched off");
+        assert_eq!(Loop::None.next_in(true), Loop::Playlist, "with a playlist the whole cycle stays");
+        assert_eq!(Loop::Playlist.next_in(true), Loop::Track);
+    }
+
+    #[test]
+    fn a_browser_playback_has_a_playlist_only_with_list_in_its_url_or_a_skip_button() {
+        let mut st = MediaState::default();
+        st.players = brave_tab();
+        st.players[0].can_next = false; // brave_tab's native entry assumes it can skip until told otherwise
+        st.players[0].can_previous = false;
+        st.reselect();
+        assert!(!st.loop_playlist_available(), "a lone video");
+
+        st.players[1].url = "https://www.youtube.com/watch?v=abc&list=PLxyz&index=2".into();
+        assert!(st.loop_playlist_available(), "`list=` in the page url");
+
+        st.players[1].url.clear();
+        st.players[0].can_next = true;
+        assert!(st.loop_playlist_available(), "or an entry that can skip");
+
+        let mut other = MediaState::default();
+        other.players = vec![entry("org.mpris.MediaPlayer2.spotify", ":1.9", 200_000_000, Status::Playing)];
+        other.reselect();
+        assert!(other.loop_playlist_available(), "players that are not browsers keep the full cycle");
+    }
+
+    /// Seen live: a second YouTube tab that only the mprisence bridge sees. The bridge reports
+    /// LoopStatus but ignores writes, Brave's own entry and the extension describe the other tab,
+    /// so nothing could loop it and the button was dimmed.
+    #[test]
+    fn a_tab_only_the_bridge_sees_gets_a_loop_the_hud_runs_itself() {
+        let bus = "org.mpris.MediaPlayer2.mprisence_web.youtube.p1";
+        let length = 3_615_068_000;
+        let mut bridge = entry(bus, ":1.3", length, Status::Playing);
+        bridge.browser_tag = "chromium".into();
+        bridge.can_seek = true;
+        bridge.can_next = false;
+        bridge.can_previous = false;
+        bridge.loop_status = Some(Loop::None);
+        bridge.trackid = "/mprisence/track/yt_x".into();
+        bridge.title = "A video".into();
+        let mut st = MediaState::default();
+        st.players = vec![bridge];
+        st.reselect();
+
+        let v = st.current_view().unwrap();
+        assert_eq!(v.loop_mode, Some(Loop::None), "lit (off), not dimmed");
+        assert_eq!(st.target_for("Loop"), None, "no entry can really loop it");
+        assert!(!st.loop_playlist_available());
+        assert!(st.soft_loop_due().is_empty());
+
+        st.players[0].soft_loop = true;
+        assert_eq!(st.current_view().unwrap().loop_mode, Some(Loop::Track), "on");
+        assert!(st.soft_loop_due().is_empty(), "far from the end");
+
+        st.players[0].set_position(length - 500_000);
+        let due = st.soft_loop_due();
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].0.as_str(), due[0].1.as_str()), (bus, "/mprisence/track/yt_x"));
+
+        st.players[0].soft_jump = Some(Instant::now());
+        assert!(st.soft_loop_due().is_empty(), "one jump per end of the video");
+        st.players[0].soft_jump = None;
+        st.players[0].status = Status::Paused;
+        assert!(st.soft_loop_due().is_empty(), "a paused video is left alone");
+    }
+
+    #[test]
+    fn a_different_video_ends_the_huds_loop() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.mprisence_web.youtube.p1".into(), ":1.3".into(), "Youtube".into());
+        let md = |id: &str| {
+            let track = format!("/mprisence/track/yt_{id}");
+            props(vec![
+                ("xesam:url", format!("https://www.youtube.com/watch?v={id}").to_variant()),
+                ("mpris:trackid", glib::variant::ObjectPath::try_from(track.as_str()).unwrap().to_variant()),
+                ("mpris:length", 100_000_000i64.to_variant()),
+                ("xesam:title", "T".to_variant()),
+            ])
+            .to_variant()
+        };
+        p.apply(&props(vec![("Metadata", md("a"))]));
+        p.soft_loop = true;
+        p.apply(&props(vec![("Metadata", md("a"))]));
+        assert!(p.soft_loop, "the same video again keeps it");
+        p.apply(&props(vec![("Metadata", md("b"))]));
+        assert!(!p.soft_loop, "another video (YouTube autoplay) ends it");
     }
 
     #[test]
@@ -1831,6 +3296,72 @@ mod tests {
         );
         assert_eq!(undouble_title("Normal Title"), "Normal Title");
         assert_eq!(undouble_title("abab"), "abab", "halves of 2 characters are too short to count as a doubling");
+    }
+
+    /// Seen live on a second YouTube tab: the bridge sent the title twice, the second copy in lower
+    /// case, with CJK brackets in it. The tab was displaying this one correctly (title and cover), so
+    /// the first copy stays; this pins it against being "improved" again.
+    #[test]
+    fn undoubles_the_live_title_with_cjk_brackets() {
+        let doubled = "You're Alive. That's Why It Hurts. 【 No AI Piano 】you're alive. that's why it hurts. 【 no AI piano 】";
+        assert_eq!(undouble_title(doubled), "You're Alive. That's Why It Hurts. 【 No AI Piano 】");
+    }
+
+    /// Seen live: a tab that moved to the next playlist item had the bridge send the previous item's
+    /// title glued in front of the new one, and the widget (which cuts long titles) showed the old one.
+    #[test]
+    fn a_previous_title_glued_in_front_by_the_bridge_is_cut_off() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.mprisence_web.youtube.p1".into(), ":1.3".into(), "Youtube".into());
+        let send = |p: &mut Player, title: &str| {
+            let md = props(vec![("xesam:title", title.to_variant()), ("mpris:length", 100_000_000i64.to_variant())]);
+            p.apply(&props(vec![("Metadata", md.to_variant())]));
+        };
+        let old = "Violet Evergarden Ost - Never Coming Back (1 Hour Extended)";
+        let new = "[東方] Touhou Alternative Hiphop Chillout Mix";
+        send(&mut p, old);
+        assert_eq!(p.title, old);
+        let glued = format!("{old}{new}");
+        send(&mut p, &glued);
+        assert_eq!(p.title, new);
+        send(&mut p, &glued);
+        assert_eq!(p.title, new, "the same glued text sent again keeps the cleaned title");
+
+        // real titles that merely start like the previous one are kept whole
+        send(&mut p, "Song");
+        send(&mut p, "Song (Remix)");
+        assert_eq!(p.title, "Song (Remix)", "a space at the join: a new title, not a glue");
+        send(&mut p, "Song (Remix)2");
+        assert_eq!(p.title, "Song (Remix)2", "a rest of 1 character is not a title");
+    }
+
+    #[test]
+    fn a_bridge_only_tab_shows_the_title_the_hud_knew_for_that_video() {
+        let id = "WusQvDr8UQQ";
+        let new = "[東方] Touhou Alternative Hiphop Chillout Mix";
+        let mut st = MediaState::default();
+        // the extension entry once described this video: clean title, the video id in its url ...
+        let mut pbi = entry("org.mpris.MediaPlayer2.plasma-browser-integration", ":1.2", 1_839_925_986, Status::Playing);
+        pbi.kde_pid = Some(100);
+        pbi.url = format!("https://www.youtube.com/watch?v={id}&list=PLx&index=3");
+        pbi.title = new.into();
+        st.players = vec![pbi];
+        st.reselect();
+        // ... later only the bridge sees the tab, with a stale title glued in front of the real one
+        let mut bridge = entry("org.mpris.MediaPlayer2.mprisence_web.youtube.p1", ":1.3", 1_839_925_000, Status::Paused);
+        bridge.browser_tag = "chromium".into();
+        bridge.url = format!("https://www.youtube.com/watch?v={id}");
+        bridge.title = format!("Violet Evergarden Ost - Never Coming Back (1 Hour Extended){new}");
+        st.players = vec![bridge];
+        st.reselect();
+        assert_eq!(st.current_view().unwrap().title, new);
+    }
+
+    #[test]
+    fn finds_the_video_id_of_a_youtube_url() {
+        assert_eq!(youtube_id("https://www.youtube.com/watch?v=WusQvDr8UQQ&list=PL1&index=3").as_deref(), Some("WusQvDr8UQQ"));
+        assert_eq!(youtube_id("https://youtu.be/abcdef12345?t=5").as_deref(), Some("abcdef12345"));
+        assert_eq!(youtube_id("https://example.com/video"), None);
+        assert_eq!(youtube_id(""), None);
     }
 
     #[test]

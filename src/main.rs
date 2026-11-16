@@ -1,6 +1,8 @@
 mod audio;
 mod compositor;
 mod media;
+mod mediakeys;
+mod popup;
 
 use chrono::{Datelike, Local, Timelike};
 use gdk_pixbuf::Pixbuf;
@@ -138,6 +140,12 @@ const MEDIA_ICON_PRESSED: Rgb = Rgb(255, 224, 140);
 // Centred on the player name's text (its ink spans about y 10..18.6, centre ~14.3).
 const MEDIA_PLAYER_PREV_RECT: (f64, f64, f64, f64) = (4.0, 4.3, 20.0, 20.0);
 const MEDIA_PLAYER_NEXT_RECT: (f64, f64, f64, f64) = (190.0, 4.3, 20.0, 20.0);
+// Tab buttons in the header strip, between the selector arrows and the volume readout; offered only for a browser tab
+// of MPRIS-PRIME: "sleep" (the browser discards the tab) and the X (closes the tab in the browser).
+const MEDIA_SLEEP_RECT: (f64, f64, f64, f64) = (212.0, 4.3, 16.0, 20.0);
+const MEDIA_FORGET_RECT: (f64, f64, f64, f64) = (230.0, 4.3, 16.0, 20.0);
+// The presence dot, just after the player's name (which is fitted into 150 px from x = 28).
+const MEDIA_PRESENCE_POS: (f64, f64) = (184.0, 14.3);
 
 #[derive(Clone)]
 struct Assets {
@@ -1486,6 +1494,22 @@ struct Hud {
     /// MPRIS client shared by every monitor's media widget. None without a session bus.
     media: Option<Rc<media::Media>>,
     audio: Rc<audio::Audio>,
+    /// The media widget's pop-up (popup.rs): state shared with each media window's key handler.
+    popup: Rc<RefCell<popup::Popup>>,
+    /// The ~60 Hz timer that runs while a pop-up is on screen; None when idle.
+    popup_timer: RefCell<Option<glib::SourceId>>,
+    /// Redraws the media panel while its tab is loading, so the orbiting circle moves (see `update_spinner`).
+    spinner_timer: RefCell<Option<glib::SourceId>>,
+    /// (over the windows, up and taking input) as last sent to the media windows, so a layer or
+    /// keyboard-mode request is only made when it changes.
+    popup_applied: Cell<(bool, bool)>,
+    /// The live D-Bus subscription to KDE's media-key presses (dropping it cancels it, so it is kept here).
+    media_key_subs: RefCell<Vec<gio::SignalSubscription>>,
+    /// The session bus, for registering the arrow keys while the pop-up is up (mediakeys.rs). None without one.
+    shortcut_bus: Option<gio::DBusConnection>,
+    /// Tells a pause from a resume after a media key (popup.rs), and the clock it reads.
+    pause_watch: RefCell<popup::PauseWatch>,
+    epoch: Instant,
     /// Holds the application open. GtkApplication quits when its last window is closed,
     /// and sync_monitors can momentarily leave it with none (every monitor unplugged);
     /// the hold keeps the use-count above zero until this struct is dropped.
@@ -1503,7 +1527,7 @@ fn build_ui(app: &Application) {
         let media_weak = weak.clone();
         let media = media::Media::start(move || {
             if let Some(hud) = media_weak.upgrade() {
-                hud.redraw_media();
+                hud.media_changed();
             }
         });
         let audio_weak = weak.clone();
@@ -1519,9 +1543,33 @@ fn build_ui(app: &Application) {
             sets: RefCell::new(Vec::new()),
             media,
             audio,
+            popup: Rc::new(RefCell::new(popup::Popup::new())),
+            popup_timer: RefCell::new(None),
+            spinner_timer: RefCell::new(None),
+            popup_applied: Cell::new((false, false)),
+            media_key_subs: RefCell::new(Vec::new()),
+            shortcut_bus: gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok(),
+            pause_watch: RefCell::new(popup::PauseWatch::new()),
+            epoch: Instant::now(),
             _hold: app.hold(),
         }
     });
+
+    // Test actions for the media widget's pop-up, one per animation, so they can be compared:
+    //   gapplication action io.github.terminus_star.MassEffectHud popup-sddm     the login theme's menu slide
+    //   gapplication action io.github.terminus_star.MassEffectHud popup-kde      KDE's notification slide
+    for (name, style) in [("popup-sddm", popup::Style::Sddm), ("popup-kde", popup::Style::Kde)] {
+        let action = gio::SimpleAction::new(name, None);
+        let weak = Rc::downgrade(&hud);
+        action.connect_activate(move |_action, _param| {
+            if let Some(hud) = weak.upgrade() {
+                hud.popup_start(style);
+            }
+        });
+        app.add_action(&action);
+    }
+    watch_media_keys(&hud);
+    setup_global_keys(&hud);
 
     // Stop the long-lived `pactl subscribe` child when the application quits.
     let audio_on_exit = Rc::clone(&hud.audio);
@@ -1556,7 +1604,236 @@ fn build_ui(app: &Application) {
     });
 }
 
+/// Pops the media widget up when the Pause or Play/Pause media key is pressed. KDE's global-shortcut service
+/// (`org.kde.kglobalaccel`) announces every media-key press as a broadcast signal on the session bus,
+/// `globalShortcutPressed(component, shortcut, timestamp)` from `/component/mediacontrol`; any program may listen
+/// (checked here with `busctl monitor`: four presses of Play/Pause arrived as ("mediacontrol", "playpausemedia", 0)).
+/// The timestamp is always 0, so it is ignored. KDE-only: on another desktop nothing sends this signal and the
+/// subscription simply never fires; the `popup-*` actions still work.
+fn watch_media_keys(hud: &Rc<Hud>) {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        eprintln!("warning: no session bus, so the media keys will not pop the media widget up");
+        return;
+    };
+    let weak = Rc::downgrade(hud);
+    let subscription = bus.subscribe_to_signal(
+        Some("org.kde.kglobalaccel"),
+        Some("org.kde.kglobalaccel.Component"),
+        Some("globalShortcutPressed"),
+        Some("/component/mediacontrol"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((component, shortcut, _timestamp)) = signal.parameters.get::<(String, String, i64)>() else {
+                return;
+            };
+            if !popup::is_pause_shortcut(&component, &shortcut) {
+                return;
+            }
+            if let Some(hud) = weak.upgrade() {
+                hud.popup_media_key();
+            }
+        },
+    );
+    hud.media_key_subs.borrow_mut().push(subscription);
+}
+
+/// The HUD's global keys (mediakeys.rs), set up once at start:
+/// * it always LISTENS for presses (this changes nothing in KDE) and handles them: the arrow keys while the pop-up is
+///   up (`Hud::popup_arrow`) and, after the opt-in, the Play/Pause and Pause media keys (`Hud::own_media_key`);
+/// * it releases the two arrow keys, in case an earlier HUD crashed while the pop-up was up and left them grabbed
+///   (KDE does not notice a program that dies);
+/// * only with the opt-in marker (`scripts/media-keys-to-hud.sh enable`, which frees KDE's own binding) does it
+///   register the Play/Pause and Pause keys. Without the marker KDE keeps those keys;
+/// * on a clean exit it releases everything it holds.
+fn setup_global_keys(hud: &Rc<Hud>) {
+    let Some(bus) = hud.shortcut_bus.clone() else {
+        eprintln!("warning: no session bus, so the HUD has no global keys (no arrow keys in the pop-up)");
+        return;
+    };
+    let weak = Rc::downgrade(hud);
+    let subscription = mediakeys::listen(&bus, move |event| {
+        let Some(hud) = weak.upgrade() else { return };
+        match event {
+            mediakeys::Event::Media(key) => hud.own_media_key(key),
+            mediakeys::Event::Arrow(step) => hud.popup_arrow(step),
+        }
+    });
+    hud.media_key_subs.borrow_mut().push(subscription);
+    mediakeys::arrows_off(&bus);
+    if mediakeys::enabled() {
+        if let Err(e) = mediakeys::register_media_keys(&bus) {
+            eprintln!("warning: could not register the media keys with KDE: {e}");
+        }
+    }
+    hud.app.connect_shutdown(move |_| mediakeys::release(&bus));
+}
+
 impl Hud {
+    /// An arrow key (a global shortcut held only while the pop-up is up): Left / Right switch the media target,
+    /// the same as the header arrows, and restart the pop-up's hold.
+    fn popup_arrow(self: &Rc<Self>, step: i32) {
+        let step = self.popup.borrow_mut().arrow(step);
+        if let Some(step) = step {
+            self.media.iter().for_each(|m| m.cycle_player(step));
+        }
+    }
+
+    /// One of the two keys the HUD owns was pressed: act on the shown target or on what plays (mediakeys::decide),
+    /// and pop the widget up after a pause.
+    fn own_media_key(self: &Rc<Self>, key: mediakeys::Key) {
+        let Some(media) = self.media.as_ref() else { return };
+        let Some(state) = media.key_state() else { return };
+        let action = mediakeys::decide(key, state);
+        match action {
+            mediakeys::Action::PauseSelected => media.pause_selected(),
+            mediakeys::Action::PausePlaying => media.pause_playing(),
+            mediakeys::Action::PlaySelected => media.play_selected(),
+            // nothing is selected: toggle the last available entry (the widget pops up below either way)
+            mediakeys::Action::ToggleLast => {
+                media.toggle_last();
+            }
+            mediakeys::Action::ShowOnly | mediakeys::Action::Nothing => {}
+        }
+        // A pause arms the detector (the widget opens when the playing count really drops); a press that can do
+        // nothing opens it at once; a Play that turns out dead opens it from `media_changed` (take_dead_press).
+        if action.expects_pause() {
+            self.popup_media_key();
+        }
+        if action.pops_up_now() {
+            self.popup_start(popup::Style::Sddm);
+        }
+    }
+
+    /// Something about the players changed: redraw the widget, and tell the pause detector how many playbacks
+    /// are playing now. If that is the pause the last media key caused, pop the widget up.
+    fn media_changed(self: &Rc<Self>) {
+        self.redraw_media();
+        self.update_spinner();
+        // A Play did not start anything (and may have fallen back to another playback): show the widget
+        if self.media.as_ref().is_some_and(|m| m.take_dead_press()) {
+            self.popup_start(popup::Style::Sddm);
+        }
+        // A tab is being woken for a Play: the widget comes up at once and stays up (`update_spinner` keeps it up)
+        if self.media.as_ref().is_some_and(|m| m.is_waking()) {
+            self.popup_start(popup::Style::Sddm);
+        }
+        let Some(playing) = self.media.as_ref().and_then(|m| m.playing_playbacks()) else { return };
+        let now = self.epoch.elapsed().as_secs_f64();
+        if self.pause_watch.borrow_mut().playing_changed(now, playing) {
+            self.popup_start(popup::Style::Sddm);
+        }
+    }
+
+    /// The Pause / Play-Pause media key was pressed. The key signal does not say which way playback went, so
+    /// this only ARMS the pause detector (popup.rs, `PauseWatch`): the pop-up (the login theme's slide, the one
+    /// chosen by eye) starts when a playback really goes from playing to not playing right after, and not for a
+    /// resume. With no player at all there is nothing to show, so it is not armed.
+    fn popup_media_key(self: &Rc<Self>) {
+        if !self.media.as_ref().is_some_and(|m| m.state().current_view().is_some()) {
+            return;
+        }
+        let now = self.epoch.elapsed().as_secs_f64();
+        if self.pause_watch.borrow_mut().key_pressed(now) {
+            self.popup_start(popup::Style::Sddm); // the pause was already seen a moment before the key signal
+        }
+    }
+
+    /// Starts the media widget's pop-up in `style`: it comes in over the windows with the keyboard, holds a
+    /// second after the last key, slides out and slides in again under the windows (popup.rs). While one is
+    /// already up, this only keeps it up longer.
+    fn popup_start(self: &Rc<Self>, style: popup::Style) {
+        if self.sets.borrow().is_empty() {
+            return;
+        }
+        // the speed and the hold come from ~/.config/mass-effect-hud/popup.conf, read afresh each time
+        self.popup.borrow_mut().start(style, MEDIA_PANEL_W as f64, popup::Tuning::load());
+        // show the first frame (off to the right, invisible, over the windows) before the timer's first tick
+        let frame = self.popup.borrow().frame();
+        self.popup_apply(frame);
+        if self.popup_timer.borrow().is_some() {
+            return; // the timer is already running
+        }
+        let weak = Rc::downgrade(self);
+        let last = Cell::new(Instant::now());
+        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(hud) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let now = Instant::now();
+            let dt = now.duration_since(last.replace(now)).as_secs_f64();
+            hud.popup_step(dt)
+        });
+        *self.popup_timer.borrow_mut() = Some(id);
+    }
+
+    /// One timer tick: advance the pop-up and show its frame. Stops the timer when it is back at rest.
+    fn popup_step(&self, dt: f64) -> glib::ControlFlow {
+        let frame = self.popup.borrow_mut().tick(dt);
+        self.popup_apply(frame);
+        if self.popup.borrow().is_active() {
+            glib::ControlFlow::Continue
+        } else {
+            *self.popup_timer.borrow_mut() = None; // the source ends itself by returning Break
+            glib::ControlFlow::Break
+        }
+    }
+
+    /// Puts one pop-up frame on the media windows: how far right of its place (a negative right margin), how
+    /// opaque, and over or under the windows (layer). The window never takes the keyboard focus, so it stays with
+    /// the page you are in; instead, when the pop-up starts taking input the arrow keys are taken as global
+    /// shortcuts (mediakeys::arrows_on) and when it stops they are given back (arrows_off).
+    fn popup_apply(&self, frame: popup::Frame) {
+        let Ok(sets) = self.sets.try_borrow() else { return };
+        let (was_overlay, was_up) = self.popup_applied.get();
+        for set in sets.iter() {
+            let Some(window) = set.media_area.root().and_then(|r| r.downcast::<ApplicationWindow>().ok()) else {
+                continue;
+            };
+            window.set_margin(Edge::Right, -(frame.offset.round() as i32));
+            window.set_opacity(frame.alpha);
+            if frame.overlay != was_overlay {
+                window.set_layer(if frame.overlay { Layer::Overlay } else { Layer::Bottom });
+            }
+        }
+        if let Some(bus) = &self.shortcut_bus {
+            if frame.up && !was_up {
+                mediakeys::arrows_on(bus);
+            } else if !frame.up && was_up {
+                mediakeys::arrows_off(bus);
+            }
+        }
+        self.popup_applied.set((frame.overlay, frame.up));
+    }
+
+    /// Starts the redraw timer while the selected tab is loading, being woken or not responding, or a Play is waiting
+    /// for a tab to wake (the orbiting circle needs a frame every ~60 ms, and each tick keeps the pop-up up); the timer
+    /// ends itself as soon as that is over, so an idle HUD draws nothing extra.
+    fn update_spinner(self: &Rc<Self>) {
+        let busy = |hud: &Hud| {
+            hud.media.as_ref().is_some_and(|m| {
+                m.is_waking() || m.state().current_view().is_some_and(|v| media::phase_is_busy(&v.phase))
+            })
+        };
+        if self.spinner_timer.borrow().is_some() || !busy(self) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local(Duration::from_millis(60), move || {
+            let Some(hud) = weak.upgrade() else { return glib::ControlFlow::Break };
+            hud.redraw_media();
+            // While a tab is being woken for a Play, every tick counts as input: the widget stays up for the whole wake
+            if hud.media.as_ref().is_some_and(|m| m.is_waking()) {
+                hud.popup.borrow_mut().input();
+            }
+            if busy(&hud) {
+                glib::ControlFlow::Continue
+            } else {
+                *hud.spinner_timer.borrow_mut() = None; // the source ends itself by returning Break
+                glib::ControlFlow::Break
+            }
+        });
+        *self.spinner_timer.borrow_mut() = Some(id);
+    }
+
     fn redraw_media(&self) {
         // try_borrow: sync_monitors holds `sets` mutably while it builds windows, and a
         // brand-new widget draws itself anyway, so skipping that moment loses nothing.
@@ -1641,6 +1918,7 @@ fn build_set(hud: &Hud, monitor: Option<&gdk::Monitor>) -> MonitorSet {
         Rc::clone(assets),
         hud.media.clone(),
         Rc::clone(&hud.audio),
+        Rc::clone(&hud.popup),
     );
     MonitorSet { monitor: monitor.cloned(), areas, media_area }
 }
@@ -1904,6 +2182,9 @@ enum MediaHit {
     PlayerNext,
     /// The album cover: raises the player's window.
     Cover,
+    /// Header buttons for a browser tab: put it to sleep, remove it from the list.
+    Sleep,
+    Forget,
 }
 
 /// Pointer state of one media window: what is under the pointer and what is held down.
@@ -1912,10 +2193,27 @@ enum MediaHit {
 struct MediaUi {
     hover: Option<MediaHit>,
     pressed: Option<MediaHit>,
+    /// Where the pointer is over the media window (the tooltip above the progress bar follows its x while hovering).
+    pointer: Option<(f64, f64)>,
+    /// Set while the progress bar is being dragged: the fraction (0..=1) of the track the pointer is at. The bar, the
+    /// clock and the bubble show it; the seek itself happens once, when the button is released.
+    scrub: Option<f64>,
 }
 
 fn in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+/// The fraction (0..=1) of the progress bar that x (in widget pixels) is at; clamped, so a drag that leaves the bar
+/// sideways still means "the very start" or "the very end".
+fn seek_fraction_at(x: f64) -> f64 {
+    ((x - MEDIA_SEEK_RECT.0) / MEDIA_SEEK_RECT.2).clamp(0.0, 1.0)
+}
+
+/// The text of the bubble above the progress bar: the time the pointer is at and the track's length.
+fn scrub_label(fraction: f64, length_us: i64) -> String {
+    let at = (fraction.clamp(0.0, 1.0) * length_us as f64) as i64;
+    format!("{} / {}", media::format_clock(at), media::format_clock(length_us))
 }
 
 fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
@@ -1931,6 +2229,8 @@ fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
         (MEDIA_VOLUME_RECT, MediaHit::Mute),
         (MEDIA_PLAYER_PREV_RECT, MediaHit::PlayerPrev),
         (MEDIA_PLAYER_NEXT_RECT, MediaHit::PlayerNext),
+        (MEDIA_SLEEP_RECT, MediaHit::Sleep),
+        (MEDIA_FORGET_RECT, MediaHit::Forget),
         (MEDIA_COVER_RECT, MediaHit::Cover),
     ]
     .into_iter()
@@ -1944,6 +2244,7 @@ fn create_media_window(
     assets: Rc<Assets>,
     media: Option<Rc<media::Media>>,
     audio: Rc<audio::Audio>,
+    popup: Rc<RefCell<popup::Popup>>,
 ) -> DrawingArea {
     let window = ApplicationWindow::builder()
         .application(app)
@@ -1957,7 +2258,15 @@ fn create_media_window(
     window.add_css_class("mass-effect-hud");
     window.init_layer_shell();
     window.set_monitor(monitor);
-    window.set_namespace(Some("mass-effect-hud-media"));
+    // KWin reads this string ONCE, when the window is created, and turns it into the window's TYPE
+    // (KWin's layershellv1window.cpp, scopeToType()): "notification" makes it a notification window, "dock"
+    // a dock, anything else (like the other HUD windows' names) a normal window. A normal window gets KWin's
+    // fade / scale / glide effects when it appears or goes away, which played over the media pop-up; those
+    // effects skip notification windows (they only take normal windows and dialogs). So the pop-up widget is
+    // named "notification". Side effect to watch: KWin's own "Sliding notifications" effect now applies to this
+    // window too (an intro when it is first shown, and a spring on every position change, which includes
+    // popup.rs's per-frame margin slide). That was not tried before this change.
+    window.set_namespace(Some("notification"));
     window.set_layer(Layer::Bottom);
     window.set_keyboard_mode(KeyboardMode::None);
     // Top-right. Like the network panel (top-left) it sits below any top bar that has
@@ -1981,12 +2290,17 @@ fn create_media_window(
         motion.connect_motion(move |_ctl, x, y| {
             let hit = media_hit_at(x, y);
             let mut state = ui.get();
-            if state.hover != hit {
-                state.hover = hit;
-                ui.set(state);
-                if let Some(area) = area_weak.upgrade() {
+            state.pointer = Some((x, y));
+            let hover_changed = state.hover != hit;
+            state.hover = hit;
+            ui.set(state);
+            if let Some(area) = area_weak.upgrade() {
+                if hover_changed {
                     // A hand over the cover says it is a button.
                     area.set_cursor_from_name(if hit == Some(MediaHit::Cover) { Some("pointer") } else { None });
+                }
+                // over the progress bar the bubble follows the pointer, so every move redraws
+                if hover_changed || hit == Some(MediaHit::Seek) {
                     area.queue_draw();
                 }
             }
@@ -2010,7 +2324,10 @@ fn create_media_window(
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
         let (media, audio) = (media.clone(), Rc::clone(&audio));
+        let popup = Rc::clone(&popup);
         click.connect_pressed(move |_gesture, _n_press, x, y| {
+            // a click anywhere on the widget while it is popped up restarts its hold (popup.rs)
+            popup.borrow_mut().input();
             let Some(hit) = media_hit_at(x, y) else { return };
             let mut state = ui.get();
             state.pressed = Some(hit);
@@ -2025,12 +2342,12 @@ fn create_media_window(
                 MediaHit::Shuffle => media.iter().for_each(|m| m.toggle_shuffle()),
                 MediaHit::SeekBack => media.iter().for_each(|m| m.seek_by(-MEDIA_SEEK_STEP_US)),
                 MediaHit::SeekForward => media.iter().for_each(|m| m.seek_by(MEDIA_SEEK_STEP_US)),
-                MediaHit::Seek => {
-                    let fraction = (x - MEDIA_SEEK_RECT.0) / MEDIA_SEEK_RECT.2;
-                    media.iter().for_each(|m| m.seek_fraction(fraction));
-                }
+                // seeking is done by the drag gesture below (a click is a drag of zero length), once, on release
+                MediaHit::Seek => {}
                 MediaHit::Mute => audio.toggle_mute(),
                 MediaHit::Cover => media.iter().for_each(|m| m.raise_selected()),
+                MediaHit::Sleep => media.iter().for_each(|m| m.discard_selected()),
+                MediaHit::Forget => media.iter().for_each(|m| m.close_selected()),
             }
             if let Some(area) = area_weak.upgrade() {
                 area.queue_draw();
@@ -2050,6 +2367,63 @@ fn create_media_window(
     }
     area.add_controller(click);
 
+    // Dragging the progress bar: while the button is down the bar, the clock and a bubble above it show where the
+    // pointer is (`MediaUi::scrub`); the seek is sent once, on release (a plain click is a drag of zero length), so the
+    // player is not flooded with seeks. Dragging past the ends of the bar means the start or the end.
+    let drag = gtk::GestureDrag::new();
+    let drag_start_x = Rc::new(Cell::new(0.0f64));
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let (media, popup, start_x) = (media.clone(), Rc::clone(&popup), Rc::clone(&drag_start_x));
+        drag.connect_drag_begin(move |_g, x, y| {
+            let can_seek = media.as_ref().is_some_and(|m| m.state().current_view().is_some_and(|v| v.can_seek && v.length_us > 0));
+            if media_hit_at(x, y) != Some(MediaHit::Seek) || !can_seek {
+                return;
+            }
+            popup.borrow_mut().input();
+            start_x.set(x);
+            let mut state = ui.get();
+            state.scrub = Some(seek_fraction_at(x));
+            ui.set(state);
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let (popup, start_x) = (Rc::clone(&popup), Rc::clone(&drag_start_x));
+        drag.connect_drag_update(move |_g, dx, _dy| {
+            let mut state = ui.get();
+            if state.scrub.is_none() {
+                return;
+            }
+            popup.borrow_mut().input(); // a drag is input: the pop-up stays up while it goes on
+            state.scrub = Some(seek_fraction_at(start_x.get() + dx));
+            ui.set(state);
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    {
+        let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let (media, start_x) = (media.clone(), Rc::clone(&drag_start_x));
+        drag.connect_drag_end(move |_g, dx, _dy| {
+            let mut state = ui.get();
+            if state.scrub.take().is_none() {
+                return;
+            }
+            ui.set(state);
+            let fraction = seek_fraction_at(start_x.get() + dx);
+            media.iter().for_each(|m| m.seek_fraction(fraction));
+            if let Some(area) = area_weak.upgrade() {
+                area.queue_draw();
+            }
+        });
+    }
+    area.add_controller(drag);
+
     // Scrolling anywhere over the widget changes the volume: up = louder, one 5% step per
     // wheel notch (a notch reports dy = -1 for up). Touchpads send many small fractional
     // deltas instead, so they are summed and a step fires only each time the total
@@ -2057,8 +2431,11 @@ fn create_media_window(
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     {
         let audio = Rc::clone(&audio);
+        let popup = Rc::clone(&popup);
         let accumulated = Cell::new(0.0_f64);
         scroll.connect_scroll(move |_ctl, _dx, dy| {
+            // scrolling for the volume is input: it restarts the pop-up's hold (popup.rs)
+            popup.borrow_mut().input();
             accumulated.set(accumulated.get() + dy);
             while accumulated.get() <= -1.0 {
                 audio.volume_up();
@@ -2073,6 +2450,8 @@ fn create_media_window(
     }
     area.add_controller(scroll);
 
+    // (This window never has keyboard focus: the pop-up's arrow keys arrive as global shortcuts, see
+    // `setup_global_keys` and `Hud::popup_arrow`; scroll and click above reach it through the pointer.)
     area.set_draw_func(move |_area, cr, _width, _height| {
         draw_media_panel(cr, &assets, media.as_deref(), &audio, ui.get());
     });
@@ -2104,6 +2483,12 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
         draw_selector_arrow(cr, MEDIA_PLAYER_PREV_RECT, true, ui.hover == Some(MediaHit::PlayerPrev));
         draw_selector_arrow(cr, MEDIA_PLAYER_NEXT_RECT, false, ui.hover == Some(MediaHit::PlayerNext));
     }
+    // A browser tab of MPRIS-PRIME reports its state (empty phase = not one): the presence dot, and the two tab buttons.
+    if let Some(p) = player.filter(|p| !p.phase.is_empty()) {
+        draw_presence(cr, MEDIA_PRESENCE_POS, &p.phase);
+        draw_tab_button(cr, MEDIA_SLEEP_RECT, TabIcon::Sleep, ui.hover == Some(MediaHit::Sleep));
+        draw_tab_button(cr, MEDIA_FORGET_RECT, TabIcon::Remove, ui.hover == Some(MediaHit::Forget));
+    }
 
     // Track text.
     match player {
@@ -2113,7 +2498,11 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
             let album = fit_label(cr, "Album: ", &p.album, "", font, MEDIA_TEXT_PX, 210.0);
             draw_text(cr, &format!("Title: {title}"), 5.0, 33.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
             draw_text(cr, &format!("Artist: {artist}"), 5.0, 49.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
-            draw_text(cr, &format!("Album: {album}"), 5.0, 65.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+            match media::phase_label(&p.phase) {
+                // the browser reports downtime (loading, asleep, waking, not responding): say so, in amber, in place of the album line
+                Some(label) => draw_text(cr, label, 5.0, 65.0, MEDIA_TEXT_PX, Align::Left, font, MEDIA_ICON_AMBER, 1.0),
+                None => draw_text(cr, &format!("Album: {album}"), 5.0, 65.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0),
+            }
         }
         None => {
             draw_text(cr, "No player running", 5.0, 33.0, MEDIA_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
@@ -2182,7 +2571,8 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
     draw_scaled_pixbuf(cr, &assets.media_bar[2], track_x0, y, track_x1 - track_x0, h);
     draw_scaled_pixbuf(cr, &assets.media_bar[3], track_x1, y, MEDIA_PILL_X1 - rim - track_x1, h);
     draw_scaled_pixbuf(cr, &assets.media_bar[4], MEDIA_PILL_X1 - rim, y, rim, h);
-    let progress = player.and_then(|p| p.progress).unwrap_or(0.0);
+    // While the bar is dragged it shows the drag position, not the playback position.
+    let progress = ui.scrub.or(player.and_then(|p| p.progress)).unwrap_or(0.0);
     let _ = cr.save();
     set_source(cr, COLOR_FONT, 150.0 / 255.0);
     cr.rectangle(MEDIA_SEEK_RECT.0, 86.0, MEDIA_SEEK_RECT.2 * progress, 10.0);
@@ -2192,6 +2582,7 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
     draw_media_sprite(cr, &assets.media_seek_back, MEDIA_SEEK_BACK_RECT, MediaHit::SeekBack, ui, can_seek, false);
     draw_media_sprite(cr, &assets.media_seek_fwd, MEDIA_SEEK_FWD_RECT, MediaHit::SeekForward, ui, can_seek, false);
     let clock = match player {
+        Some(p) if p.length_us > 0 && ui.scrub.is_some() => scrub_label(ui.scrub.unwrap_or(0.0), p.length_us),
         Some(p) if p.length_us > 0 => format!("{} / {}", media::format_clock(p.position_us), media::format_clock(p.length_us)),
         Some(p) => format!("{} / --:--", media::format_clock(p.position_us)),
         None => "--:-- / --:--".to_string(),
@@ -2217,6 +2608,19 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
     draw_text(cr, "Prev", 80.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Right, font, COLOR_FONT, dim(can_prev));
     draw_text(cr, play_label, 120.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Center, font, COLOR_FONT, dim(player.is_some()));
     draw_text(cr, "Next", 160.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Left, font, COLOR_FONT, dim(can_next));
+
+    // The bubble above the progress bar: the time at the pointer while hovering the bar, or at the drag position while
+    // the button is down. Only for a track whose length is known and that can be sought.
+    if let Some(p) = player.filter(|p| p.can_seek && p.length_us > 0) {
+        let at = match (ui.scrub, ui.hover, ui.pointer) {
+            (Some(fraction), _, _) => Some((fraction, MEDIA_SEEK_RECT.0 + fraction * MEDIA_SEEK_RECT.2)),
+            (None, Some(MediaHit::Seek), Some((x, _))) => Some((seek_fraction_at(x), x)),
+            _ => None,
+        };
+        if let Some((fraction, x)) = at {
+            draw_scrub_bubble(cr, x, &scrub_label(fraction, p.length_us), font);
+        }
+    }
 }
 
 /// Draws frame 0 (normal), 1 (hover) or 2 (pressed) of a button's sprite sheet, or a dimmed
@@ -2316,6 +2720,34 @@ fn draw_shuffle_button(cr: &Context, rect: (f64, f64, f64, f64), state: Option<b
     }
 }
 
+/// A small label above the progress bar, centred on `x` (kept inside the panel), with a dark body, a thin outline and a
+/// little notch pointing down at the pointer.
+fn draw_scrub_bubble(cr: &Context, x: f64, label: &str, font: &str) {
+    let width = measure_text_width(cr, label, font, MEDIA_SMALL_TEXT_PX) + 10.0;
+    let height = 14.0;
+    let left = (x - width / 2.0).clamp(2.0, MEDIA_PANEL_W as f64 - width - 2.0);
+    let top = MEDIA_SEEK_RECT.1 - height - 7.0;
+    let _ = cr.save();
+    cr.new_path();
+    cr.rectangle(left, top, width, height);
+    set_source(cr, Rgb(10, 21, 36), 0.96);
+    let _ = cr.fill_preserve();
+    set_source(cr, MEDIA_ICON_AMBER, 0.9);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    // the notch, pointing down at x (inside the bubble's width)
+    let nx = x.clamp(left + 4.0, left + width - 4.0);
+    cr.new_path();
+    cr.move_to(nx - 3.0, top + height);
+    cr.line_to(nx + 3.0, top + height);
+    cr.line_to(nx, top + height + 4.0);
+    cr.close_path();
+    set_source(cr, MEDIA_ICON_AMBER, 0.9);
+    let _ = cr.fill();
+    let _ = cr.restore();
+    draw_text(cr, label, left + width / 2.0, top + 2.5, MEDIA_SMALL_TEXT_PX, Align::Center, font, COLOR_FONT, 1.0);
+}
+
 /// A small filled triangle centred in `rect`, pointing left or right.
 fn draw_selector_arrow(cr: &Context, rect: (f64, f64, f64, f64), points_left: bool, hovered: bool) {
     let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
@@ -2327,6 +2759,79 @@ fn draw_selector_arrow(cr: &Context, rect: (f64, f64, f64, f64), points_left: bo
     cr.line_to(cx - dir * 3.0, cy + 5.0);
     cr.close_path();
     let _ = cr.fill();
+    let _ = cr.restore();
+}
+
+/// The presence dot beside the player's name: bright = the tab is awake, a hollow dim ring = asleep (discarded), and
+/// an amber dot with a small circle orbiting it while the tab loads, is being woken or does not respond.
+fn draw_presence(cr: &Context, (cx, cy): (f64, f64), phase: &str) {
+    let _ = cr.save();
+    cr.new_path(); // an arc continues from the current point: start clean so no line is drawn to it
+    if media::phase_is_busy(phase) {
+        set_source(cr, MEDIA_ICON_AMBER, 1.0);
+        cr.arc(cx, cy, 2.5, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+        // The orbiting circle: 1.3 turns a second, with a fading tail of two more dots behind it.
+        let turns = (glib::monotonic_time() as f64 / 1_000_000.0) * 1.3;
+        let angle = turns * std::f64::consts::TAU;
+        for k in 0..3 {
+            let a = angle - k as f64 * 0.55;
+            set_source(cr, MEDIA_ICON_AMBER, 1.0 - k as f64 * 0.32);
+            cr.new_path();
+            cr.arc(cx + 7.0 * a.cos(), cy + 7.0 * a.sin(), 1.6 - k as f64 * 0.35, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        }
+    } else if phase == "asleep" {
+        set_source(cr, COLOR_BAR, 0.6);
+        cr.set_line_width(1.0);
+        cr.arc(cx, cy, 2.6, 0.0, std::f64::consts::TAU);
+        let _ = cr.stroke();
+    } else {
+        set_source(cr, COLOR_FONT, 1.0);
+        cr.arc(cx, cy, 2.8, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+}
+
+#[derive(Clone, Copy)]
+enum TabIcon {
+    /// "z z": put the tab to sleep
+    Sleep,
+    /// a cross: remove the tab from the list
+    Remove,
+}
+
+/// A small line icon centred in `rect`, dim until the pointer is over it, then amber like the other clickable cues.
+fn draw_tab_button(cr: &Context, rect: (f64, f64, f64, f64), icon: TabIcon, hovered: bool) {
+    let (cx, cy) = (rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0);
+    let _ = cr.save();
+    if hovered {
+        set_source(cr, MEDIA_ICON_AMBER, 1.0);
+    } else {
+        set_source(cr, COLOR_BAR, 0.6);
+    }
+    cr.set_line_width(1.2);
+    match icon {
+        TabIcon::Sleep => {
+            // a big z and a small z above it to the right
+            cr.move_to(cx - 5.0, cy - 1.0);
+            cr.line_to(cx + 1.0, cy - 1.0);
+            cr.line_to(cx - 5.0, cy + 5.0);
+            cr.line_to(cx + 1.0, cy + 5.0);
+            cr.move_to(cx + 2.0, cy - 6.0);
+            cr.line_to(cx + 6.0, cy - 6.0);
+            cr.line_to(cx + 2.0, cy - 2.0);
+            cr.line_to(cx + 6.0, cy - 2.0);
+        }
+        TabIcon::Remove => {
+            cr.move_to(cx - 4.0, cy - 4.0);
+            cr.line_to(cx + 4.0, cy + 4.0);
+            cr.move_to(cx + 4.0, cy - 4.0);
+            cr.line_to(cx - 4.0, cy + 4.0);
+        }
+    }
+    let _ = cr.stroke();
     let _ = cr.restore();
 }
 
@@ -3004,12 +3509,28 @@ fn fit_label(cr: &Context, prefix: &str, label: &str, suffix: &str, font: &str, 
     format!("{truncated}…")
 }
 
+/// The characters the bundled Slider font (`/usr/local/share/fonts/s/SLIDER.ttf`) has glyphs for, as inclusive
+/// ranges: `fc-query --format='%{charset}' SLIDER.ttf` (checked 2026-11-12). Latin only, plus a few punctuation marks.
+const SLIDER_COVERAGE: &[(u32, u32)] = &[
+    (0x20, 0x7e), (0xa0, 0xff), (0x131, 0x131), (0x141, 0x142), (0x152, 0x153), (0x160, 0x161), (0x178, 0x178),
+    (0x17d, 0x17e), (0x192, 0x192), (0x2c6, 0x2c7), (0x2d8, 0x2d8), (0x2da, 0x2da), (0x2dc, 0x2dc),
+    (0x2013, 0x2014), (0x2018, 0x201a), (0x201c, 0x201e), (0x2020, 0x2022), (0x2026, 0x2026), (0x2030, 0x2030),
+    (0x2039, 0x203a), (0x2122, 0x2122), (0x2215, 0x2215), (0xf001, 0xf002),
+];
+
+fn slider_covers(c: char) -> bool {
+    SLIDER_COVERAGE.iter().any(|&(lo, hi)| (lo..=hi).contains(&(c as u32)))
+}
+
 /// Family to use for a character the bundled Slider font can't draw, or None to keep the
 /// caller's font. Cairo's toy font API picks ONE face per string and never falls back per
-/// glyph, so anything outside Slider's Latin coverage would show as empty "tofu" boxes.
-/// Classified by Unicode block rather than by querying real glyph coverage (that would
-/// need FreeType): only Arabic and CJK/Hangul are covered, both installed here as
-/// Noto Sans Arabic / Noto Sans CJK JP. Same approach as tab-indicator's font_for_char.
+/// glyph, so anything Slider has no glyph for would show as an empty "tofu" box.
+/// Arabic and CJK/Hangul get their Noto families (both installed here); EVERY other character Slider
+/// lacks (symbols such as the pencil in a title, currency and letterlike signs, music notes, Cyrillic, Greek, ...)
+/// gets DejaVu Sans, which covers them. This used to be a list of Unicode blocks and missed any block it did not
+/// name (a title with a pencil, a drachma sign and a telephone sign rendered as boxes); asking "can Slider draw it?"
+/// instead needs no list of what is missing. Same idea as tab-indicator's font_for_char (not changed here).
+/// Emoji are still boxes: DejaVu has few of them and the toy API cannot draw colour fonts.
 ///
 /// Not fixed: Arabic is right-to-left and contextually shaped, which needs Pango/HarfBuzz;
 /// it gets the right glyph shapes but in logical (left-to-right) order, unjoined.
@@ -3018,12 +3539,15 @@ fn fallback_font_for(c: char) -> Option<&'static str> {
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
             Some("Noto Sans Arabic")
         }
-        0x3000..=0x303F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+        0x2E80..=0x2FDF | 0x3000..=0x303F | 0x3040..=0x30FF | 0x3100..=0x312F | 0x3200..=0x33FF
+        | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
         // Fullwidth/halfwidth forms (e.g. fullwidth digits and brackets in Japanese titles).
         | 0xFF00..=0xFFEF => {
             Some("Noto Sans CJK JP")
         }
-        _ => None,
+        // a newline or tab inside a title keeps the caller's font, as before
+        _ if c.is_control() || slider_covers(c) => None,
+        _ => Some("DejaVu Sans"),
     }
 }
 
@@ -3112,6 +3636,18 @@ fn draw_text(
 /// run its own top-aligned baseline would make a CJK run sit higher or lower than the
 /// Latin text beside it. Runs are laid end to end by their advance widths.
 #[allow(clippy::too_many_arguments)]
+/// The run whose ink decides where the line's baseline is: the first run in the BASE font that has something visible in
+/// it (a run of only spaces has no ink, so its offset is zero and the whole line would be drawn at the wrong height: a
+/// space between two fallback-font runs is exactly such a run). With none, the first run, or "H" in the base font.
+fn reference_run<'a>(runs: &[(&'a str, &'a str)], base: &'a str) -> (&'a str, &'a str) {
+    runs.iter()
+        .find(|(run, font)| *font == base && !run.trim().is_empty())
+        .or(runs.first())
+        .copied()
+        .filter(|(run, _)| !run.trim().is_empty())
+        .unwrap_or(("H", base))
+}
+
 fn draw_mixed_text(
     cr: &Context,
     runs: &[(&str, &str)],
@@ -3133,7 +3669,7 @@ fn draw_mixed_text(
     };
     let total: f64 = runs.iter().map(|(run, font)| advance(run, font)).sum();
 
-    let (ref_run, ref_font) = runs.iter().find(|(_, f)| *f == base).or(runs.first()).copied().unwrap_or(("", base));
+    let (ref_run, ref_font) = reference_run(runs, base);
     cr.select_font_face(ref_font, FontSlant::Normal, FontWeight::Normal);
     let ref_bearing = cr.text_extents(ref_run).map(|e| e.y_bearing()).unwrap_or(0.0);
     let baseline = y_top - ref_bearing;
@@ -3221,11 +3757,91 @@ mod preview {
             }
             let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
             pixbuf.savev(dir.join(format!("media-preview-{i}.png")), "png", &[]).unwrap();
+            // the same player mid-drag of the progress bar (40 %), to review the bubble
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).unwrap();
+            surface.set_device_scale(3.0, 3.0);
+            {
+                let cr = Context::new(&surface).unwrap();
+                cr.set_source_rgb(0.15, 0.15, 0.2);
+                let _ = cr.paint();
+                draw_media_panel(&cr, &assets, media.as_deref(), &audio, MediaUi { scrub: Some(0.4), ..MediaUi::default() });
+            }
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
+            pixbuf.savev(dir.join(format!("media-preview-{i}-scrub.png")), "png", &[]).unwrap();
             if let Some(m) = media.as_ref() {
                 m.cycle_player(1);
             }
         }
         audio.shutdown();
+    }
+
+    /// Draws titles that used to render as boxes (symbols, Cyrillic, CJK, plain Latin for contrast) with the HUD's own
+    /// text code to scratch/symbol-titles-preview.png at 6x scale. `cargo test render_symbol_titles -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_symbol_titles() {
+        load_bundled_font();
+        let scale = 6;
+        let (w, h) = (300, 70);
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w * scale, h * scale).unwrap();
+        surface.set_device_scale(scale as f64, scale as f64);
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.04, 0.09, 0.16);
+            let _ = cr.paint();
+            let lines = [
+                "Dyako - \u{270E}M\u{20AF}\u{3395}.baby\u{2121}",
+                "\u{41F}\u{440}\u{438}\u{432}\u{435}\u{442} \u{3B1}\u{3B2}\u{3B3} \u{266A} \u{2605} Caf\u{E9}",
+                "Plain Latin Title (Remix) \u{2013} 2024 \u{2026}",
+                "Hi \u{30B5}\u{30D5}\u{30A1} ok \u{4E2D}\u{6587}",
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                draw_text(&cr, line, 5.0, 4.0 + i as f64 * 16.0, MEDIA_TEXT_PX, Align::Left, "Slider", COLOR_FONT, 1.0);
+            }
+        }
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, w * scale, h * scale).expect("surface to pixbuf");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        pixbuf.savev(dir.join("symbol-titles-preview.png"), "png", &[]).unwrap();
+    }
+
+    /// Draws the header's tab widgets (the presence dot in every phase, the orbiting circle at four moments of its
+    /// turn is not possible here, so one frame, and both buttons idle and hovered) to scratch/tab-header-preview.png at
+    /// 6x scale, on the panel's background. `cargo test render_tab_header -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_tab_header() {
+        load_bundled_font();
+        let assets = Assets::load();
+        let scale = 6;
+        let (w, h) = (MEDIA_PANEL_W, 60);
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w * scale, h * scale).unwrap();
+        surface.set_device_scale(scale as f64, scale as f64);
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.15, 0.15, 0.2);
+            let _ = cr.paint();
+            draw_scaled_pixbuf(&cr, &assets.media_bg, 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
+            // row 1: the header as it would look for a ready tab, then the phases of the dot on rows below
+            let font = "Slider";
+            for (row, (phase, hovered)) in [("ready", None), ("asleep", Some(MediaHit::Sleep)), ("loading", Some(MediaHit::Forget)), ("reviving", None)].into_iter().enumerate() {
+                let dy = row as f64 * 15.0;
+                let _ = cr.save();
+                cr.translate(0.0, dy - 2.0);
+                draw_selector_arrow(&cr, MEDIA_PLAYER_PREV_RECT, true, false);
+                draw_selector_arrow(&cr, MEDIA_PLAYER_NEXT_RECT, false, false);
+                draw_text(&cr, &format!("Youtube 2/5"), 28.0, 10.0, MEDIA_BUTTON_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+                draw_presence(&cr, MEDIA_PRESENCE_POS, phase);
+                draw_tab_button(&cr, MEDIA_SLEEP_RECT, TabIcon::Sleep, hovered == Some(MediaHit::Sleep));
+                draw_tab_button(&cr, MEDIA_FORGET_RECT, TabIcon::Remove, hovered == Some(MediaHit::Forget));
+                draw_text(&cr, phase, 252.0, 10.0, MEDIA_SMALL_TEXT_PX, Align::Left, font, COLOR_FONT, 1.0);
+                let _ = cr.restore();
+            }
+        }
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, w * scale, h * scale).expect("surface to pixbuf");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch");
+        fs::create_dir_all(&dir).unwrap();
+        pixbuf.savev(dir.join("tab-header-preview.png"), "png", &[]).unwrap();
     }
 
     /// Renders the CPU/RAM panel off-screen to scratch/cpu-preview.png from this machine's
@@ -3299,6 +3915,66 @@ mod font_tests {
     #[test]
     fn empty_text_has_no_runs() {
         assert!(font_runs("", "Slider").is_empty());
+    }
+
+    #[test]
+    fn dragging_the_progress_bar_maps_x_to_a_fraction_and_clamps_at_the_ends() {
+        let (x0, w) = (MEDIA_SEEK_RECT.0, MEDIA_SEEK_RECT.2);
+        assert_eq!(seek_fraction_at(x0), 0.0);
+        assert!((seek_fraction_at(x0 + w / 2.0) - 0.5).abs() < 1e-9);
+        assert_eq!(seek_fraction_at(x0 + w), 1.0);
+        assert_eq!(seek_fraction_at(x0 - 40.0), 0.0, "dragging left past the bar means the very start");
+        assert_eq!(seek_fraction_at(x0 + w + 80.0), 1.0, "and right past it the very end");
+    }
+
+    #[test]
+    fn the_bubble_shows_the_time_at_the_pointer_and_the_length() {
+        assert_eq!(scrub_label(0.0, 200_000_000), "0:00 / 3:20");
+        assert_eq!(scrub_label(0.5, 200_000_000), "1:40 / 3:20");
+        assert_eq!(scrub_label(1.0, 200_000_000), "3:20 / 3:20");
+        assert_eq!(scrub_label(0.25, 3_700_000_000), "15:25 / 1:01:40", "hours appear when the track is longer than one");
+        assert_eq!(scrub_label(7.0, 60_000_000), "1:00 / 1:00", "a fraction outside 0..=1 is clamped");
+    }
+
+    #[test]
+    fn symbols_slider_lacks_fall_back_to_dejavu_instead_of_boxes() {
+        // the real entry that rendered as boxes: a pencil, a drachma sign, a squared microliter and a telephone sign
+        assert_eq!(
+            font_runs("Dyako - \u{270E}M\u{20AF}\u{3395}.baby\u{2121}", "Slider"),
+            vec![
+                ("Dyako - ", "Slider"),
+                ("\u{270E}", "DejaVu Sans"),
+                ("M", "Slider"),
+                ("\u{20AF}", "DejaVu Sans"),
+                ("\u{3395}", "Noto Sans CJK JP"),
+                (".baby", "Slider"),
+                ("\u{2121}", "DejaVu Sans"),
+            ]
+        );
+        // other scripts and symbols that titles commonly carry
+        assert_eq!(font_runs("\u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}", "Slider").len(), 1, "Cyrillic is one DejaVu run");
+        assert_eq!(fallback_font_for('\u{43F}'), Some("DejaVu Sans"));
+        assert_eq!(fallback_font_for('\u{266A}'), Some("DejaVu Sans"), "a music note");
+    }
+
+    #[test]
+    fn a_line_is_placed_by_a_run_that_has_ink_not_by_a_space_between_fallback_runs() {
+        let runs = font_runs("\u{41F}\u{440}\u{438} \u{3B1}\u{3B2} \u{266A} Caf\u{E9}", "Slider");
+        // the first Slider run is the single space after the Cyrillic word: it must not be the reference
+        assert_eq!(runs[1], (" ", "Slider"));
+        assert_eq!(reference_run(&runs, "Slider").0.trim(), "Caf\u{E9}");
+        // nothing visible in the base font: use the first run, or "H" when that is blank too
+        assert_eq!(reference_run(&font_runs("\u{41F}\u{440}\u{438}", "Slider"), "Slider"), ("\u{41F}\u{440}\u{438}", "DejaVu Sans"));
+        assert_eq!(reference_run(&[(" ", "Slider")], "Slider"), ("H", "Slider"));
+    }
+
+    #[test]
+    fn everything_slider_can_draw_keeps_its_own_font() {
+        for c in "Caf\u{E9} - \u{2013} \u{201C}quoted\u{201D} \u{2026} \u{2122} \u{2019}s".chars() {
+            assert_eq!(fallback_font_for(c), None, "{c:?} is in Slider and must not be rerouted");
+        }
+        assert_eq!(fallback_font_for('\n'), None, "a control character keeps the caller's font");
+        assert_eq!(font_runs("Plain Title (Remix) 2024", "Slider"), vec![("Plain Title (Remix) 2024", "Slider")]);
     }
 }
 
