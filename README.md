@@ -40,7 +40,7 @@ cargo run --release
 
 The app is designed for Wayland compositors that support layer-shell. KDE Plasma Wayland should work. GNOME Wayland usually will not, because GNOME does not expose layer-shell to normal clients.
 
-Nothing in the HUD itself (`src/`) calls KDE/KWin/Plasma APIs, so other layer-shell compositors such as Hyprland should work in principle; this has only been run on KDE Plasma so far. The media widget needs `wpctl` and `pactl` (PipeWire/WirePlumber) for volume, and any MPRIS player for the media part. `tab-indicator/` (KWin script) and `theme/` (Kvantum/Plasma) are KDE-only.
+The HUD itself is compositor-agnostic (layer-shell, MPRIS, PipeWire) except for one thing: clicking the album cover raises the player's window, and the focusing step needs a per-compositor backend (`src/compositor.rs`: KDE through KWin's windows runner on D-Bus, Hyprland through its IPC socket; on any other desktop only the standard MPRIS `Raise` is sent). Everything else should work on other layer-shell compositors such as Hyprland in principle; this has only been run on KDE Plasma so far, and the Hyprland backend has unit tests but has not been run on a Hyprland session. The media widget needs `wpctl` and `pactl` (PipeWire/WirePlumber) for volume, and any MPRIS player for the media part. `tab-indicator/` (KWin script) and `theme/` (Kvantum/Plasma) are KDE-only.
 
 ## Current limitations
 

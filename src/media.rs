@@ -19,7 +19,9 @@ use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use crate::compositor::{self, WindowHint};
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 // playerctld is a proxy that re-exports whichever real player was active last; listing it
@@ -32,6 +34,10 @@ const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const BUS_NAME: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 const CALL_TIMEOUT_MS: i32 = 2000;
+/// How long after the MPRIS `Raise` calls the compositor is asked to focus the window: a
+/// browser needs a moment to switch tabs first, and the window title the compositor matches on
+/// changes with the tab.
+const RAISE_SETTLE_MS: u64 = 150;
 
 /// Side length, in pixels, cover art is decoded to. The panel shows it at half this size, so
 /// it stays sharp on a 2x display; it is stretched to a square like the original skin does.
@@ -90,6 +96,9 @@ pub struct Player {
     /// THIS as their sender, never the well-known name, so it is how signals find their player.
     owner: String,
     pub identity: String,
+    /// MPRIS `DesktopEntry` ("brave-browser"): the app's desktop-file id, which is usually also
+    /// its window's class / app id, so it is how the compositor backends find the window.
+    desktop_entry: String,
     pub status: Status,
     pub title: String,
     pub artist: String,
@@ -164,6 +173,7 @@ impl Player {
             bus_name,
             owner,
             identity,
+            desktop_entry: String::new(),
             status: Status::Stopped,
             title: String::new(),
             artist: String::new(),
@@ -346,6 +356,25 @@ fn undouble_title(title: &str) -> String {
         }
     }
     title.to_string()
+}
+
+/// A title reduced to what identifies the content, for comparing the entries of one playback:
+/// lower case, without the " - YouTube" tail a browser's own entry adds.
+fn title_key(title: &str) -> String {
+    let mut key = title.trim().to_lowercase();
+    for tail in [" - youtube music", " - youtube"] {
+        if let Some(stripped) = key.strip_suffix(tail) {
+            key = stripped.trim_end().to_string();
+        }
+    }
+    key
+}
+
+/// Whether two titles describe the same thing: equal once normalised, or one contained in the
+/// other ("Feather" in "Nujabes - Feather"). Empty or very short keys agree with nothing.
+fn titles_agree(a: &str, b: &str) -> bool {
+    let (a, b) = (title_key(a), title_key(b));
+    a.chars().count() >= 3 && b.chars().count() >= 3 && (a == b || a.contains(&b) || b.contains(&a))
 }
 
 /// Cover art from a local `file://` URL (what plasma-browser-integration provides). Anything
@@ -561,6 +590,13 @@ pub struct View {
     pub shuffle: Option<bool>,
 }
 
+/// See `MediaState::raise_plan`.
+pub struct RaisePlan {
+    /// Bus names that get the MPRIS `Raise` call.
+    pub mpris_targets: Vec<String>,
+    pub window: WindowHint,
+}
+
 #[derive(Default)]
 pub struct MediaState {
     /// Every running entry, sorted by bus name. One playback can appear as several entries
@@ -678,6 +714,70 @@ impl MediaState {
             shuffle: clock.iter().find(|p| p.supports_shuffle()).and_then(|p| p.shuffle),
             can_next: group.iter().any(|&i| self.players[i].can_next),
             can_previous: group.iter().any(|&i| self.players[i].can_previous),
+        })
+    }
+
+    /// The members that supply the TEXT and cover of the selected playback, in order of
+    /// preference (extension, bridge, native), without an entry that contradicts the rest.
+    ///
+    /// plasma-browser-integration can keep describing an earlier track (seen live: it still said
+    /// "Nujabes - Voice of Autumn" with that album's cover after YouTube had moved on to a 66
+    /// minute mix, while Brave's own entry and the mprisence bridge both said "Super Eurobeat Mix").
+    /// Position and length were right, so only the seek bar matched what was playing. An entry
+    /// is left out when no other entry's title agrees with it (`titles_agree`) while at least two
+    /// OTHER entries agree with each other: then it is the odd one out. With fewer entries there
+    /// is no majority and the normal preference order stands.
+    fn text_members(&self) -> Vec<&Player> {
+        let members = self.members_by(&[Kind::Pbi, Kind::Bridge, Kind::Native]);
+        // owned (bus name, title) pairs of the entries that have a title, so the check below does
+        // not borrow `members`, which is consumed at the end
+        let titled: Vec<(String, String)> =
+            members.iter().filter(|p| !p.title.is_empty()).map(|p| (p.bus_name.clone(), p.title.clone())).collect();
+        let odd_one_out = |p: &Player| -> bool {
+            let others: Vec<&str> = titled.iter().filter(|(name, _)| *name != p.bus_name).map(|(_, t)| t.as_str()).collect();
+            let unsupported = !p.title.is_empty() && others.iter().all(|o| !titles_agree(&p.title, o));
+            let others_agree = others.iter().enumerate().any(|(i, a)| others[i + 1..].iter().any(|b| titles_agree(a, b)));
+            others.len() >= 2 && unsupported && others_agree
+        };
+        members.into_iter().filter(|p| !odd_one_out(p)).collect()
+    }
+
+    /// What a click on the cover does for the selected playback: which entries get an MPRIS
+    /// `Raise` (tab-addressing entries first: the bridge's, then plasma-browser-integration's,
+    /// then the player's own), and what the compositor needs to find the window.
+    ///
+    /// The window is described by the app's own entry (PID of its bus connection, desktop id,
+    /// name); a playback made only of a bridge tab borrows those from the browser's own entry of
+    /// the same family, as `current_view` does for the name. A bridge entry's connection is the
+    /// bridge's helper process, never the browser, so its PID is not used.
+    pub fn raise_plan(&self) -> Option<RaisePlan> {
+        let members = self.members_by(&[Kind::Bridge, Kind::Pbi, Kind::Native]);
+        let first = members.first()?;
+        let app = members
+            .iter()
+            .find(|p| p.kind() == Kind::Native)
+            .or_else(|| members.iter().find(|p| p.kind() == Kind::Pbi))
+            .copied()
+            .or_else(|| {
+                let family = browser_family(first)?;
+                self.players.iter().find(|p| p.kind() == Kind::Native && browser_family(p) == Some(family))
+            });
+        let pid = app.and_then(|p| p.conn_pid).or_else(|| members.iter().find_map(|p| p.kde_pid));
+        let title = self
+            .text_members()
+            .iter()
+            .map(|p| p.title.as_str())
+            .find(|t| !t.is_empty())
+            .unwrap_or("")
+            .to_string();
+        Some(RaisePlan {
+            mpris_targets: members.iter().map(|p| p.bus_name.clone()).collect(),
+            window: WindowHint {
+                pid,
+                app_id: app.map(|p| p.desktop_entry.clone()).unwrap_or_default(),
+                identity: app.map(|p| p.identity.clone()).unwrap_or_else(|| first.identity.clone()),
+                title,
+            },
         })
     }
 
@@ -887,6 +987,36 @@ impl Media {
         );
     }
 
+    /// Brings the selected playback's app to the front, on the right tab when it is a browser.
+    ///
+    /// Two steps, because neither is enough alone. First MPRIS `Raise` on the playback's
+    /// entries: standard and the same on every desktop, it asks the player itself (a browser
+    /// extension switches to the tab there). Then, a moment later, the compositor is asked to
+    /// focus the window (see `compositor`): `Raise` alone often only flashes the taskbar entry
+    /// on Wayland, since an app cannot demand focus without an activation token. Does nothing
+    /// when no playback is selected.
+    pub fn raise_selected(self: &Rc<Self>) {
+        let Some(plan) = self.state.borrow().raise_plan() else { return };
+        for name in &plan.mpris_targets {
+            self.connection.call(
+                Some(name),
+                MPRIS_PATH,
+                ROOT_IFACE,
+                "Raise",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        }
+        let (connection, window) = (self.connection.clone(), plan.window);
+        glib::timeout_add_local_once(Duration::from_millis(RAISE_SETTLE_MS), move || {
+            compositor::focus(&connection, window);
+        });
+    }
+
     /// Selects the next (+1) or previous (-1) player, wrapping around.
     pub fn cycle_player(&self, delta: i32) {
         self.state.borrow_mut().cycle(delta);
@@ -1028,8 +1158,13 @@ impl Media {
                 .and_then(|v| v.get::<String>())
                 .unwrap_or_else(|| name.trim_start_matches(MPRIS_PREFIX).to_string());
 
+            let desktop_entry = get_prop(&this.connection, &name, ROOT_IFACE, "DesktopEntry")
+                .await
+                .and_then(|v| v.get::<String>())
+                .unwrap_or_default();
             let conn_pid = connection_pid(&this.connection, &owner).await;
             let mut player = Player::new(name.clone(), owner, identity);
+            player.desktop_entry = desktop_entry;
             player.conn_pid = conn_pid;
             player.apply(&props);
             {
@@ -1429,6 +1564,53 @@ mod tests {
         bridge.can_previous = false;
         bridge.title = "Feather (bridge)".into();
         vec![native, pbi, bridge]
+    }
+
+    #[test]
+    fn raising_a_browser_tab_asks_the_tab_entries_first_and_finds_the_window_by_the_browser() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        tab[0].desktop_entry = "brave-browser".into();
+        st.players = tab;
+        st.reselect();
+        let plan = st.raise_plan().unwrap();
+        assert_eq!(
+            plan.mpris_targets,
+            [
+                "org.mpris.MediaPlayer2.mprisence_web.youtube.p1",
+                "org.mpris.MediaPlayer2.plasma-browser-integration",
+                "org.mpris.MediaPlayer2.brave.instance1",
+            ],
+            "bridge (addresses the tab), then the extension, then the browser itself"
+        );
+        assert_eq!(plan.window.pid, Some(100), "the browser's own connection, not a helper's");
+        assert_eq!(plan.window.app_id, "brave-browser");
+        assert_eq!(plan.window.identity, "Brave");
+        assert_eq!(plan.window.title, "Feather", "the clean extension title, not the raw page title");
+    }
+
+    #[test]
+    fn a_second_tab_alone_borrows_the_window_details_of_the_browsers_own_entry() {
+        let mut st = MediaState::default();
+        let mut native = entry("org.mpris.MediaPlayer2.brave.instance1", ":1.1", 0, Status::Stopped);
+        native.conn_pid = Some(100);
+        native.desktop_entry = "brave-browser".into();
+        let mut tab = entry("org.mpris.MediaPlayer2.mprisence_web.youtube.pb", ":1.5", 240_000_000, Status::Playing);
+        tab.browser_tag = "chromium".into();
+        tab.conn_pid = Some(555); // the bridge's helper process: must not be used for the window
+        tab.title = "Other Song".into();
+        st.players = vec![native, tab];
+        st.reselect();
+        let plan = st.raise_plan().unwrap();
+        assert_eq!(plan.mpris_targets, ["org.mpris.MediaPlayer2.mprisence_web.youtube.pb"]);
+        assert_eq!(plan.window.pid, Some(100));
+        assert_eq!(plan.window.app_id, "brave-browser");
+        assert_eq!(plan.window.title, "Other Song");
+    }
+
+    #[test]
+    fn nothing_is_raised_without_a_selected_playback() {
+        assert!(MediaState::default().raise_plan().is_none());
     }
 
     #[test]

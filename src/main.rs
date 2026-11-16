@@ -1,4 +1,5 @@
 mod audio;
+mod compositor;
 mod media;
 
 use chrono::{Datelike, Local, Timelike};
@@ -123,6 +124,9 @@ const MEDIA_PILL_H: f64 = 18.0;
 const MEDIA_SEEK_RECT: (f64, f64, f64, f64) = (63.0, 84.0, 100.0, 14.0);
 // How far the << and >> buttons jump, in microseconds.
 const MEDIA_SEEK_STEP_US: i64 = 10_000_000;
+// The album cover, frame included; clicking it brings the player's window to the front (on the
+// playing tab for a browser).
+const MEDIA_COVER_RECT: (f64, f64, f64, f64) = (218.0, 48.0, 74.0, 74.0);
 // The volume readout at the top right, where the line widens; clicking it toggles mute.
 const MEDIA_VOLUME_RECT: (f64, f64, f64, f64) = (248.0, 0.0, 52.0, 16.0);
 // Colours of the drawn loop/shuffle icons, taken from the blue and amber of the chevron art.
@@ -1680,6 +1684,8 @@ enum MediaHit {
     Mute,
     PlayerPrev,
     PlayerNext,
+    /// The album cover: raises the player's window.
+    Cover,
 }
 
 /// Pointer state of one media window: what is under the pointer and what is held down.
@@ -1707,6 +1713,7 @@ fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
         (MEDIA_VOLUME_RECT, MediaHit::Mute),
         (MEDIA_PLAYER_PREV_RECT, MediaHit::PlayerPrev),
         (MEDIA_PLAYER_NEXT_RECT, MediaHit::PlayerNext),
+        (MEDIA_COVER_RECT, MediaHit::Cover),
     ]
     .into_iter()
     .find(|(rect, _)| in_rect(x, y, *rect))
@@ -1760,6 +1767,8 @@ fn create_media_window(
                 state.hover = hit;
                 ui.set(state);
                 if let Some(area) = area_weak.upgrade() {
+                    // A hand over the cover says it is a button.
+                    area.set_cursor_from_name(if hit == Some(MediaHit::Cover) { Some("pointer") } else { None });
                     area.queue_draw();
                 }
             }
@@ -1770,6 +1779,7 @@ fn create_media_window(
         motion.connect_leave(move |_ctl| {
             ui.set(MediaUi::default());
             if let Some(area) = area_weak.upgrade() {
+                area.set_cursor_from_name(None);
                 area.queue_draw();
             }
         });
@@ -1802,6 +1812,7 @@ fn create_media_window(
                     media.iter().for_each(|m| m.seek_fraction(fraction));
                 }
                 MediaHit::Mute => audio.toggle_mute(),
+                MediaHit::Cover => media.iter().for_each(|m| m.raise_selected()),
             }
             if let Some(area) = area_weak.upgrade() {
                 area.queue_draw();
@@ -1906,6 +1917,15 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
             draw_ring(cr, 255.0, 85.0, 15.0, 33.0, 200.0 / 255.0);
             draw_ring(cr, 255.0, 85.0, 7.0, 15.0, 90.0 / 255.0);
         }
+    }
+    // Under the pointer the frame lights up amber, like the other clickable cues.
+    if ui.hover == Some(MediaHit::Cover) {
+        let _ = cr.save();
+        set_source(cr, MEDIA_ICON_AMBER, 1.0);
+        cr.set_line_width(1.0);
+        cr.rectangle(MEDIA_COVER_RECT.0 + 0.5, MEDIA_COVER_RECT.1 + 0.5, MEDIA_COVER_RECT.2 - 1.0, MEDIA_COVER_RECT.3 - 1.0);
+        let _ = cr.stroke();
+        let _ = cr.restore();
     }
 
     // Volume: the long thin line across the top plus eight short stepped ones that fill in
