@@ -13,7 +13,7 @@ images, so neither is copied.
 
 The skin suite is by Uruloki Burning and Stephen R Gibson, edited by RickF7666, under
 **Creative Commons Attribution-NonCommercial-ShareAlike 3.0** (stated in each skin's
-`[Metadata]`). That is not the MIT licence the code is under: keep these images
+`[Metadata]`). That is not the Apache-2.0 licence the code is under: keep these images
 non-commercial, keep the attribution, and do not relicense them.
 
 ## Sprite strips: read this before drawing anything

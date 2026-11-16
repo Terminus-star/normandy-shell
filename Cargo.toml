@@ -2,7 +2,7 @@
 name = "mass-effect-hud"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11" }
