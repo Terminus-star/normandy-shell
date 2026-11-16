@@ -9,7 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 BIN="$SCRIPT_DIR/target/release/wm-tab-indicator"
 
 if [[ ! -x "$BIN" ]]; then
-    echo "wm-tab-indicator binary not found at $BIN — run 'cargo build --release' first." >&2
+    msg="binary not found at $BIN — run: cargo build --release --manifest-path $SCRIPT_DIR/Cargo.toml"
+    echo "wm-tab-indicator: $msg" >&2
+    # Started from the start menu or at login there is no terminal to show the line above (that is
+    # how a missing binary made the bar silently not start), so also say it on the desktop.
+    if command -v notify-send > /dev/null; then
+        notify-send -a wm-tab-indicator "Tab bar did not start" "$msg" || true
+    fi
     exit 1
 fi
 

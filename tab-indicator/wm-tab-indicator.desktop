@@ -2,8 +2,8 @@
 Type=Application
 Name=WM Tab Indicator
 Comment=Toggle the top tab bar that lists the windows on the current desktop
-Exec=~/Projects/wm-tab-indicator/wm-tab-indicator-toggle.sh
-Icon=~/Projects/wm-tab-indicator/assets/n7-icon.png
+Exec=~/Projects/mass-effect-hud/tab-indicator/wm-tab-indicator-toggle.sh
+Icon=~/Projects/mass-effect-hud/tab-indicator/assets/n7-icon.png
 Terminal=false
 Categories=Utility;
 Keywords=tabs;windows;indicator;alt-tab;bar;

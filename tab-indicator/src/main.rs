@@ -1,3 +1,5 @@
+mod hypr;
+
 use gtk::cairo::{Context, FontSlant, FontWeight};
 use gtk::gdk;
 use gtk::gio;
@@ -10,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const APP_ID: &str = "io.github.terminus_star.WmTabIndicator";
 const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
@@ -169,6 +172,31 @@ fn install_quit_on_signal(app: &Application) {
 }
 
 fn main() -> glib::ExitCode {
+    // Test helpers for the nested-Hyprland run (scripts/hy3-bar-test.sh); no window is opened.
+    //   --dump-tabs              prints what the Hyprland source reads (the tab groups)
+    //   --hypr-activate <addr>   focuses a window exactly as clicking its tab does
+    //   --hypr-request <text>    sends raw text to Hyprland's command socket, prints the reply
+    let args: Vec<String> = std::env::args().collect();
+    let value_after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    if args.iter().any(|a| a == "--dump-tabs") {
+        match hypr::Hypr::detect() {
+            Some(h) => println!("{:#?}", h.snapshot()),
+            None => eprintln!("no Hyprland socket found"),
+        }
+        return glib::ExitCode::SUCCESS;
+    }
+    // --activate <id> works for both backends: a KWin internalId ("{...}") or a Hyprland address ("0x...").
+    if let Some(address) = value_after("--hypr-activate").or_else(|| value_after("--activate")) {
+        activate_window(&address);
+        return glib::ExitCode::SUCCESS;
+    }
+    if let Some(text) = value_after("--hypr-request") {
+        match hypr::raw_request(&text) {
+            Ok(reply) => print!("{reply}"),
+            Err(err) => eprintln!("{err}"),
+        }
+        return glib::ExitCode::SUCCESS;
+    }
     load_bundled_font();
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(|app| {
@@ -338,6 +366,13 @@ struct Shell {
     /// How many times in a row sync_monitors has re-armed itself waiting for a monitor's
     /// connector name to appear (see sync_monitors); reset once every monitor has one.
     name_retries: Cell<u8>,
+    /// Set when this process runs inside Hyprland: the window list then comes from Hyprland's
+    /// sockets (hy3 tab groups, see hypr.rs) instead of from the KWin script.
+    hypr: Option<hypr::Hypr>,
+    /// The session-bus connection once the service name is owned, to emit VisibilityChanged.
+    bus: RefCell<Option<gio::DBusConnection>>,
+    /// Whether any bar was visible after the last push (what VisibilityChanged last said).
+    visible: Cell<bool>,
     /// Holds the application open. sync_monitors can destroy every bar before it builds the
     /// fallback bar (all monitors unplugged), and GtkApplication quits when its last window
     /// goes; the hold keeps it alive until this struct is dropped.
@@ -351,6 +386,9 @@ fn build_ui(app: &Application) {
         bars: RefCell::new(Vec::new()),
         last_push: RefCell::new(None),
         name_retries: Cell::new(0),
+        hypr: hypr::Hypr::detect(),
+        bus: RefCell::new(None),
+        visible: Cell::new(false),
         _hold: app.hold(),
     });
 
@@ -465,6 +503,74 @@ fn sync_monitors(shell: &Rc<Shell>) {
         show_last_push(shell, &bar);
         bars.push(bar);
     }
+}
+
+/// Gives every bar one new window list (from the KWin script or from Hyprland), remembers it
+/// for bars built later, and tells the session bus when "is any bar showing" changed. Shared
+/// by both sources so they behave identically.
+fn apply_push(
+    shell: &Shell,
+    switched: bool,
+    fullscreen_outputs: std::collections::HashSet<String>,
+    windows: Vec<WindowRecord>,
+) {
+    for bar in shell.bars.borrow().iter() {
+        update_bar(bar, switched, &fullscreen_outputs, &windows);
+    }
+    // WM_TAB_DEBUG=1: say what arrived and what each bar decided (for finding out why no bar shows).
+    if std::env::var_os("WM_TAB_DEBUG").is_some() {
+        let list: Vec<String> = windows
+            .iter()
+            .map(|w| format!("{}|{}|{}|{:?}", w.output, w.id, if w.active { "ACTIVE" } else { "-" }, w.caption))
+            .collect();
+        let bars: Vec<String> = shell
+            .bars
+            .borrow()
+            .iter()
+            .map(|b| format!("{:?}={}", b.connector, if b.window.is_visible() { "shown" } else { "hidden" }))
+            .collect();
+        eprintln!("push: switched={switched} fullscreen={fullscreen_outputs:?} windows={list:?} bars={bars:?}");
+    }
+    // Remembered so a bar built later (monitor hot-plug) can replay it.
+    *shell.last_push.borrow_mut() = Some(LastPush { fullscreen_outputs, windows });
+    emit_visibility(shell);
+}
+
+/// Emits VisibilityChanged(b) when the answer to "is any bar showing" has changed since the
+/// last time. The mass-effect shell listens for this to hide its clock-only panel while this
+/// bar (which has its own clock) is up.
+fn emit_visibility(shell: &Shell) {
+    let visible = shell.bars.borrow().iter().any(|b| b.window.is_visible());
+    if shell.visible.replace(visible) == visible {
+        return;
+    }
+    if let Some(connection) = shell.bus.borrow().as_ref() {
+        if let Err(e) = connection.emit_signal(None, DBUS_PATH, DBUS_IFACE, "VisibilityChanged", Some(&(visible,).to_variant())) {
+            eprintln!("warning: could not emit VisibilityChanged: {e}");
+        }
+    }
+}
+
+/// Hyprland as the source: a thread watches Hyprland's event socket and the main loop
+/// re-reads the window list (100 ms poll of a flag, so a burst of events costs one read).
+fn start_hypr_source(shell: Rc<Shell>) {
+    let Some(hypr) = shell.hypr.clone() else { return };
+    let dirty = Arc::new(AtomicBool::new(true));
+    let switched = Arc::new(AtomicBool::new(false));
+    hypr.watch(Arc::clone(&dirty), Arc::clone(&switched));
+    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        if dirty.swap(false, Ordering::SeqCst) {
+            let was_switched = switched.swap(false, Ordering::SeqCst);
+            let snapshot = hypr.snapshot();
+            let windows = snapshot
+                .tabs
+                .into_iter()
+                .map(|t| WindowRecord { id: t.address, caption: t.title, active: t.active, output: t.output })
+                .collect();
+            apply_push(&shell, was_switched, snapshot.fullscreen_outputs, windows);
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 /// Brings a freshly built bar up to date with the most recent KWin push, if there has been
@@ -827,6 +933,12 @@ fn setup_dbus_service(app: &Application, shell: Rc<Shell>) {
     <method name="UpdateWindows">
       <arg type="s" name="payload" direction="in"/>
     </method>
+    <method name="IsVisible">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <signal name="VisibilityChanged">
+      <arg type="b" name="visible"/>
+    </signal>
   </interface>
 </node>"#
     );
@@ -841,43 +953,47 @@ fn setup_dbus_service(app: &Application, shell: Rc<Shell>) {
     // of bars is read from `shell` at each push, not captured once, so bars added or
     // removed by a monitor hot-plug are picked up automatically.
     let method_shell = Rc::clone(&shell);
+    let acquired_shell = Rc::clone(&shell);
     let owner_id = gio::bus_own_name(
         gio::BusType::Session,
         DBUS_NAME,
         gio::BusNameOwnerFlags::NONE,
         move |connection, _name| {
+            *method_shell.bus.borrow_mut() = Some(connection.clone());
             let shell = Rc::clone(&method_shell);
             let result = connection.register_object(DBUS_PATH, &interface_info)
                 .method_call(move |_conn, _sender, _path, _iface, method, params, invocation| {
-                    if method != "UpdateWindows" {
-                        invocation.return_error(
+                    match method {
+                        "UpdateWindows" => {
+                            // The KWin script's push. (On Hyprland nothing sends this.)
+                            let (payload,): (String,) = params.get().unwrap_or_default();
+                            let (switched, fullscreen_outputs, parsed) = parse_payload(&payload);
+                            apply_push(&shell, switched, fullscreen_outputs, parsed);
+                            invocation.return_value(None);
+                        }
+                        "IsVisible" => {
+                            let visible = shell.bars.borrow().iter().any(|b| b.window.is_visible());
+                            invocation.return_value(Some(&(visible,).to_variant()));
+                        }
+                        _ => invocation.return_error(
                             gio::DBusError::UnknownMethod,
-                            "only UpdateWindows is implemented",
-                        );
-                        return;
+                            "only UpdateWindows and IsVisible are implemented",
+                        ),
                     }
-                    let (payload,): (String,) = params.get().unwrap_or_default();
-                    let (switched, fullscreen_outputs, parsed) = parse_payload(&payload);
-
-                    for bar in shell.bars.borrow().iter() {
-                        update_bar(bar, switched, &fullscreen_outputs, &parsed);
-                    }
-                    // Remembered so a bar built later (monitor hot-plug) can replay it.
-                    *shell.last_push.borrow_mut() = Some(LastPush {
-                        fullscreen_outputs,
-                        windows: parsed,
-                    });
-
-                    invocation.return_value(None);
                 })
                 .build();
             if let Err(e) = result {
                 eprintln!("failed to register D-Bus object: {e}");
             }
         },
-        |_connection, name| {
-            eprintln!("acquired bus name {name}, starting KWin watcher script");
-            load_kwin_script();
+        move |_connection, name| {
+            if acquired_shell.hypr.is_some() {
+                eprintln!("acquired bus name {name}, reading hy3 tab groups from Hyprland");
+                start_hypr_source(Rc::clone(&acquired_shell));
+            } else {
+                eprintln!("acquired bus name {name}, starting KWin watcher script");
+                load_kwin_script();
+            }
         },
         |_connection, name| {
             eprintln!("warning: lost or could not acquire bus name {name} — is another instance already running?");
@@ -888,8 +1004,12 @@ fn setup_dbus_service(app: &Application, shell: Rc<Shell>) {
     // lifetime IS the program's lifetime — there's no earlier point to drop it at.
     std::mem::forget(owner_id);
 
-    app.connect_shutdown(|_| {
-        unload_kwin_script();
+    let hyprland = shell.hypr.is_some();
+    app.connect_shutdown(move |_| {
+        // Nothing was loaded into KWin when the source is Hyprland.
+        if !hyprland {
+            unload_kwin_script();
+        }
     });
 }
 
@@ -1007,6 +1127,15 @@ static ACTIVATE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// script, immediately after the assignment — confirmed true that way, with zero delay
 /// before the following unloadScript call.
 fn activate_window(id: &str) {
+    // Hyprland addresses ("0x...") come from the Hyprland source (hypr.rs) and are focused
+    // over its socket; everything else is a KWin id.
+    if id.starts_with("0x") {
+        match hypr::Hypr::detect() {
+            Some(hypr) => hypr.activate(id),
+            None => eprintln!("warning: no Hyprland to focus window {id}"),
+        }
+        return;
+    }
     if !looks_like_kwin_uuid(id) {
         eprintln!("warning: refusing to activate window with unexpected id shape: {id:?}");
         return;

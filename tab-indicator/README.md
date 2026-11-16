@@ -11,7 +11,8 @@ that has exactly one window (on that monitor), shown WITHOUT reserving space so 
 gets resized under it. Styled to match `mass-effect-hud` (same Slider font, blue/orange
 palette), with a fallback font for Arabic and CJK window titles Slider can't render.
 
-**KWin (Plasma 6, Wayland) only for now.**
+**Backends: KWin (Plasma 6, Wayland) and Hyprland.** On Hyprland the bar is a *skin for hy3's
+tab groups* (see "Hyprland (hy3)" below): it shows only for a tab group of two or more windows.
 
 ## How it works
 
@@ -81,6 +82,35 @@ palette), with a fallback font for Arabic and CJK window titles Slider can't ren
   contextual shaping are NOT done (that needs Pango/HarfBuzz, not the toy API): Arabic
   renders with the right glyph shapes but in logical rather than visual order.
 
+## Hyprland (hy3)
+
+Started inside Hyprland (it finds `$HYPRLAND_INSTANCE_SIGNATURE`), the program uses
+Hyprland's two IPC sockets instead of the KWin script (`src/hypr.rs`):
+
+- hy3 has no IPC for its tab groups, so a group is inferred from `hyprctl clients`: the inactive
+  tabs are windows with `hidden: 1` lying (at least 70 %) inside the one visible tab. The bar
+  shows that group's windows as tabs (the visible one highlighted), only for two or more, with
+  no one-window flash (the bar is for tab groups, not for every workspace). With several groups
+  on a screen it shows the one holding the most recently focused window.
+- A click focuses the tab's window over the command socket (`hl.dsp.focus`); hy3 makes a hidden
+  tab visible when it is focused (measured).
+- It hides on a screen with a real fullscreen window (`fullscreen: 2`; `1` is only maximized, and
+  hy3 gives its visible tab that).
+- hy3's own tab bars are made invisible with `hypr/hy3-skin.lua` (load it from your Hyprland config
+  after hy3: `dofile(os.getenv("HOME") .. "/Projects/mass-effect-hud/tab-indicator/hypr/hy3-skin.lua")`).
+- The D-Bus service also has `IsVisible() -> b` and a signal `VisibilityChanged(b)` ("is any bar
+  showing"), which the mass-effect shell uses to hide its clock-only panel while this bar (which
+  has its own clock) is up.
+
+Tested in a nested Hyprland 0.57.1 with hy3 r473 and a second virtual output standing in for an
+external display (`bash scripts/hy3-bar-test.sh` from the repo root, after `cargo build`; results in
+`shots/hy3/`): a 3-tab group gives a bar on its own screen only, a 2-tab group on the second screen
+gives a second bar, the tab-click call switches the active tab, a fullscreen window removes only its
+own screen's bar, and the visibility signal fires once. **Not verified:** a real pointer click
+(the click handler is the same code path as the tested `--hypr-activate` call), the KWin path after
+the refactor (it compiles; run it on KDE to confirm), nested tab groups, and hy3 versions other than
+r473.
+
 ## Build & run
 
 ```bash
@@ -102,12 +132,17 @@ is (it runs the already-built `target/release/wm-tab-indicator`, so build first)
 cp wm-tab-indicator.desktop ~/.local/share/applications/
 ```
 
-The `Exec=` and `Icon=` paths in that file are absolute (`~/Projects/wm-tab-indicator/...`),
-so edit them if the repo lives somewhere else.
+The `Exec=` and `Icon=` paths in that file are absolute (`~/Projects/mass-effect-hud/tab-indicator/...`),
+so edit them if the repo lives somewhere else. The same two paths are in any autostart entry
+(`~/.config/autostart/wm-tab-indicator.desktop`) you made from it: if the bar silently never starts,
+check that the `Exec=` path exists and that `target/release/wm-tab-indicator` has been built (this is
+exactly what broke it once: the entries pointed at the old standalone folder, which had no build).
+`WM_TAB_DEBUG=1 target/release/wm-tab-indicator` prints every window list the bar receives and
+whether each bar is shown (a bar shows only with two or more windows on the desktop, on its screen).
 
 ## Known limitations
 
-- KWin only. Hyprland/Sway would need their own backends (`hyprctl`, sway IPC).
+- KWin and Hyprland (hy3) only. Sway would need its own backend (sway IPC).
 - If no monitor reports a connector name (hasn't happened on this machine's real
   session — both outputs did), it falls back to one bar on whichever output the
   compositor picks, showing every window regardless of monitor.
