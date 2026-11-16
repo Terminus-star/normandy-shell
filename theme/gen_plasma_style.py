@@ -22,6 +22,7 @@ The border colour/thickness/opacity applied here (see BORDER_*) are measured dir
 assets/clock-background.png, the HUD's own clock bar art, at its native resolution — a bright
 accent stroke over a much darker, translucent fill — per request, rather than invented.
 """
+import colorsys
 import gzip
 import os
 import re
@@ -29,32 +30,169 @@ import shutil
 import sys
 
 from gen_theme import THEMES, color_scheme, hexs, mix, rgb
+from plasma_chamfer import ALL_CORNERS, chamfer_frame, chamfer_heading, chamfer_highlights
 
 BREEZE = "/usr/share/plasma/desktoptheme/default/"
 
 # Base fill opacity of these files in stock Breeze; retargeted per theme to BASE_FILL_OPACITY.
 BREEZE_FILL_OPACITY = 0.85
-# Measured from assets/clock-background.png (native 1679x122): a column through the bar's body,
-# clear of text/logo. Interior fill sampled at rgba(5,38,89,166) -> alpha 166/255 = 0.651. This is
-# the "slightly transparent, but still readable" level requested, matched exactly rather than
-# picking a new number, and used for both this Plasma Style and (see theme/README.md) the Panel
-# Colorizer preset that drives the actual desktop panel.
-BASE_FILL_OPACITY = 0.65
-# Same asset, same column: a 5px-thick bright cyan-blue stroke (avg rgb(75,138,180) over 5 rows,
-# alpha 217/255 = 0.851) sits directly above that fill. Breeze's own edge-highlight paths (below)
-# are already close to this opacity (0.85 on 3 of 4), so only colour and thickness are changed.
-BORDER_OPACITY = 0.88
-# The 5 native asset px scale to ~3.7 real logical px once drawn at the HUD's actual BAR_HEIGHT=90
-# from a 122px-tall asset (90/122 x 5 = 3.7). Breeze's own local units run close to 1:1 with real
-# logical px at its intended reference scale, so this is used directly as the new stroke width,
-# rounded for a clean edit to the existing 1-unit-wide paths.
-BORDER_THICKNESS = 3.5
+# The fill is mostly opaque, so what ends up on screen is the fill's own colour and not whatever is
+# behind it: at 0.90 the backdrop contributes 10% (it was 0.65 -> 0.75 -> 0.80; at 0.80 a popup over a
+# dark terminal still came out with a red cast, (18,47,90), because the backdrop leaked 20%). It stays
+# below 1 so the blur still shows (with the blur's saturation turned down, see theme/README.md
+# "Blur"). The HUD widgets themselves are never edited; only the Plasma Style is tuned.
+BASE_FILL_OPACITY = 0.90
+# The fill gradient is the colour of the taskbar as it appears on screen, sampled from the user's
+# screenshot of the desktop: (4,38,89) at the top of the panel to (4,67,137) at the bottom, a vivid
+# blue with almost no red (HSV saturation ~0.96) and a touch brighter than the clock bar's own art
+# ((5,28,67) -> (4,77,147)), which is why the clock bar's colours alone read too dim and, over a
+# dark backdrop, too grey. An earlier version derived a duller pair from the theme's window colours
+# (#09162A -> #1A4164). See fill_theme().
+TASKBAR_FILL_TOP = (4, 38, 89)
+TASKBAR_FILL_BOTTOM = (4, 67, 137)
 
-# The 3 files verified to share byte-identical 9-slice geometry (corners, hints, masks, and the 4
-# straight-edge "highlight" paths below). translucentbackground.svg uses a differently authored
-# shape for both its corners and its edges and is left alone structurally (colour and opacity only)
-# rather than guess at unverified geometry.
-BORDERED_FILES = ["widgets/panel-background.svgz", "widgets/tooltip.svgz", "dialogs/background.svgz"]
+
+def fill_theme(t):
+    """A copy of theme `t` whose win_top/win_bottom are the plasma-style fill gradient's colours,
+    so chamfer_frame()/style_ring_border() (which read those two keys) paint the taskbar blue.
+
+    Citadel uses the sampled taskbar colours directly. Any other theme gets the same saturation
+    and brightness at its own hue (taken from its focus colour), so Omega is an equally vivid
+    orange-brown rather than a blue."""
+    top, bottom = TASKBAR_FILL_TOP, TASKBAR_FILL_BOTTOM
+    if t["name"] != "Citadel":
+        hue = colorsys.rgb_to_hsv(*(c / 255 for c in rgb(t["focus"])))[0]
+
+        def rehue(c):
+            _, s, v = colorsys.rgb_to_hsv(*(x / 255 for x in c))
+            return tuple(x * 255 for x in colorsys.hsv_to_rgb(hue, s, v))
+
+        top, bottom = rehue(top), rehue(bottom)
+    out = dict(t)
+    out["win_top"], out["win_bottom"] = hexs(top), hexs(bottom)
+    return out
+
+
+# Same asset, same column: a 5px-thick cyan-blue stroke (avg rgb(75,138,180) over 5 rows,
+# alpha 217/255 = 0.851) sits directly above that fill.
+BORDER_OPACITY = 0.85
+# That stroke is clearly darker than the colour scheme's bright focus colour (Citadel: 77,179,230),
+# which is what the first version used and what looked too loud on screen. The border colour is
+# now the focus colour mixed this far toward the scheme's `line` colour: for Citadel that gives
+# (56,140,182), close to the measured (75,138,180); Omega gets the same recipe from its own colours.
+BORDER_LINE_MIX = 0.45
+# The clock bar's 5 native px come to ~3.7 logical px at the HUD's real scale (90/122 x 5), which
+# read as too heavy on panels and popups, so frames use a thinner 2 units.
+BORDER_THICKNESS = 2
+
+
+def border_color(t):
+    """The frame border colour: this theme's focus colour darkened toward its `line` colour."""
+    return hexs(mix(rgb(t["focus"]), rgb(t["line"]), BORDER_LINE_MIX))
+
+
+# Frames whose nine pieces and blur masks are redrawn with chamfered (cut) corners by
+# plasma_chamfer.py, with the value being the corner piece size in SVG units (the visible cut is a
+# little smaller, see plasma_chamfer._corner_shapes). Sized so the content margins Breeze already
+# reserves (4 units on panels/tooltips) still clear the cut: for c=8 the cut line is x+y=6.55,
+# and a content corner at (4,4) sits at x+y=8, inside the shape.
+CHAMFER_SIZE = {"widgets/panel-background": 8, "widgets/tooltip": 8, "dialogs/background": 12,
+                "widgets/background": 12}
+# Breeze ships the same frames in four "variant sets" and Plasma picks one from the user's
+# transparency/contrast settings: default dir, translucent/, opaque/ and solid/. They were previously
+# left as stock Breeze, so any non-default setting showed the old rounded look. Fill opacity per set.
+VARIANT_OPACITY = {"": BASE_FILL_OPACITY, "translucent/": 0.75, "opaque/": BASE_FILL_OPACITY, "solid/": 1.0}
+# By request the opaque/ set (what the panel and popups use when a window is maximized) carries the
+# same HUD-widget look as the default set instead of a near-solid 0.97 fill (set 0.97 here to undo).
+# Breeze's opaque/ files have no mask-* pieces, so no blur was ever requested for them; they get
+# masks too (see plasma_chamfer.chamfer_frame force_masks).
+MASKED_VARIANTS = ("opaque/",)
+CHAMFER_FILES = [f"{variant}{name}.svgz" for variant in VARIANT_OPACITY for name in CHAMFER_SIZE]
+# Which corners are cut. Default is all four. dialogs/background is Plasma's popup window frame: the
+# start menu, the volume/brightness OSD, the virtual-desktop-switch OSD and the notification popups
+# all draw it, so they cannot differ. They cut only two opposite corners (the other two stay square,
+# with an L-shaped border), and the highlights (start-menu rows, taskbar buttons) follow the same
+# diagonal so the pieces inside a popup agree with the popup.
+#
+# TO REVERT THE CORNER SWAP: set ACTIVE_DIAGONAL = "tl-br" below, then rebuild and install
+# (`gen_plasma_style.py <out-dir> --install`) and restart plasmashell. A copy of the themes as they
+# were installed before the swap is in scratch/plasma68/installed-before-swap/ (copy them back
+# into ~/.local/share/plasma/desktoptheme/ for an instant revert without rebuilding).
+DIAGONALS = {"tl-br": ("topleft", "bottomright"), "tr-bl": ("topright", "bottomleft")}
+ACTIVE_DIAGONAL = "tr-bl"
+TWO_CORNERS = DIAGONALS[ACTIVE_DIAGONAL]
+CHAMFER_CORNERS = {"dialogs/background": TWO_CORNERS}
+# Drop shadows on the chamfered frames. A shadow that follows the cut (chamfer_shadow_corners) still
+# tints the cut triangle, and Breeze's own tiles hang a straight shadow edge beside it; on a bright
+# backdrop both read as "not properly transparent". So the shadow-* pieces are removed and the
+# popups have no shadow (the 2-unit border carries the edge). Set True to get the cut-following
+# shadows back.
+FRAME_SHADOWS = False
+# Highlights: the start menu's list rows (viewitem) and the taskbar buttons (tasks). These are
+# prefixed 9-slices ("hover-top", "north-focus-left" ...), one per state; every state's pieces are
+# replaced by chamfered ones of corner size HIGHLIGHT_SIZE. Line thickness is HIGHLIGHT_LINE.
+HIGHLIGHT_SIZE = 6
+HIGHLIGHT_LINE = 2
+HIGHLIGHT_FILES = ["widgets/viewitem.svgz", "widgets/tasks.svgz"]
+# viewitem's states are not encoded by group opacity (they sit on the paths), so they are listed:
+# "selected" is a flat 0.8 fill, "selected+hover" a solid one, "hover" a faint 0.3 fill with a
+# full-opacity 1-unit outline. Colour class ColorScheme-ButtonFocus, as in Breeze.
+_ALL_PIECES = ("topleft", "top", "topright", "left", "center", "right", "bottomleft", "bottom", "bottomright")
+VIEWITEM_SPECS = {
+    "selected": {"class": "ColorScheme-ButtonFocus", "fill": 0.8, "thickness": 1, "band": {}},
+    "selected+hover": {"class": "ColorScheme-ButtonFocus", "fill": 1.0, "thickness": 1, "band": {}},
+    "hover": {"class": "ColorScheme-ButtonFocus", "fill": 0.3, "thickness": 1,
+              "band": {p: 1.0 for p in _ALL_PIECES if p != "center"}},
+}
+# Content margins of the highlight prefixes. They are not cosmetic: the task manager's own code
+# (read from the applet's embedded QML) derives the layout from them:
+#   icon size   = row height - (frame top + bottom margins)        [horizontal panel]
+#   button width (icons-only) = row height + (left + right margins) * iconSpacing
+# so on a horizontal panel the top/bottom margins set how much room the icon has, and any left/right
+# margin only makes the button wider than tall. On a vertical panel the roles swap.
+# If a prefix has no margin hints KSvg takes them from the SIZE OF ITS PIECES: the chamfered 6-unit
+# pieces gave 6 on every side instead of Breeze's 4/3 and shrank the icons, hence the explicit hints.
+#
+# Stock Breeze 6.8, as KSvg reports it (`scratch/plasma68/qtest/margins-run.sh`, snapshot in
+# scratch/plasma68/icon-snapshot-breeze.txt): tasks 4/3/4/3 (left/top/right/bottom) on a horizontal
+# panel, 3/4/3/4 on a vertical one, viewitem 5 on every side. Re-measure after a Plasma update.
+BREEZE_TASKS_MARGINS_HORIZONTAL = (4, 3, 4, 3)
+BREEZE_TASKS_MARGINS_VERTICAL = (3, 4, 3, 4)
+VIEWITEM_MARGINS = (5, 5, 5, 5)
+# By request the taskbar buttons are "tight": the biggest icon that does not touch the highlight's
+# border, in a button that is as wide as it is tall. The cross-axis margin (top/bottom on a horizontal
+# panel) is TASK_ICON_PAD, the border thickness (HIGHLIGHT_LINE = 2), the least that keeps the icon
+# off the border; use 3 for a 1-unit gap. The along-axis margin is 0 so the button is square. Set
+# TASKS_TIGHT = False to go back to Breeze's margins (smaller icons, wider buttons).
+TASKS_TIGHT = True
+TASK_ICON_PAD = 2
+# The icon is a square, so its corners sit TASK_ICON_PAD from the button's corner on both axes; the
+# diagonal border's inner edge is at (cut + 1.414 * border) = (corner size + border) along x+y, so the
+# icon's corner clears it only if 2 * pad >= corner size + border. That gives TASKS_CLEAR_SIZE: 2 with
+# a pad of 2 (a barely visible bevel), 4 with a pad of 3. A bigger chamfer cuts into the corners of
+# icons that are full squares (seen in a render with the terminal icon; most icons have rounded or
+# transparent corners and are unaffected).
+# By request the taskbar keeps the full chamfer (HIGHLIGHT_SIZE) even so: the look matters more than
+# a possible clipped icon corner. For a chamfer that never touches an icon use
+#   TASKS_HIGHLIGHT_SIZE = TASKS_CLEAR_SIZE
+TASKS_CLEAR_SIZE = max(2, 2 * TASK_ICON_PAD - HIGHLIGHT_LINE)
+TASKS_HIGHLIGHT_SIZE = HIGHLIGHT_SIZE
+
+
+def tasks_margins(prefix):
+    vertical = prefix.startswith(("west-", "east-"))
+    if not TASKS_TIGHT:
+        return BREEZE_TASKS_MARGINS_VERTICAL if vertical else BREEZE_TASKS_MARGINS_HORIZONTAL
+    # (left, top, right, bottom)
+    return (TASK_ICON_PAD, 0, TASK_ICON_PAD, 0) if vertical else (0, TASK_ICON_PAD, 0, TASK_ICON_PAD)
+
+
+def viewitem_margins(prefix):
+    return VIEWITEM_MARGINS
+
+
+# translucentbackground.svg is authored differently (no masks/shadows, its own shapes) and is left
+# structurally alone (colour and opacity only).
 RETINT_ONLY_FILES = ["widgets/translucentbackground.svgz", "widgets/frame.svgz", "widgets/button.svgz",
                       "widgets/lineedit.svgz", "widgets/listitem.svgz"]
 # A second, separate border mechanism for files whose geometry isn't the 3 BORDERED_FILES' shared
@@ -66,95 +204,13 @@ RETINT_ONLY_FILES = ["widgets/translucentbackground.svgz", "widgets/frame.svgz",
 RING_BORDER_FILES = ["widgets/toolbar.svgz"]
 TOOLBAR_RING_IDS = ("top", "bottom", "left", "right", "topleft", "topright", "bottomleft", "bottomright")
 
-# widgets/plasmoidheading.svgz: two independent 9-slices (a "header" bar above content, a "footer"
-# bar below it), each only bordered on its *inner* edge (the one touching the content area) - the
-# outer edge is flush with the popup's own frame, so Breeze never put a divider there. Verified: all
-# 18 ColorScheme-Background ids and all 6 ColorScheme-Frame ids below, found by dumping the file and
-# listing every occurrence of each class. Attribute order is inconsistent even within this one file
-# (fill before class on some elements, after on others), so these are matched by id, not a fixed
-# attribute-order regex like add_gradient_fill() uses for the other 3 files.
-HEADING_BACKGROUND_IDS = (
-    "path1780", "path1066", "path1785", "header-left", "header-center", "header-right",
-    "path3182", "rect3152", "path3176", "path3182-1", "rect3152-0", "path3176-6",
-    "footer-left", "footer-center", "footer-right", "footer-bottomleft", "footer-bottom", "footer-bottomright",
-)
-# The 6 inner-edge divider pieces (1-unit-thick mitred paths, not plain rects - resizing their exact
-# geometry risks visible distortion without being able to render and check it, so these are
-# recoloured to the accent border colour in place rather than widened, unlike the other 3 files'
-# straight-edge borders.
-HEADING_FRAME_IDS = ("path3184", "rect3154", "path3178", "path3184-8", "rect3154-9", "path3178-2")
-
-# Breeze already reserves a thin (1-unit) accent-highlight path along each straight edge's own
-# outward side, currently the *same* ColorScheme-Background colour as the base fill (so barely
-# visible) — verified byte-identical across all 3 BORDERED_FILES. Re-used here as the border
-# rather than adding new geometry: re-coloured to the focus/accent family and widened. Each entry
-# is (marker substring to find the exact path, its own local depth in that edge's 6-unit-deep
-# piece, and which coordinate axis + direction the border should grow from).
-EDGE_BORDERS = {
-    "top": ("d=\"M 0,0 V 1 H 32 V 0 Z\"", "V", 0, +1),      # grows down from the piece's y=0 edge
-    "bottom": ("d=\"M 0,5 V 6 H 32 V 5 Z\"", "V", 6, -1),   # grows up from the piece's y=6 edge
-    "left": ("d=\"M 0,32 H 1 V 0 H 0 Z\"", "H", 0, +1),     # grows right from the piece's x=0 edge
-    "right": ("d=\"M 5,32 H 6 V 0 H 5 Z\"", "H", 6, -1),    # grows left from the piece's x=6 edge
-}
-
-
-def edge_border_path(name, thickness):
-    """Rebuild one of the 4 EDGE_BORDERS paths at `thickness` instead of Breeze's stock 1 unit,
-    keeping its own footprint (which side of the piece it grows from) unchanged."""
-    _, axis, edge, sign = EDGE_BORDERS[name]
-    far = edge + sign * thickness
-    if name in ("top", "bottom"):
-        y0, y1 = sorted((edge, far))
-        return f'd="M 0,{y0:g} V {y1:g} H 32 V {y0:g} Z"'
-    x0, x1 = sorted((edge, far))
-    return f'd="M {x0:g},32 H {x1:g} V 0 H {x0:g} Z"'
-
-
-def add_border(svg_text, t, path_for_errors):
-    """Recolour and widen the 4 edge-highlight paths to the theme's focus/accent colour. Raises if
-    any of the 4 expected markers isn't found verbatim, rather than silently skipping one."""
-    out = svg_text
-    for name, (marker, *_rest) in EDGE_BORDERS.items():
-        if marker not in out:
-            raise SystemExit(f"{path_for_errors}: edge border marker for {name!r} not found "
-                             f"({marker!r}) — Breeze's own geometry may have changed")
-        new_d = edge_border_path(name, BORDER_THICKNESS)
-        out = out.replace(marker, new_d, 1)
-    # These 4 paths all carry class="ColorScheme-Background" (verified: same class as the base
-    # fill, which is *why* they're barely visible in stock Breeze). Give them their own class so
-    # the base-fill and border recolour/opacity steps below can tell them apart. Each `new_d`
-    # already ends in the closing quote of its own d="..." attribute, so the pattern picks up
-    # right after that quote with the next attribute (id=), not a second quote.
-    for name in EDGE_BORDERS:
-        new_d = edge_border_path(name, BORDER_THICKNESS)
-        pat = re.compile(re.escape(new_d) + r'\s*\n?\s*id="[^"]*"\s*\n?\s*class="ColorScheme-Background"')
-        m = pat.search(out)
-        if not m:
-            raise SystemExit(f"{path_for_errors}: could not find the id/class following the {name!r} "
-                             f"border path right after rewriting its geometry")
-        out = out[:m.start()] + m.group(0).replace("ColorScheme-Background", "ColorScheme-ViewFocus") + out[m.end():]
-    return out
-
-
-def add_gradient_fill(svg_text, t):
-    """Add one shared top-to-bottom gradient (this theme's win_top/win_bottom, the same tokens the
-    Kvantum window background already uses) and point every remaining ColorScheme-Background fill
-    at it — everything except the 4 border paths, which add_border already moved to a distinct
-    class so they're untouched by this substitution. Verified (see verify_plasma_style.py): by the
-    time this runs, every element still classed ColorScheme-Background has its `fill:currentColor`
-    inside the same `style="..."` attribute directly followed by `class=`, for both the <rect>
-    base tiles and the <path> rounded corners — the one XML-attribute-order pattern actually used
-    in these 3 files."""
-    grad = (f'<linearGradient id="me-fill" x1="0" y1="0" x2="0" y2="1">'
-           f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
-           f'</linearGradient>')
-    out = re.sub(r"(<defs[^>]*>)", r"\1" + grad, svg_text, count=1)
-    out, n = re.subn(r'fill:currentColor(;?)"\s*\n?\s*class="ColorScheme-Background"',
-                     lambda m: f'fill:url(#me-fill){m.group(1)}" class="ColorScheme-Background"', out)
-    if n == 0:
-        raise SystemExit("add_gradient_fill: replaced 0 fills — Breeze's own attribute order may have changed")
-    return out
-
+# widgets/plasmoidheading.svgz: the header bar (user name + search in the start menu) and the footer
+# bar (Applications/Places/power buttons), rebuilt with chamfered outer corners by
+# plasma_chamfer.chamfer_heading so they sit flush inside the chamfered frame. The first version
+# only recoloured Breeze's rounded/square pieces with the frame's own gradient, which stacked a
+# second translucent layer on the frame and left square corners poking past the diagonal border.
+# One flat tint is used instead: the theme's darkest colour (`bg`) at this opacity.
+HEADING_TINT_OPACITY = 0.35
 
 def retint_stylesheet(svg_text, t):
     """Update the literal <style id="current-color-scheme"> fallback hexes to this theme's real
@@ -209,28 +265,10 @@ def set_opacity(svg_text, old, new):
     return re.sub(r"opacity:([\d.]+)", one, svg_text)
 
 
-def fix_border_opacity(svg_text, path_for_errors):
-    """The 4 border paths keep whatever opacity Breeze happened to give them (0.5 on `top`, 0.85 on
-    the other 3) inside their own inline `style="opacity:...;fill:currentColor"`. Set all 4 to
-    BORDER_OPACITY explicitly so the measured value is what ships, not Breeze's mixed originals.
-    They're the only elements classed ColorScheme-ViewFocus in these files at this point (add_border
-    just gave them that class; nothing else in panel-background/tooltip/dialogs-background uses it)."""
-    def one(m):
-        return m.group(0).replace(m.group(1), f"{BORDER_OPACITY:g}")
-
-    out, n = re.subn(
-        r'opacity:([\d.]+);fill:currentColor"\s*\n?\s*d="[^"]*"\s*\n?\s*id="[^"]*"\s*\n?\s*'
-        r'class="ColorScheme-ViewFocus"', one, svg_text,
-    )
-    if n != 4:
-        raise SystemExit(f"{path_for_errors}: expected to fix opacity on exactly 4 border paths, matched {n}")
-    return out
-
-
 def style_ring_border(svg_text, t, path_for_errors):
     """widgets/toolbar.svgz only (see RING_BORDER_FILES). Recolours the 8 ring <rect> pieces
     (edges+corners) from class="ColorScheme-Background" to "ColorScheme-ViewFocus" (the same
-    semantic border class BORDERED_FILES use) at BORDER_OPACITY, and gives the "center" piece the
+    semantic border class the chamfered frames use) at BORDER_OPACITY, and gives the "center" piece the
     same gradient fill as everywhere else at BASE_FILL_OPACITY. Raises if any of the 9 expected
     pieces isn't found verbatim, rather than silently skipping one."""
     out = svg_text
@@ -259,68 +297,33 @@ def style_ring_border(svg_text, t, path_for_errors):
     return out
 
 
-def _replace_element_by_id(svg_text, elem_id, transform, path_for_errors):
-    """Find the one self-closing element with this exact id (any tag name) and rewrite its opening
-    tag's attributes with `transform(attrs_text) -> new_attrs_text`, regardless of attribute order -
-    needed here because plasmoidheading.svgz doesn't use a consistent fill/class/opacity order even
-    within itself. Raises if the id isn't found exactly once."""
-    pat = re.compile(rf'<(\w+)\b([^>]*\bid="{re.escape(elem_id)}"[^>]*)/>')
-    matches = list(pat.finditer(svg_text))
-    if len(matches) != 1:
-        raise SystemExit(f"{path_for_errors}: expected exactly 1 element with id={elem_id!r}, found {len(matches)}")
-    m = matches[0]
-    new_attrs = transform(m.group(2))
-    return svg_text[:m.start()] + f"<{m.group(1)}{new_attrs}/>" + svg_text[m.end():]
-
-
-def _set_attr(attrs_text, name, value):
-    """Set or insert one XML attribute inside an already-captured attribute string."""
-    pat = re.compile(rf'\b{name}="[^"]*"')
-    if pat.search(attrs_text):
-        return pat.sub(f'{name}="{value}"', attrs_text, count=1)
-    return attrs_text + f' {name}="{value}"'
-
-
-def style_plasmoidheading(svg_text, t, path_for_errors):
-    """widgets/plasmoidheading.svgz: see HEADING_BACKGROUND_IDS/HEADING_FRAME_IDS above for why this
-    is id-anchored rather than the attribute-order regex the other functions use. Background pieces
-    get the same gradient fill as everywhere else; the 6 inner-edge divider pieces are recoloured to
-    the border/accent colour in place (not widened - see their own comment above)."""
-    out = svg_text
-    for elem_id in HEADING_BACKGROUND_IDS:
-        out = _replace_element_by_id(
-            out, elem_id,
-            lambda a: _set_attr(_set_attr(a, "fill", "url(#me-fill)"), "opacity", f"{BASE_FILL_OPACITY:g}"),
-            path_for_errors)
-    for elem_id in HEADING_FRAME_IDS:
-        out = _replace_element_by_id(
-            out, elem_id,
-            lambda a: _set_attr(_set_attr(a, "class", "ColorScheme-ViewFocus"), "opacity", f"{BORDER_OPACITY:g}"),
-            path_for_errors)
-
-    grad = (f'<linearGradient id="me-fill" x1="0" y1="0" x2="0" y2="1">'
-           f'<stop offset="0" stop-color="{t["win_top"]}"/><stop offset="1" stop-color="{t["win_bottom"]}"/>'
-           f'</linearGradient>')
-    out, n = re.subn(r"<defs([^>]*)/>", lambda m: f"<defs{m.group(1)}>{grad}</defs>", out, count=1)
-    if n != 1:
-        raise SystemExit(f"{path_for_errors}: expected exactly 1 self-closing <defs/> to expand, matched {n}")
-    return out
-
-
 def process(rel, t, path_for_errors):
-    with gzip.open(BREEZE + rel, "rt", encoding="utf-8") as f:
-        svg = f.read()
-    if rel in BORDERED_FILES:
-        svg = add_border(svg, t, path_for_errors)                       # 1: claim the 4 edge paths
-        svg = fix_border_opacity(svg, path_for_errors)                  # 2: border paths -> measured opacity
-        svg = set_opacity(svg, BREEZE_FILL_OPACITY, BASE_FILL_OPACITY)  # 3: remaining (base fill) -> measured level
-        svg = add_gradient_fill(svg, t)                                 # 4: base-fill elements -> gradient
+    with gzip.open(BREEZE + rel, "rb") as f:
+        raw = f.read()
+    svg = raw.decode("utf-8")
+    if rel in CHAMFER_FILES:
+        first_dir = rel.split("/")[0] + "/"
+        variant = first_dir if first_dir in VARIANT_OPACITY else ""  # "" = the default set
+        base = rel[len(variant):-len(".svgz")]
+        svg = chamfer_frame(raw, fill_theme(t), CHAMFER_SIZE[base], BORDER_THICKNESS, VARIANT_OPACITY[variant],
+                            border_color(t), BORDER_OPACITY, CHAMFER_CORNERS.get(base, ALL_CORNERS),
+                            force_masks=variant in MASKED_VARIANTS, shadows=FRAME_SHADOWS)
+    elif rel in HIGHLIGHT_FILES:
+        specs = VIEWITEM_SPECS if rel == "widgets/viewitem.svgz" else None  # None: derive from the file
+        # Taskbar buttons touch each other (zero spacing in the task manager), so only they merge
+        # their neighbouring borders; the start menu's rows keep full borders.
+        svg = chamfer_highlights(raw, HIGHLIGHT_SIZE if specs is not None else TASKS_HIGHLIGHT_SIZE,
+                                 HIGHLIGHT_LINE, specs, chamfered=TWO_CORNERS,
+                                 merge_seams=specs is None,
+                                 margins=viewitem_margins if specs is not None else tasks_margins)
     elif rel == "widgets/translucentbackground.svgz":
         svg = set_opacity(svg, BREEZE_FILL_OPACITY, BASE_FILL_OPACITY)
     elif rel in RING_BORDER_FILES:
-        svg = style_ring_border(svg, t, path_for_errors)
+        svg = style_ring_border(svg, fill_theme(t), path_for_errors)
     elif rel == "widgets/plasmoidheading.svgz":
-        svg = style_plasmoidheading(svg, t, path_for_errors)
+        # the bars sit inside dialogs/background popups, so they cut the same corners it does
+        svg = chamfer_heading(raw, t["bg"], HEADING_TINT_OPACITY, border_color(t), BORDER_OPACITY,
+                              chamfered=CHAMFER_CORNERS["dialogs/background"])
     svg = retint_stylesheet(svg, t)
     return svg
 
@@ -332,7 +335,8 @@ def build(name, key, t, out_dir):
     shutil.copytree(BREEZE, dest)
     # Files this script writes back out uncompressed (Plasma reads .svg or .svgz interchangeably;
     # keeping them uncompressed makes the fork's own diffs from Breeze readable on disk).
-    touched = BORDERED_FILES + RETINT_ONLY_FILES + RING_BORDER_FILES + ["widgets/plasmoidheading.svgz"]
+    chamfered = [rel for rel in CHAMFER_FILES if os.path.exists(BREEZE + rel)]  # not every variant has every frame
+    touched = chamfered + HIGHLIGHT_FILES + RETINT_ONLY_FILES + RING_BORDER_FILES + ["widgets/plasmoidheading.svgz"]
     for rel in touched:
         svg = process(rel, t, rel)
         gz_path = os.path.join(dest, rel)
@@ -344,7 +348,7 @@ def build(name, key, t, out_dir):
     meta = open(meta_path, encoding="utf-8").read()
     meta = re.sub(r'"Id"\s*:\s*"default"', f'"Id": "{name}"', meta)
     meta = re.sub(r'"Name"\s*:\s*"Breeze"', f'"Name": "{t["title"]}"', meta)
-    meta = re.sub(r'"Description"\s*:\s*"[^"]*"', f'"Description": "{t["title"]}: Breeze, with a gradient fill and the HUD\'s clock-bar border"', meta)
+    meta = re.sub(r'"Description"\s*:\s*"[^"]*"', f'"Description": "{t["title"]}: Breeze, with chamfered gradient frames and the HUD\'s clock-bar border"', meta)
     open(meta_path, "w", encoding="utf-8").write(meta)
     # This package (the "desktoptheme") has its own optional `colors` file, in the exact same
     # [Colors:*] INI format as a KDE colour-scheme .colors file (confirmed against Breeze Dark's own
@@ -367,14 +371,20 @@ def build(name, key, t, out_dir):
             "Design Group, licensed LGPL (see metadata.json's own licence field; Breeze's upstream "
             "licence text is not duplicated here since none shipped with the installed copy).\n\n"
             f"Changes, made by `theme/gen_plasma_style.py` in the mass-effect-hud project:\n"
-            f"- `{'`, `'.join(f.replace('.svgz', '.svg') for f in BORDERED_FILES)}`: the base fill is a "
-            "top-to-bottom gradient (this theme's window-gradient colours, the same ones the Kvantum "
-            "theme's window background uses) at opacity {:.3g}, measured from the HUD's own clock bar "
-            "art. Each straight edge already carried a thin (1-unit) accent-highlight strip in Breeze, "
-            "the same colour as the base fill and barely visible; it is recoloured to the focus/accent "
-            "family and widened to {:.3g} units, matching the clock bar's own border, at opacity "
-            "{:.3g} (also measured from that same asset). Corners keep Breeze's original rounded shape "
-            "and colour unchanged. `hint-*`/`mask-*` (9-slice margins, blur region) are untouched.\n"
+            f"- `{'`, `'.join(f.replace('.svgz', '.svg') for f in chamfered)}`: the nine frame "
+            "pieces and the blur masks are redrawn by `theme/plasma_chamfer.py` with chamfered (cut) "
+            "corners instead of Breeze's rounded ones. The fill is a vivid-blue vertical gradient "
+            "sampled from the taskbar as it appears on screen (a matching-saturation orange-brown for "
+            "Omega), solid in the top and bottom pieces and stretched in between, at opacity {:.3g} "
+            "in the default set (translucent/opaque/solid sets use their own levels). The "
+            "border is {:.3g} units wide at opacity {:.3g} (alpha measured from that asset) in the "
+            "theme's focus colour darkened toward its line colour, to match the clock bar's edge. "
+            "`hint-*` (content margins) are Breeze's, untouched; the `shadow-*` drop-shadow pieces are "
+            "removed from these frames (FRAME_SHADOWS in the generator), so popups have no drop "
+            "shadow and the cut corners are fully transparent.\n"
+            "- `widgets/viewitem.svg` (start menu list rows) and `widgets/tasks.svg` (taskbar buttons): "
+            "every highlight state's nine pieces are redrawn chamfered, keeping each state's own "
+            "colour class and opacities.\n"
             "- `widgets/translucentbackground.svg`: opacity only, same target level.\n"
             "- All touched files: the `current-color-scheme` stylesheet's literal fallback colours "
             f"are updated to {t['title']}'s palette, as a fallback for the moment before Plasma "
@@ -382,14 +392,13 @@ def build(name, key, t, out_dir):
             "- `widgets/frame.svg`, `widgets/button.svg`, `widgets/lineedit.svg`, "
             "`widgets/listitem.svg`: colours only, shapes untouched.\n"
             "- `widgets/toolbar.svg`: a plain 9-slice of flat rects (no pre-existing border geometry "
-            "to widen, unlike the 3 files above) - the whole ring (edges+corners, already a fixed "
+            "to widen, unlike the chamfered frames above) - the whole ring (edges+corners, already a fixed "
             "4px frame) recoloured to the border/accent colour, center piece given the same gradient "
             "fill as everywhere else.\n"
             "- `widgets/plasmoidheading.svg` (the header/footer bar at the top/bottom of some widget "
-            "popups): the 6 inner-edge divider pieces (between the bar and the popup's own content "
-            "area - mitred, not plain rects, so left at their original width rather than guessing at "
-            "new geometry) recoloured to the border/accent colour; every other piece given the same "
-            "gradient fill.\n\n"
+            "popups): both bars rebuilt by `theme/plasma_chamfer.py` with chamfered outer corners so "
+            "they sit flush inside the chamfered frame, one flat dark tint, and a 1-unit divider in "
+            "the frame's border colour.\n\n"
             "Everything else in this package is an unmodified copy of Breeze.\n".format(
                 BASE_FILL_OPACITY, BORDER_THICKNESS, BORDER_OPACITY)
         )

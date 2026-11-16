@@ -168,64 +168,171 @@ the Window, View and DecorationFocus colors those classes read, most of the reti
 free once that color scheme is active; the literal fallback hex in each file's own stylesheet is
 also updated, as a defensive fallback for before Plasma substitutes the live palette.
 
-No chamfer here — the panel/popup corners keep Breeze's own rounding untouched. What changes on
-`widgets/panel-background.svg`, `widgets/tooltip.svg` and `dialogs/background.svg` (the three
-files verified byte-identical in their 9-slice structure) is a gradient fill plus a border, sized
-and coloured off the HUD's own clock bar art rather than guessed:
+**Chamfered frames (redesigned for Plasma 6.8).** The panel, tooltip, dialog and
+`widgets/background` frames are no longer Breeze's rounded shapes with a retinted fill: their nine
+9-slice pieces are redrawn from scratch by `theme/plasma_chamfer.py` with cut corners, matching the
+Kvantum theme and the HUD. Sizes are in `CHAMFER_SIZE` in `gen_plasma_style.py` (corner piece 8
+units for panel/tooltip, 12 for dialogs). Details:
 
-- **Gradient fill.** Every `class="ColorScheme-Background"` fill — center tile and all 4 edge
-  tiles and 4 corners, 9 references total — is redirected from a flat `currentColor` to a
-  `<linearGradient>` running top to bottom, using the exact same `win_top`/`win_bottom` tokens
-  already defined for the Kvantum window gradient, so the panel reads as the same surface as
-  Kvantum's windows rather than a different, unrelated fill. Base opacity is lowered from
-  Breeze's 0.85 to **0.65** — sampled directly from `assets/clock-background.png`'s interior fill
-  (measured alpha 166/255), not picked by eye.
-- **Border.** Each of the 4 edge pieces already carries Breeze's own thin (1-unit) highlight path
-  along its outward edge, currently classed the same as the base fill and so barely visible. The
-  generator widens that existing path (it does not add new geometry) to **3.5 units** — the clock
-  bar's own border stroke measured at 5 native px, converted through the HUD's real render scale
-  (`BAR_HEIGHT=90` from a 122 px asset, ×0.738) — and reclasses it to `ColorScheme-ViewFocus` at
-  **opacity 0.88**, matching the clock bar's measured border alpha (217/255). Because none of
-  these three files' own stylesheets previously used that class (only `lineedit.svg`/`listitem.svg`
-  do, and only in their own files), the generator also adds a
-  `.ColorScheme-ViewFocus { color:...; }` rule to each file's stylesheet block — found missing
-  during verification (the border rendered black without it, since `fill:currentColor` with no
-  matching class rule falls back to the SVG default of black, in both `rsvg-convert` and, by the
-  same CSS mechanism, in Plasma's own runtime substitution).
+- **Shape.** Each corner piece is a hexagonal border band plus a pentagonal fill. The cut is
+  `c - 0.414 * thickness`, which makes the band's inner edge land exactly on the piece boundary, so
+  the diagonal border has the same thickness as the straight edges and meets them with a clean mitre.
+- **Which corners.** Panels, tooltips and `widgets/background` are cut on all four corners.
+  `dialogs/background` (Plasma's popup window frame: the start menu, the volume/brightness OSD, the
+  virtual-desktop-switch OSD and the notification popups) is cut on only two opposite corners, the
+  other two stay square with an L-shaped border. The diagonal is one switch, `ACTIVE_DIAGONAL` in
+  `gen_plasma_style.py`: currently **`"tr-bl"` (top-right and bottom-left)**; the blur masks, the
+  header and footer bars, and the highlights (start-menu rows, taskbar buttons) all follow it.
+  **To revert to the earlier top-left/bottom-right**: set `ACTIVE_DIAGONAL = "tl-br"`, rebuild and
+  install (`gen_plasma_style.py <out-dir> --install`) and restart plasmashell; or, with no rebuild, copy
+  `scratch/plasma68/installed-before-swap/MassEffect{Citadel,Omega}` back over the two directories in
+  `~/.local/share/plasma/desktoptheme/`. The Kvantum theme (Qt apps' buttons and menus, built by
+  `gen_theme.py`) is a separate generator and still cuts top-left/bottom-right.
+- **Gradient fill.** The top row of pieces is solid `win_top`, the bottom row solid `win_bottom`,
+  and `left`/`center`/`right` carry the top-to-bottom gradient (same tokens as the Kvantum window
+  gradient). Breeze's `hint-tile-center` marker is removed and `hint-stretch-borders` added:
+  tiling a gradient piece would repeat it every few units down a tall popup, stretching runs it
+  once. Base opacity is **0.90** (it was 0.65, 0.75, then 0.80): at 0.80 a popup over a dark
+  terminal still came out with a red cast, (18,47,90), because the backdrop leaked 20%; at 0.90 the
+  fill's own colour is what you see. It stays below 1 so the blur still shows. The gradient colours
+  are the **taskbar's colour as it appears on screen**, sampled from the user's screenshot: a vivid
+  blue with almost no red (HSV saturation ~0.96) from (4,38,89) at the top of the panel to (4,67,137)
+  at the bottom (`fill_theme()`; Citadel `#042659 → #044389`). That is a touch brighter than the
+  clock bar's art ((5,28,67) → (4,77,147), the previous reference), which on its own read too dim.
+  Omega gets the same saturation and brightness at its own hue (`#592D04 → #894504`). Checked by
+  rendering a frame over a dark and a light backdrop and sampling its mid colour: (8,52,110) and
+  (18,62,120) against the taskbar's ~(4,57,121). The HUD widgets themselves are never edited.
+- **Border.** **2 units** wide at **opacity 0.85** (alpha measured from the clock bar, 217/255).
+  The first version used the clock bar's 3.7-unit stroke in the scheme's bright focus colour, which
+  looked too heavy and too loud live. The colour is now a fixed hex, the focus colour mixed 45%
+  toward the scheme's `line` colour (`border_color()`): (56,140,182) for Citadel against the clock
+  bar's measured (75,138,180). It no longer follows the scheme live (it is baked in at generation).
+- **Blur masks.** The `mask-*` pieces get the same chamfered silhouette, cut 1 unit deeper than the
+  visible shape (Breeze does the same: the SVG edge is antialiased, the mask is not).
+- **Variant sets.** Breeze ships the frames four times (default, `translucent/`, `opaque/`,
+  `solid/`) and Plasma picks one from the user's transparency and contrast settings. Earlier
+  versions only styled the default set, so any other setting showed stock Breeze. All four are
+  now chamfered, with fill opacity 0.90 / 0.75 / 0.90 / 1.0. The `opaque/` set (what the panel and
+  popups use when a window is maximized) carries the same HUD-widget gradient and level as the
+  default set by request, instead of a near-solid 0.97, and has blur masks added (Breeze's own
+  `opaque/` frames have none, so Plasma never requested blur for them). Whether Plasma then asks
+  KWin to blur in "opaque" mode is unverified. (`opaque/widgets/background` does not
+  exist in Breeze.)
+- **Shadows: removed (switch `FRAME_SHADOWS`).** Plasma builds the drop shadow from 8 tiles and KWin
+  anchors each at its outer edge. Breeze's corner tiles are `margin + 6` square, built around a small
+  rounded corner, so with a chamfer about 11 units deep the shadow kept following the original
+  rectangle: a straight dark edge hung beside the cut (seen in a live screenshot of the OSD on a
+  bright video; the cut triangle itself was see-through). A first fix rebuilt the cut corners' tiles
+  to follow the cut (`chamfer_shadow_corners()`: thin black layers, the shape grown by 1..10 units with
+  the shape cut out, stacked to Breeze's own falloff 0.2, 0.1, 0.05, 0.025, 0), but that put a shadow
+  tint inside the cut triangle, which still read as not properly transparent. So the chamfered frames
+  now carry **no `shadow-*` elements at all** (`FRAME_SHADOWS = False`) and Plasma draws no drop
+  shadow; the 2-unit border carries the edge. Set `FRAME_SHADOWS = True` to get the cut-following
+  shadows back (the corners that stay square keep Breeze's tile, squared off by
+  `square_shadow_corners()`).
+- **Notification popups.** They are Plasma windows like the OSDs and the start menu (the applet's
+  `NotificationPopup` is a `PlasmaQuick::PlasmaWindow`), so they draw the same `dialogs/background`
+  frame and share its corner choice. The Plasma Style cannot give notifications a different
+  chamfer from the other popups; `ACTIVE_DIAGONAL` flips all of them together.
+- **Untouched.** `hint-*` (content margins) and `thick-*` stay Breeze's, so layout is unchanged.
+  The new pieces sit in canvas space to the right of Breeze's old content (the old pieces are
+  deleted), so nothing overlaps; the canvas just grows.
+- **Highlights (start menu and taskbar).** `widgets/viewitem.svg` (list rows: selected, hover,
+  selected+hover) and `widgets/tasks.svg` (taskbar buttons: normal, hover, focus, attention,
+  minimized, progress, in all four panel orientations) get the same chamfered pieces
+  (`chamfer_highlights()`, corner 6, line 2; start-menu outlines 1), cut on only two corners,
+  the same diagonal as the popups (`ACTIVE_DIAGONAL`, now top-right and bottom-left; see "Which
+  corners"), with the other two square (an L-shaped border). Colour classes and opacities
+  are Breeze's own. For `tasks`, Breeze marks a state's accent line with a higher group opacity
+  on one side's pieces (`north-` = bottom, `west-` = right, `east-` = left). That strongest
+  opacity is applied as a border band around the whole outline (all four edges and corners), so
+  the highlight is a closed chamfered outline instead of a single line; the faint fill is
+  unchanged, and `minimized` (no line in Breeze) stays borderless.
+  **Merged seams (taskbar only).** The task manager lays its buttons out with zero spacing (the
+  applet's grid has `spacing: 0`; the gap you may expect comes from the frame's own margins), so two
+  neighbours' borders touch and used to add up to a double-thick line, as a screenshot with two
+  open tasks showed. A theme cannot know which button has a neighbour (a state is picked only by
+  button state and panel edge), so each button's border on the sides where neighbours sit is
+  **half** as thick (`SEAM_SHARE = 0.5` in `plasma_chamfer.py`): two of them make one seam of normal
+  thickness, like tabs sharing an edge. For a horizontal panel (no prefix or `north-`) that is the
+  left and right border; for the `west-`/`east-` prefixes of a vertical panel it is top and bottom.
+  The cost: the first and last button have an outer side half as thick as their other borders. The
+  start menu's rows are not merged. Checked through KSvg with focus/attention/hover buttons placed
+  edge to edge, old against new; not yet seen on the live taskbar.
+  **Icon size / content margins.** The task manager subtracts the button frame's margins from the panel
+  thickness to get the icon size, so those margins must stay what stock Breeze gives. A prefix with no
+  `<prefix>-hint-*-margin` rects gets its margins from the *size of its pieces*, which is what happened
+  here: only Breeze's `normal` prefix has hints, so every other prefix (all of the `north-`, `west-`,
+  `east-` ones, which are the ones a top or side panel uses, plus `focus`, `hover`, `attention`,
+  `minimized`, `progress`) fell from Breeze's 4/3 to 6 on every side with the 6-unit chamfered pieces,
+  and the icons on a top panel shrank by 6 units. Fixed by writing explicit hint rects for every
+  replaced prefix with Breeze's values (`TASKS_MARGINS_*`, `VIEWITEM_MARGINS` in `gen_plasma_style.py`):
+  tasks 4/3/4/3 (left/top/right/bottom) for a horizontal panel, 3/4/3/4 for a vertical one, start menu
+  rows 5 on every side. Verified by measuring what KSvg reports for all 24 task prefixes in Breeze and in
+  the rebuilt file: identical (`scratch/plasma68/icon-snapshot-*.txt`; `scratch/plasma68/qtest/margins-run.sh
+  FILE prefix,prefix,...` repeats the measurement, e.g. after a Plasma update). The panel, tooltip and dialog
+  frames were never affected (their hints are kept). On this machine the top panel (id 473, 30 px, the
+  internal display: Plasma screen 1, `eDP-1`) is the one that uses the `north-` prefixes.
+  **Tight taskbar buttons (by request).** Reading the task manager's own code (its QML is embedded in the
+  applet's plugin) gives the exact rules for a horizontal panel: icon size = row height - (frame top +
+  bottom margins); button width (icons only) = row height + (left + right margins) x `iconSpacing`. So the
+  top/bottom margin is the room around the icon, and any left/right margin only makes the button wider than
+  tall (Breeze's 4/3/4/3 gives a button 8 wider than the row is tall). The buttons are now: top/bottom margin
+  `TASK_ICON_PAD` = 2 (the border thickness: the least that keeps the icon off the border, so the icon is 2
+  units bigger than with Breeze's 3) and left/right margin 0 (the button is as wide as it is tall); on a
+  vertical panel the roles swap. The bottom panel's `normal` prefix, which had Breeze's own hints (4 on every
+  side), is replaced too, so its icons grow by 4. A real-icon render showed the catch: a square icon's corner
+  sits `TASK_ICON_PAD` from the button's corner on both axes and the diagonal border's inner edge is at
+  (corner size + border) along x+y, so the icon clears it only if 2 x pad >= corner size + border; a 6-unit
+  chamfer cut into the terminal icon. Clearing it would need a taskbar chamfer of only
+  `TASKS_CLEAR_SIZE` = 2 (a barely visible bevel; a pad of 3 gives a 4-unit chamfer but icons only as big as
+  Breeze's). **By request the full 6-unit chamfer is kept** (`TASKS_HIGHLIGHT_SIZE = HIGHLIGHT_SIZE`), so an icon
+  that is a full square (the terminal icon) touches the diagonal border at its two cut corners, while icons with
+  rounded or transparent corners (the file manager's) are unaffected. Set `TASKS_HIGHLIGHT_SIZE =
+  TASKS_CLEAR_SIZE` for a chamfer that never touches an icon. `TASKS_TIGHT = False` restores Breeze's margins.
+  Checked by measuring all 24 prefixes through KSvg and by a layout emulation with real icons; not yet seen on
+  the live panels, and the emulation assumes the icon is centred in an icons-only button.
 
-The layout hints Plasma reads for the 9-slice margins and the blur-region mask (`hint-*`,
-`mask-*`) are untouched — confirmed byte-for-byte identical to stock Breeze, and the corner shapes
-are confirmed unchanged from stock Breeze too (only their fill was redirected to the gradient).
-`widgets/translucentbackground.svg` gets the same opacity drop but no border or gradient (it has
-no matching edge-highlight paths to reuse, and inventing new geometry there wasn't judged worth
-the added risk for a rarely-visible surface). `widgets/frame.svg`, `button.svg`, `lineedit.svg`
-and `listitem.svg` get the retint only, no border or gradient — they carry many more path variants
-for hover/focus/disabled states, and finding a reusable edge-highlight path in each would need the
-same per-file check done here, which wasn't done.
+`widgets/translucentbackground.svg` gets the opacity drop only (different authoring, no masks or
+shadows). `widgets/frame.svg`, `button.svg`, `lineedit.svg` and `listitem.svg` get the retint only,
+no border or gradient — they carry many path variants for hover/focus/disabled states and would
+need a per-file check. `widgets/toolbar.svg` keeps its earlier recolouring (not chamfered).
 
-Verified mechanically: XML validity, exactly 9 gradient references per file, exactly 4 border
-paths at `ColorScheme-ViewFocus`/opacity 0.88, zero leftover `opacity:0.85`, `mask-*`/`hint-*`
-byte-identical to stock Breeze, and corner shapes byte-identical to stock Breeze (chamfer
-correctly absent). Then rendered: the isolated `top` edge piece (fill rect + border path, with
-the file's own retinted stylesheet) in `rsvg-convert`, confirming the border resolves to each
-theme's accent colour rather than black, and that the rendered RGB matches the alpha-composite
-math (accent colour blended at 0.88 over the render background) to within antialiasing rounding
-for both Citadel and Omega. The full assembled canvas was **not** used for this check — these
-files' root SVG is itself a full author-time preview at a fixed pixel size containing every piece
-plus Plasma's own invisible layout markers (`hint-*`) in one flat document, and a generic renderer
-draws those markers as if they were visible content; only per-piece isolation renders reliably.
-Not applied live in this pass, per the standing constraint against broad live-desktop screenshots
-established earlier in this project after an incident risked exposing private on-screen content —
-see "Not done yet".
+**Header and footer bars** (`widgets/plasmoidheading.svg`: the user name/search row and the
+Applications/Places/power row of the start menu, and similar bars in other popups) are rebuilt by
+`chamfer_heading()`. Plasma lays them inside the popup's content rectangle, 4 units in from the
+frame, so Breeze's square/rounded corners could not follow the frame's diagonal border: they poked
+past it or filled the cut. Now the header's top corners and the footer's bottom corners are cut along
+the full diagonal of their 6-unit corner box, which runs parallel to the frame's inner border edge. The
+fill is one flat tint (theme `bg` at 0.35) rather than the frame gradient again, which had stacked a
+second translucent layer and restarted its gradient inside each bar; the divider is 1 unit in the
+frame's border colour. Checked in KSvg with a mock popup (frame + header + footer).
+
+Verified: all 9 pieces, 9 masks (where the source had masks), shadows and hints present in the
+built files; then each of the 15 frames was assembled into a stretched 9-slice preview PNG with
+`rsvg-convert` (pieces placed with `<use>` and per-piece scale transforms, which mimics
+FrameSvg's stretching) and the border, mitres and gradient checked by eye on dark and light
+backdrops. That is a simulation: it has not been checked in a live Plasma session yet, and
+`--install` has not been run for this redesign — see "Not done yet".
 
 ## Blur
 
-`kwin-effects-better-blur-dx` (2.5.1) is already installed and already the active blur effect on
-this machine (`~/.config/kwinrc`: `better_blur_dxEnabled=true`, stock `blurEnabled=false`) — nothing
-to turn on. It has no saved config section yet, meaning it's running on its own built-in defaults;
-those are the ones already confirmed to look right (this is what produced the frosted-panel look
-approved earlier), so this project doesn't touch its tuning rather than risk a regression with
-no documented default values to fall back to.
+`kwin-effects-better-blur-dx` is the active blur effect (`~/.config/kwinrc`:
+`better_blur_dxEnabled=true`, stock `blurEnabled=false`). **KWin loads effect plugins built for its own
+exact version**: after the Plasma 6.8 update the old build was refused (`journalctl --user -b
+_COMM=kwin_wayland -g rebuilt`) until it was rebuilt (2.6.0 or newer), and a plugin that failed to
+load is not retried by itself, so check `qdbus6 org.kde.KWin /Effects
+org.kde.kwin.Effects.isEffectLoaded better_blur_dx` and, if false, `loadEffect better_blur_dx`.
+
+Its settings (`[Effect-better-blur-dx]` in kwinrc) are `BlurStrength`, `Brightness`, `Contrast`,
+`Saturation`, `NoiseStrength`, `CornerRadius` and refraction options; there is **no tint or hue control**.
+To keep translucent surfaces on-palette instead of showing the backdrop's own colours, two things
+work together: the Plasma Style's blue fill gradient at 0.90 (above) and `Saturation=0.25` here, which
+turns the blurred backdrop mostly grey so the fill's blue is the dominant hue. The value was chosen
+without a documented range (the package ships no schema; the slider is labelled None to Strong), so
+treat 0.25 as a starting point: adjust it in System Settings > Window Management > Desktop Effects >
+Better Blur DX, or delete the `Saturation` line to return to the built-in default. The whole file
+as it was before is in `scratch/plasma68/kwinrc.backup-before-saturation` (scratch, not committed).
 
 What this theme contributes to blur is transparency for it to show through: the panel, tooltip,
 notification/dialog and translucent-popup backgrounds all lower their fill opacity (above), and
@@ -242,15 +349,21 @@ tuning — is set by Panel Colorizer's `nativePanel.background.opacity`, which m
 the active desktoptheme draws. `~/.config/panel-colorizer/presets/ME-Panel-Glass/settings.json`
 (applied for a visible, non-maximized window — the "Glass" state) had this at `0`, which is full
 transparency and masks the Plasma Style's own tint entirely regardless of what the SVG says; it's
-now `0.65`, matching this theme's own `BASE_FILL_OPACITY` so the panel reads at the same
-translucency as the clock bar and the other HUD widgets while blur still shows through. The
-`ME-Panel-Opaque` (fullscreen/maximized) and `ME-Panel-Clear` (blank desktop, fully transparent)
-presets are untouched. `kwin-effects-better-blur-dx`'s own sliders (`BlurStrength`, `Contrast`,
-`Brightness`, `Saturation`, ...) were deliberately left alone: they're real keys (recovered from
-the compiled config binary via `strings`, since it ships no `.kcfg`), but neither their kwinrc
-group name nor their safe default/range is confirmed, and the effect is already active and already
-approved at its own built-in defaults — panel opacity is the correct, already-documented lever for
-"readable but translucent," not an unconfirmed blur-strength guess.
+then `0.65` (chosen to match the Plasma Style's old 0.65), and is now `1`. Because this value
+multiplies the SVG's own alpha, `0.65` made the panel's effective fill 0.90 x 0.65 = ~0.59, lighter
+than the popups (0.90); at `1` the Glass panel is exactly the style's 0.90, the same as
+`ME-Panel-Opaque` (already `1`). The two presets are now equivalent in tint; `ME-Panel-Clear`
+(blank desktop, fully transparent) is untouched. The Glass preset's previous version is in
+`scratch/plasma68/ME-Panel-Glass.settings.backup.json` (scratch, not committed). Panel Colorizer
+re-reads a preset when it is applied, so restart plasmashell (or reapply the preset) to see it.
+
+The HUD widgets' own PNG backgrounds are **not** edited and stay as they are; the aim is only that the
+translucent-plus-blurred surfaces of the Plasma shell (panel, popups, tooltips, OSDs) land on a
+saturated blue like the clock bar's. (A first attempt scaled the HUD art's alpha; that was reverted
+with `git checkout`, and the unused adjusted copies in `scratch/plasma68/hud-assets/` can be
+deleted.) Every blurred window also gets the `Saturation` setting above, since that is a property
+of the blur effect. Konsole and the Kvantum art have no transparency (Konsole `Opacity=1`; every
+Kvantum fill is opaque), so there was nothing to change there.
 
 ## Icons: YAMIS Citadel and YAMIS Omega
 
