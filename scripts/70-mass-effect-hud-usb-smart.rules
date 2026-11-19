@@ -1,4 +1,4 @@
-# Lets the logged-in user read SMART data (the drive's temperature) from ONE drive, so the Mass Effect HUD's
+# Lets the logged-in user read SMART data (the drive's temperature) from ONE drive, so the Normandy HUD's
 # storage panel can run `smartctl` on it without root: SanDisk Portable SSD, USB id 0781:55bb.
 #
 # "uaccess" is the standard desktop mechanism: systemd-logind adds an ACL for whoever is logged in at the

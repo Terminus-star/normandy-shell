@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=WM Tab Indicator
+Name=Normandy Tabbar
 Comment=Toggle the top tab bar that lists the windows on the current desktop
-Exec=~/Projects/mass-effect-hud/tab-indicator/wm-tab-indicator-toggle.sh
-Icon=~/Projects/mass-effect-hud/tab-indicator/assets/n7-icon.png
+Exec=~/Projects/normandy-shell/tab-indicator/normandy-tabbar-toggle.sh
+Icon=~/Projects/normandy-shell/tab-indicator/assets/n7-icon.png
 Terminal=false
 Categories=Utility;
 Keywords=tabs;windows;indicator;alt-tab;bar;

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Normandy (all-in-one)
+Comment=Start or stop the HUD, panel and tab bar together in one process (stops the separate programs first)
+Exec=~/Projects/normandy-shell/host/normandy-host-toggle.sh
+Icon=~/Projects/normandy-shell/assets/n7-icon.png
+Terminal=false
+Categories=Utility;
+Keywords=hud;panel;normandy;host;
+StartupNotify=false

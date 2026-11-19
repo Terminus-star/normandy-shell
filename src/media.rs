@@ -148,6 +148,8 @@ pub struct Player {
     /// MPRIS `DesktopEntry` ("brave-browser"): the app's desktop-file id, which is usually also
     /// its window's class / app id, so it is how the compositor backends find the window.
     desktop_entry: String,
+    /// The player says it can be told to quit (MPRIS `CanQuit`): the widget's X then offers `Quit` (see `quittable`).
+    can_quit: bool,
     pub status: Status,
     pub title: String,
     pub artist: String,
@@ -246,6 +248,7 @@ impl Player {
             owner,
             identity,
             desktop_entry: String::new(),
+            can_quit: false,
             status: Status::Stopped,
             title: String::new(),
             artist: String::new(),
@@ -598,7 +601,7 @@ async fn fetch_art(url: &str) -> Option<Pixbuf> {
     if !url.starts_with("https://") {
         return None;
     }
-    let dir = glib::user_runtime_dir().join("mass-effect-hud-art");
+    let dir = glib::user_runtime_dir().join("normandy-hud-art");
     std::fs::create_dir_all(&dir).ok()?;
     let mut hasher = DefaultHasher::new();
     url.hash(&mut hasher);
@@ -759,6 +762,17 @@ fn browser_family(p: &Player) -> Option<&'static str> {
     }
 }
 
+/// An entry the widget's X may send `Quit` to: it says it can quit, and it is not a web browser. Quitting a browser
+/// would close every tab and window it has, so a browser entry (its own, or a plasma-browser-integration / mprisence
+/// bridge entry) never qualifies; browser tabs are closed through MPRIS-PRIME's `CloseTab` instead.
+fn quittable(p: &Player) -> bool {
+    let named_browser = || {
+        let names = format!("{} {}", p.desktop_entry, p.identity).to_lowercase();
+        ["firefox", "floorp", "chrom", "brave", "vivaldi", "opera", "edge", "librewolf", "zen"].iter().any(|n| names.contains(n))
+    };
+    p.can_quit && p.kind() == Kind::Native && browser_family(p).is_none() && !named_browser()
+}
+
 /// Two entries can only be one playback if they are not known to be different browsers
 /// (a Firefox-family player playing the same-length track as a Chromium tab is a coincidence).
 fn browsers_compatible(a: &Player, b: &Player) -> bool {
@@ -815,6 +829,8 @@ pub struct View {
     /// What the browser says about the tab: "ready", "loading", "asleep", "reviving" or "stuck". Empty when the
     /// playback is not a browser tab of MPRIS-PRIME (nothing is known, and the tab buttons are not offered).
     pub phase: String,
+    /// The X button can close it: an MPRIS-PRIME tab (the browser closes the tab) or mpv (it quits).
+    pub closable: bool,
 }
 
 /// The words the browser extension reports for a tab (`prime:phase`).
@@ -852,6 +868,51 @@ pub struct RaisePlan {
     pub window: WindowHint,
 }
 
+/// The MPRIS name mpv-mpris publishes (a suffix ".instance<pid>" is added when several mpv run).
+const MPV_BUS_NAME: &str = "org.mpris.MediaPlayer2.mpv";
+
+/// True for mpv-mpris's bus name, with or without its ".instance-..." suffix.
+fn is_mpv_name(name: &str) -> bool {
+    name == MPV_BUS_NAME || name.strip_prefix(MPV_BUS_NAME).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// What one mpv window reported about itself (`assets/mpv/normandy-shell.lua`): MPRIS has no notion of focus or of
+/// which monitor a window is on, so the script tells the HUD directly (`MediaState::set_mpv_state`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MpvWindow {
+    pub focused: bool,
+    pub fullscreen: bool,
+    /// The outputs the window is on ("DP-1", ...), the same names GDK gives a monitor's connector.
+    pub displays: Vec<String>,
+}
+
+/// Parses one report of the mpv script: "<pid> focused|unfocused fullscreen|windowed <displays>" (displays comma
+/// separated, "-" when unknown), or "<pid> gone". Returns the pid and the window, None for the window when it is gone.
+/// None for text that is not a report.
+pub fn parse_mpv_state(text: &str) -> Option<(u32, Option<MpvWindow>)> {
+    let mut words = text.split_whitespace();
+    let pid: u32 = words.next()?.parse().ok()?;
+    let focus = words.next()?;
+    if focus == "gone" {
+        return Some((pid, None));
+    }
+    let focused = match focus {
+        "focused" => true,
+        "unfocused" => false,
+        _ => return None,
+    };
+    let fullscreen = match words.next()? {
+        "fullscreen" => true,
+        "windowed" => false,
+        _ => return None,
+    };
+    let displays = match words.next() {
+        None | Some("-") => Vec::new(),
+        Some(list) => list.split(',').filter(|d| !d.is_empty()).map(str::to_string).collect(),
+    };
+    Some((pid, Some(MpvWindow { focused, fullscreen, displays })))
+}
+
 #[derive(Default)]
 pub struct MediaState {
     /// Every running entry, sorted by bus name. One playback can appear as several entries
@@ -874,6 +935,12 @@ pub struct MediaState {
     dead: HashMap<String, Instant>,
     /// Entries that were sent Play, were ready, and did not start within `READY_PATIENCE`, with when (a first strike).
     strikes: HashMap<String, Instant>,
+    /// mpv windows by process id, as their script reports them (see `MpvWindow`).
+    mpv: HashMap<u32, MpvWindow>,
+    /// The outputs that have a fullscreen window on the CURRENT virtual desktop, as KWin reports them (through the tab
+    /// indicator's KWin script, see `set_desktop_fullscreen_outputs`). None until a first report: then mpv's own report
+    /// decides alone.
+    desktop_fullscreen_outputs: Option<Vec<String>>,
     /// True once the user has picked a playback by hand: auto-follow of "whichever is playing"
     /// then stops until that playback goes away.
     manual: bool,
@@ -1140,6 +1207,7 @@ impl MediaState {
                 let reported = || group.iter().map(|&i| self.players[i].phase.as_str()).filter(|p| phase_known(p));
                 reported().find(|p| phase_label(p).is_some()).or_else(|| reported().next()).unwrap_or("").to_string()
             },
+            closable: group.iter().any(|&i| self.players[i].bus_name.starts_with(PRIME_PREFIX) || quittable(&self.players[i])),
         })
     }
 
@@ -1156,6 +1224,53 @@ impl MediaState {
         let Some(group) = self.usable_group_of(name) else { return String::new() };
         let reported = || group.iter().map(|&i| self.players[i].phase.as_str()).filter(|p| phase_known(p));
         reported().find(|p| phase_label(p).is_some()).or_else(|| reported().next()).unwrap_or("").to_string()
+    }
+
+    /// Takes one report of the mpv script (`parse_mpv_state`). False for text that is not a report.
+    pub fn set_mpv_state(&mut self, text: &str) -> bool {
+        let Some((pid, window)) = parse_mpv_state(text) else { return false };
+        match window {
+            Some(w) => self.mpv.insert(pid, w),
+            None => self.mpv.remove(&pid),
+        };
+        true
+    }
+
+    /// The media entry of the mpv window that has the keyboard focus, if one does and mpv-mpris publishes it: the
+    /// plugin runs inside mpv, so its bus connection belongs to mpv's own process id.
+    pub fn focused_mpv_entry(&self) -> Option<String> {
+        let (&pid, _) = self.mpv.iter().find(|(_, w)| w.focused)?;
+        let groups = self.groups();
+        self.players
+            .iter()
+            .enumerate()
+            .find(|(i, p)| p.conn_pid == Some(pid) && groups.iter().any(|g| g.contains(i)))
+            .map(|(_, p)| p.bus_name.clone())
+    }
+
+    /// The process id of the selected playback if it is an mpv (mpv-mpris publishes "org.mpris.MediaPlayer2.mpv", or
+    /// "...mpv.instance<pid>" when several run; the plugin runs inside mpv, so its connection's pid is mpv's).
+    pub fn selected_mpv_pid(&self) -> Option<u32> {
+        self.members_by(&[Kind::Native]).into_iter().find(|p| is_mpv_name(&p.bus_name)).and_then(|p| p.conn_pid)
+    }
+
+    /// The entry of the selected playback the X button sends `Quit` to (see `quittable`), if any.
+    pub fn quit_target(&self) -> Option<String> {
+        self.members_by(&[Kind::Native]).into_iter().find(|p| quittable(p)).map(|p| p.bus_name.clone())
+    }
+
+    /// The outputs a fullscreen mpv covers right now and that you can SEE: the HUD keeps its pop-up off those monitors.
+    /// mpv says it is fullscreen and on which outputs, but not on which virtual desktop; KWin says which outputs have a
+    /// fullscreen window on the desktop you are on. An output counts only when both agree, so a fullscreen mpv left on
+    /// another desktop does not stop the pop-up. Without any KWin report yet, mpv's report decides alone.
+    pub fn fullscreen_mpv_displays(&self) -> Vec<String> {
+        let visible = |d: &String| self.desktop_fullscreen_outputs.as_ref().is_none_or(|outs| outs.contains(d));
+        self.mpv.values().filter(|w| w.fullscreen).flat_map(|w| w.displays.iter().cloned()).filter(visible).collect()
+    }
+
+    /// KWin's report of which outputs have a fullscreen window on the current desktop.
+    pub fn set_desktop_fullscreen_outputs(&mut self, outputs: Vec<String>) {
+        self.desktop_fullscreen_outputs = Some(outputs);
     }
 
     /// Which bus name a command should go to: Next/Previous to an entry that says it can skip
@@ -1470,9 +1585,19 @@ pub struct Media {
     /// The entry a Play was sent to while its tab is asleep, loading or being woken, until it plays, gives up or is
     /// declared dead (`watch_start`). While set, the owner keeps the widget popped up and the entry selected.
     waiting: RefCell<Option<String>>,
+    /// The soft-loop clock (see `start`), kept so `shutdown` can remove it.
+    soft_loop_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl Media {
+    /// Stops the soft-loop clock and drops the D-Bus signal subscriptions, so nothing reaches this client any more.
+    pub fn shutdown(&self) {
+        if let Some(id) = self.soft_loop_timer.borrow_mut().take() {
+            id.remove();
+        }
+        self.subscriptions.borrow_mut().clear();
+    }
+
     /// True once after a fallback happened, then false again.
     /// True while a Play is waiting for a tab to wake up (see `waiting`).
     pub fn is_waking(&self) -> bool {
@@ -1495,18 +1620,20 @@ impl Media {
             subscriptions: RefCell::new(Vec::new()),
             dead_press: Cell::new(false),
             waiting: RefCell::new(None),
+            soft_loop_timer: RefCell::new(None),
         });
         media.subscribe();
         media.discover();
         // The HUD-run loop needs a clock; a weak reference so this timer never keeps `Media` alive.
         let weak = Rc::downgrade(&media);
-        glib::timeout_add_local(Duration::from_millis(SOFT_LOOP_TICK_MS), move || match weak.upgrade() {
+        let timer = glib::timeout_add_local(Duration::from_millis(SOFT_LOOP_TICK_MS), move || match weak.upgrade() {
             Some(media) => {
                 media.soft_loop_tick();
                 glib::ControlFlow::Continue
             }
             None => glib::ControlFlow::Break,
         });
+        *media.soft_loop_timer.borrow_mut() = Some(timer);
         Some(media)
     }
 
@@ -1707,6 +1834,44 @@ impl Media {
         });
     }
 
+    /// Minimizes the selected playback's window if it is an mpv (`minimized` true), or brings it back as it was
+    /// (false). The media keys do this for mpv: a key pause hides the film, the Play key returns it.
+    pub fn set_selected_mpv_minimized(&self, minimized: bool) {
+        let Some(pid) = self.state.try_borrow().ok().and_then(|s| s.selected_mpv_pid()) else { return };
+        compositor::set_minimized(&self.connection, pid, minimized);
+    }
+
+    /// A report from the mpv script (see `MediaState::set_mpv_state`).
+    pub fn set_mpv_state(&self, text: &str) {
+        let Ok(mut state) = self.state.try_borrow_mut() else { return };
+        if state.set_mpv_state(text) {
+            drop(state);
+            (self.on_change)();
+        }
+    }
+
+    /// Selects the focused mpv window's entry, so the media keys act on it. False when no mpv has the focus (or it is
+    /// not on the bus: mpv-mpris missing).
+    pub fn select_focused_mpv(&self) -> bool {
+        let Ok(mut state) = self.state.try_borrow_mut() else { return false };
+        match state.focused_mpv_entry() {
+            Some(name) => state.select_named(&name),
+            None => false,
+        }
+    }
+
+    /// KWin's report of the outputs with a fullscreen window on the current desktop (see `MediaState`).
+    pub fn set_desktop_fullscreen_outputs(&self, outputs: Vec<String>) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.set_desktop_fullscreen_outputs(outputs);
+        }
+    }
+
+    /// The outputs a fullscreen mpv covers (see `MediaState::fullscreen_mpv_displays`).
+    pub fn fullscreen_mpv_displays(&self) -> Vec<String> {
+        self.state.try_borrow().map(|s| s.fullscreen_mpv_displays()).unwrap_or_default()
+    }
+
     /// The HUD's "sleep" button: the browser discards the selected tab now (frees its memory; Play wakes it).
     /// Does nothing for a playback that is not an MPRIS-PRIME tab.
     pub fn discard_selected(&self) {
@@ -1716,7 +1881,27 @@ impl Media {
     /// The HUD's X button: closes the selected tab in the browser (Ctrl+Shift+T there brings it back). It used to only
     /// hide the entry (`Forget`), which a tab that was still playing undid at once.
     pub fn close_selected(&self) {
-        self.call_dev("CloseTab");
+        let (tab, quit) = {
+            let state = self.state.borrow();
+            (state.prime_target(), state.quit_target())
+        };
+        if tab.is_some() {
+            self.call_dev("CloseTab");
+        } else if let Some(name) = quit {
+            // MPRIS's standard Quit, for a player that says it can quit (mpv exits as if you pressed q in it).
+            self.connection.call(
+                Some(&name),
+                MPRIS_PATH,
+                ROOT_IFACE,
+                "Quit",
+                None,
+                None,
+                gio::DBusCallFlags::NONE,
+                CALL_TIMEOUT_MS,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        }
     }
 
     fn call_dev(&self, method: &str) {
@@ -1988,9 +2173,14 @@ impl Media {
                 .await
                 .and_then(|v| v.get::<String>())
                 .unwrap_or_default();
+            let can_quit = get_prop(&this.connection, &name, ROOT_IFACE, "CanQuit")
+                .await
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or(false);
             let conn_pid = connection_pid(&this.connection, &owner).await;
             let mut player = Player::new(name.clone(), owner, identity);
             player.desktop_entry = desktop_entry;
+            player.can_quit = can_quit;
             player.conn_pid = conn_pid;
             player.apply(&props);
             {
@@ -2483,6 +2673,98 @@ mod tests {
         assert_eq!(st.prime_target(), None, "a player that is not a browser tab has no tab buttons");
         st.selected = Some("org.mpris.MediaPlayer2.mpris_prime.p1_t7".into());
         assert_eq!(st.prime_target().as_deref(), Some("org.mpris.MediaPlayer2.mpris_prime.p1_t7"));
+    }
+
+    #[test]
+    fn the_mpv_script_reports_are_parsed() {
+        assert_eq!(
+            parse_mpv_state("4242 focused fullscreen DP-1,HDMI-A-1"),
+            Some((4242, Some(MpvWindow { focused: true, fullscreen: true, displays: vec!["DP-1".into(), "HDMI-A-1".into()] })))
+        );
+        assert_eq!(parse_mpv_state("7 unfocused windowed -"), Some((7, Some(MpvWindow::default()))));
+        assert_eq!(parse_mpv_state("7 unfocused windowed"), Some((7, Some(MpvWindow::default()))), "displays may be missing");
+        assert_eq!(parse_mpv_state("7 gone"), Some((7, None)));
+        assert_eq!(parse_mpv_state("seven focused fullscreen"), None);
+        assert_eq!(parse_mpv_state("7 sleepy fullscreen"), None);
+        assert_eq!(parse_mpv_state(""), None);
+    }
+
+    #[test]
+    fn the_focused_mpv_is_found_by_its_process_and_its_fullscreen_display_is_listed() {
+        let mut st = MediaState::default();
+        let mut mpv = Player::new("org.mpris.MediaPlayer2.mpv".into(), ":1.9".into(), "mpv".into());
+        mpv.title = "Film".into();
+        mpv.length_us = 1_000_000;
+        mpv.status = Status::Paused;
+        mpv.conn_pid = Some(4242);
+        mpv.can_quit = true;
+        let mut tab = Player::new("org.mpris.MediaPlayer2.mpris_prime.p1_t7".into(), ":1.1".into(), "Youtube".into());
+        tab.title = "Song".into();
+        tab.length_us = 1_000_000;
+        tab.status = Status::Playing;
+        st.players = vec![mpv, tab];
+        st.reselect();
+        assert_eq!(st.focused_mpv_entry(), None, "no report yet: mpv gets no priority");
+        assert!(st.set_mpv_state("4242 unfocused fullscreen DP-1"));
+        assert_eq!(st.focused_mpv_entry(), None, "fullscreen but not focused: no priority");
+        assert_eq!(st.fullscreen_mpv_displays(), vec!["DP-1".to_string()], "but its monitor gets no pop-up");
+        assert!(st.set_mpv_state("4242 focused fullscreen DP-1"));
+        assert_eq!(st.focused_mpv_entry().as_deref(), Some("org.mpris.MediaPlayer2.mpv"));
+        // KWin: the current desktop has a fullscreen window on DP-1 -> still hidden there; it moves to another desktop
+        // (KWin reports no fullscreen output on the desktop you are on) -> the pop-up shows again
+        st.set_desktop_fullscreen_outputs(vec!["DP-1".into()]);
+        assert_eq!(st.fullscreen_mpv_displays(), vec!["DP-1".to_string()], "fullscreen on the desktop you are on");
+        st.set_desktop_fullscreen_outputs(vec![]);
+        assert!(st.fullscreen_mpv_displays().is_empty(), "you switched to another desktop: the pop-up shows");
+        st.set_desktop_fullscreen_outputs(vec!["HDMI-A-1".into()]);
+        assert!(st.fullscreen_mpv_displays().is_empty(), "a fullscreen window on another monitor does not count for DP-1");
+        st.set_desktop_fullscreen_outputs(vec!["DP-1".into()]);
+        assert!(st.set_mpv_state("4242 focused windowed DP-1"));
+        assert!(st.fullscreen_mpv_displays().is_empty(), "windowed: the pop-up may show there again");
+        assert!(st.select_named("org.mpris.MediaPlayer2.mpv"), "what Media::select_focused_mpv does on a key press");
+        assert_eq!(st.selected_mpv_pid(), Some(4242), "mpv is selected");
+        assert!(st.current_view().is_some_and(|v| v.closable), "the X is offered for mpv");
+        assert_eq!(st.quit_target().as_deref(), Some("org.mpris.MediaPlayer2.mpv"));
+        assert!(is_mpv_name("org.mpris.MediaPlayer2.mpv.instance-eoPpjTbJ"));
+        assert!(!is_mpv_name("org.mpris.MediaPlayer2.mpvlike"), "only mpv itself");
+        assert!(st.select_named("org.mpris.MediaPlayer2.mpris_prime.p1_t7"));
+        assert_eq!(st.selected_mpv_pid(), None, "a browser tab is not mpv");
+        assert!(st.set_mpv_state("4242 gone"));
+        assert_eq!(st.focused_mpv_entry(), None);
+        assert!(!st.set_mpv_state("nonsense"));
+    }
+
+    #[test]
+    fn any_player_that_can_quit_gets_the_x_but_never_a_browser() {
+        let player = |bus: &str, identity: &str, desktop: &str, can_quit: bool| {
+            let mut p = Player::new(bus.into(), ":1.5".into(), identity.into());
+            p.desktop_entry = desktop.into();
+            p.can_quit = can_quit;
+            p
+        };
+        assert!(quittable(&player("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", true)));
+        assert!(quittable(&player("org.mpris.MediaPlayer2.vlc", "VLC media player", "vlc", true)));
+        assert!(!quittable(&player("org.mpris.MediaPlayer2.vlc", "VLC media player", "vlc", false)), "it must say it can quit");
+        assert!(!quittable(&player("org.mpris.MediaPlayer2.brave", "Brave", "brave-browser", true)), "a browser's own entry");
+        assert!(!quittable(&player("org.mpris.MediaPlayer2.firefox.instance_1_2", "Mozilla Firefox", "firefox", true)));
+        assert!(!quittable(&player("org.mpris.MediaPlayer2.zen", "Zen", "zen", true)), "matched by its name too");
+        assert!(
+            !quittable(&player("org.mpris.MediaPlayer2.plasma-browser-integration", "Brave", "", true)),
+            "a browser bridge entry"
+        );
+
+        let mut st = MediaState::default();
+        let mut spotify = player("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", true);
+        spotify.title = "Song".into();
+        spotify.length_us = 1_000_000;
+        spotify.status = Status::Playing;
+        st.players = vec![spotify];
+        st.reselect();
+        assert!(st.current_view().is_some_and(|v| v.closable));
+        assert_eq!(st.quit_target().as_deref(), Some("org.mpris.MediaPlayer2.spotify"));
+        st.players[0].can_quit = false;
+        assert!(st.current_view().is_some_and(|v| !v.closable), "no X for a player that cannot quit");
+        assert_eq!(st.quit_target(), None);
     }
 
     /// Two tabs: "wake" (the one being played) and "good" (played properly before); `phase` is wake's phase.

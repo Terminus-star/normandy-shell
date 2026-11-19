@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Normandy HUD
+Comment=Toggle the Normandy desktop HUD on or off
+Exec=~/Projects/normandy-shell/normandy-hud-toggle.sh
+Icon=~/Projects/normandy-shell/assets/n7-icon.png
+Terminal=false
+Categories=Utility;
+Keywords=hud;normandy;widget;
+NoDisplay=false
+StartupNotify=false

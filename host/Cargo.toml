@@ -1,0 +1,14 @@
+[package]
+name = "normandy-host"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11" }
+glib = "0.22"
+libc = "0.2"
+normandy-common = { path = "../common" }
+normandy-hud = { path = ".." }
+normandy-panel = { path = "../panel" }
+normandy-tabbar = { path = "../tab-indicator" }

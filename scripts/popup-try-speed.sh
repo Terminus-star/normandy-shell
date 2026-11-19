@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tries the media pop-up's SLIDE-IN speed: writes ~/.config/mass-effect-hud/popup.conf with the speed you give
+# Tries the media pop-up's SLIDE-IN speed: writes ~/.config/normandy-shell/popup.conf with the speed you give
 # (the HUD re-reads that file at every pop-up, so no restart is needed once the HUD runs the build that has
 # slow_in) and starts the pop-up.
 #
@@ -18,9 +18,9 @@ set -u
 
 SLOW_OUT="${SLOW_OUT:-1.6}"
 HOLD="${HOLD:-2.0}"
-CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mass-effect-hud"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/normandy-shell"
 CONF="$CONF_DIR/popup.conf"
-APP=io.github.terminus_star.MassEffectHud
+APP=io.github.terminus_star.NormandyHud
 
 what="${1:-}"
 style="${2:-sddm}"

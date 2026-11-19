@@ -1,8 +1,17 @@
 [package]
-name = "mass-effect-hud"
+name = "normandy-hud"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
+
+# The HUD is a library (src/lib.rs, the HudModule) with a thin program on top (src/main.rs).
+[lib]
+name = "normandy_hud"
+path = "src/lib.rs"
+
+[[bin]]
+name = "normandy-hud"
+path = "src/main.rs"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11" }
@@ -12,3 +21,10 @@ gtk4-layer-shell = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # For statvfs() only (disk space) — everything else still comes straight from /proc and /sys.
 libc = "0.2"
+normandy-common = { path = "common" }
+
+# One Cargo workspace (one shared target/ build folder) for the separate programs and the library they share:
+# the HUD (this package), the panel (panel/), the tab indicator (tab-indicator/), and common/.
+[workspace]
+members = [".", "common", "panel", "tab-indicator", "host"]
+resolver = "2"

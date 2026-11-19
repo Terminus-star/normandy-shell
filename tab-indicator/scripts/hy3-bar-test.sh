@@ -21,7 +21,7 @@ APP="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$APP/shots/hy3"
 CONF="$APP/hypr/test.lua"
 SKIN="$APP/hypr/hy3-skin.lua"
-BIN="$APP/target/debug/wm-tab-indicator"
+BIN="$APP/target/debug/normandy-tabbar"
 PLUGIN=/usr/lib/libhy3.so
 
 if [ -z "${WM_TAB_PRIVATE_BUS:-}" ]; then
@@ -100,10 +100,10 @@ req monitors > "$OUT/2-monitors.txt"
 # 3. the tab bar, and a listener for its visibility signal
 "$BIN" > "$OUT/tabbar.log" 2>&1 &
 PIDS+=($!)
-gdbus monitor --session --dest io.github.terminus_star.WmTabIndicatorService > "$OUT/signals.txt" 2>&1 &
+gdbus monitor --session --dest io.github.terminus_star.NormandyTabbarService > "$OUT/signals.txt" 2>&1 &
 PIDS+=($!)
 sleep 2
-{ echo "IsVisible at start:"; gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible; } > "$OUT/3-visible-start.txt" 2>&1
+{ echo "IsVisible at start:"; gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible; } > "$OUT/3-visible-start.txt" 2>&1
 
 # 4. three tabs on the first output
 for n in A B C; do
@@ -116,7 +116,7 @@ grim -o WAYLAND-1 "$OUT/4-screen1.png"
 grim -o EXT-1 "$OUT/4-screen2-empty.png"
 tabs > "$OUT/4-tabs.txt"
 req clients > "$OUT/4-clients.txt"
-{ echo "IsVisible with a 3-tab group:"; gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible; } > "$OUT/4-visible.txt" 2>&1
+{ echo "IsVisible with a 3-tab group:"; gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible; } > "$OUT/4-visible.txt" 2>&1
 
 # 5. two tabs on the second output
 req 'dispatch hl.dsp.focus({ monitor = "EXT-1" })' > "$OUT/5-focus-monitor.txt"
@@ -147,6 +147,6 @@ sleep 1
 tabs > "$OUT/7-tabs.txt"
 grim -o WAYLAND-1 "$OUT/7-screen1.png"
 grim -o EXT-1 "$OUT/7-screen2-fullscreen.png"
-{ echo "IsVisible after fullscreen on screen 1 (screen 2's bar is still up, so true):"; gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible; } > "$OUT/7-visible.txt" 2>&1
+{ echo "IsVisible after fullscreen on screen 1 (screen 2's bar is still up, so true):"; gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible; } > "$OUT/7-visible.txt" 2>&1
 
 echo "done" >> "$OUT/run.txt"

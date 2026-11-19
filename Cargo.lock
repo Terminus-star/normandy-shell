@@ -552,18 +552,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "953f07c43838f8e6f9758cab68bf5bed85465e7587ebe0b823f1bcd81978ad3a"
 
 [[package]]
-name = "mass-effect-hud"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "gdk-pixbuf",
- "glib",
- "gtk4",
- "gtk4-layer-shell",
- "libc",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -576,6 +564,63 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "normandy-common"
+version = "0.1.0"
+dependencies = [
+ "gdk-pixbuf",
+ "glib",
+ "gtk4",
+ "libc",
+]
+
+[[package]]
+name = "normandy-host"
+version = "0.1.0"
+dependencies = [
+ "glib",
+ "gtk4",
+ "libc",
+ "normandy-common",
+ "normandy-hud",
+ "normandy-panel",
+ "normandy-tabbar",
+]
+
+[[package]]
+name = "normandy-hud"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "gdk-pixbuf",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
+ "normandy-common",
+]
+
+[[package]]
+name = "normandy-panel"
+version = "0.1.0"
+dependencies = [
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "normandy-common",
+]
+
+[[package]]
+name = "normandy-tabbar"
+version = "0.1.0"
+dependencies = [
+ "gio",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
 ]
 
 [[package]]

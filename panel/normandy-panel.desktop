@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Normandy Panel (testing)
+GenericName=Desktop bar
+Comment=Start or stop the Normandy panel (panel/ in the normandy-shell project)
+Exec=~/Projects/normandy-shell/panel/normandy-panel-toggle.sh
+Icon=systems-alliance
+Terminal=false
+Categories=Utility;
+StartupNotify=false

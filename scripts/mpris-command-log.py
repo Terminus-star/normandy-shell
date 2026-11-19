@@ -5,7 +5,7 @@ SetPosition, ...) with WHO sent it, so a "tabs fight each other" incident can be
 
     15:04:05.123  hud(pid 1234)           -> t1542782611  Pause
 
-The sender is looked up from the bus (`busctl list`): the HUD shows as mass-effect-hud, KDE's media-key service as
+The sender is looked up from the bus (`busctl list`): the HUD shows as normandy-hud, KDE's media-key service as
 kded6, the browser's own media controls as brave, and so on. Commands the BROWSER EXTENSION sends to a page (its own
 retries) are not on the bus: read those from the host's `Diag` (the `events` list, see MPRIS-PRIME's README).
 

@@ -26,8 +26,8 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 
 /// The HUD's own component in KDE's shortcut registry, as shown in System Settings > Shortcuts.
-const COMPONENT: &str = "mass-effect-hud";
-const COMPONENT_FRIENDLY: &str = "Mass Effect HUD";
+const COMPONENT: &str = "normandy-hud";
+const COMPONENT_FRIENDLY: &str = "Normandy HUD";
 /// Qt::Key_MediaPlay and Qt::Key_MediaPause, as KDE reports them for its own Play/Pause and Pause actions (read
 /// with `shortcutKeys`: 16777344 and 16777349).
 const KEY_MEDIA_PLAY: i32 = 16_777_344;
@@ -56,7 +56,7 @@ const ARROWS: [(&str, &str, i32); 2] = [
 /// them) when this file exists. `scripts/media-keys-to-hud.sh enable` creates it together with releasing KDE's own
 /// binding, and `disable` removes it, so the two always change together.
 pub fn marker_in(config_home: &std::path::Path) -> std::path::PathBuf {
-    config_home.join("mass-effect-hud").join("media-keys-owned")
+    config_home.join("normandy-shell").join("media-keys-owned")
 }
 
 /// True when the user has handed the Play/Pause and Pause keys to the HUD.
@@ -317,14 +317,14 @@ mod tests {
     #[test]
     fn the_opt_in_marker_lives_next_to_the_popup_config() {
         let p = marker_in(std::path::Path::new("/home/x/.config"));
-        assert_eq!(p, std::path::Path::new("/home/x/.config/mass-effect-hud/media-keys-owned"));
+        assert_eq!(p, std::path::Path::new("/home/x/.config/normandy-shell/media-keys-owned"));
     }
 
     #[test]
     fn the_component_path_follows_the_daemons_rule() {
         assert_eq!(component_path("mediacontrol"), "/component/mediacontrol");
         assert_eq!(component_path("org.kde.dolphin.desktop"), "/component/org_kde_dolphin_desktop");
-        assert_eq!(component_path("mass-effect-hud"), "/component/mass_effect_hud");
+        assert_eq!(component_path("normandy-hud"), "/component/normandy_hud");
         assert_eq!(component_path("a b|c"), "/component/a_b_c");
     }
 
@@ -333,7 +333,7 @@ mod tests {
         for (action, description, _) in ACTIONS.iter().chain(ARROWS.iter()) {
             let id = action_id(action, description);
             assert_eq!(id.len(), 4);
-            assert_eq!(id[0], "mass-effect-hud");
+            assert_eq!(id[0], "normandy-hud");
             assert_eq!(id[1], *action);
             assert_eq!(id[3], *description);
         }

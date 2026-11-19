@@ -12,20 +12,32 @@
 // outbound. The Rust binary must already own that D-Bus name before this script runs a
 // single push, or the very first call silently goes nowhere.
 
-// SERVICE is deliberately NOT "io.github.terminus_star.WmTabIndicator" (the Rust binary's own
+// SERVICE is deliberately NOT "io.github.terminus_star.NormandyTabbar" (the Rust binary's own
 // application_id) — GTK's own Application machinery already owns that name for its
 // single-instance handling, confirmed empirically when the Rust side's own
 // bus_own_name lost that race. This must match DBUS_NAME in main.rs exactly.
-const SERVICE = "io.github.terminus_star.WmTabIndicatorService";
-const PATH = "/io/github/terminus_star/WmTabIndicator";
-const IFACE = "io.github.terminus_star.WmTabIndicator";
+const SERVICE = "io.github.terminus_star.NormandyTabbarService";
+const PATH = "/io/github/terminus_star/NormandyTabbar";
+const IFACE = "io.github.terminus_star.NormandyTabbar";
+
+// The Normandy HUD also listens (see pushState). Its GTK application owns this bus name; the
+// object below is registered on the same connection by the HUD (src/main.rs, `watch_kwin_windows`).
+const HUD_SERVICE = "io.github.terminus_star.NormandyHud";
+const HUD_PATH = "/io/github/terminus_star/NormandyHud/Windows";
+const HUD_IFACE = "io.github.terminus_star.NormandyHud.Windows";
+
+// The panel (panel/, a start/stop module also run as its own program) listens too, for its transparent mode.
+// SHELL_SERVICE is the module's guard name (NormandyPanelService, not its GTK application id), owned by whichever copy runs.
+const SHELL_SERVICE = "io.github.terminus_star.NormandyPanelService";
+const SHELL_PATH = "/io/github/terminus_star/NormandyPanel/Windows";
+const SHELL_IFACE = "io.github.terminus_star.NormandyPanel.Windows";
 
 // Field separator within one window record, and record separator between windows —
 // ASCII Unit/Record Separator (0x1F/0x1E) rather than JSON. Window captions can contain
 // arbitrary text (quotes, unicode, anything), but essentially never these two control
 // bytes, so this sidesteps string-escaping entirely instead of hand-rolling it — same
 // "small self-controlled wire format beats a generic parser for a fixed schema"
-// reasoning mass-effect-hud already uses for /proc parsing.
+// reasoning normandy-hud already uses for /proc parsing.
 const US = "\u001F";
 const RS = "\u001E";
 
@@ -99,7 +111,8 @@ function pushState() {
         var w = all[i];
         if (removedIds[w.internalId]) continue;
         if (!isOnCurrentDesktop(w, currentId)) continue;
-        if (w.fullScreen && w.output) fullscreenOutputs[w.output.name] = true;
+        // A minimized fullscreen window covers nothing (the HUD minimizes a key-paused mpv), so it does not count.
+        if (w.fullScreen && !w.minimized && w.output) fullscreenOutputs[w.output.name] = true;
         if (!isRealAppWindow(w)) continue;
         // w.output.name is the connector string ("eDP-1", "HDMI-A-1", ...) — confirmed
         // empirically to match GDK's own Monitor.connector() exactly, which is how the
@@ -113,6 +126,12 @@ function pushState() {
         // callback only exists because callDBus requires one; there's nothing to do
         // with an empty reply.
     });
+    // The same push goes to the Normandy HUD, which reads only the fullscreen-outputs
+    // field: it keeps its media pop-up off a monitor where a fullscreen mpv is on the
+    // CURRENT desktop. Fire-and-forget like the call above; when the HUD is not running the
+    // call simply fails and nothing else happens.
+    callDBus(HUD_SERVICE, HUD_PATH, HUD_IFACE, "UpdateWindows", payload, function () {});
+    callDBus(SHELL_SERVICE, SHELL_PATH, SHELL_IFACE, "UpdateWindows", payload, function () {});
 }
 
 // windowAdded/windowRemoved/windowActivated/currentDesktopChanged cover the common
@@ -141,6 +160,8 @@ function hookWindow(w) {
     // pushState above reacts to; without this hook a game staying on the same output/
     // desktop the whole time (no add/remove/activate/switch) would never repush.
     w.fullScreenChanged.connect(pushState);
+    // Minimizing or restoring a window changes both lists above (fullscreen check, isRealAppWindow).
+    w.minimizedChanged.connect(pushState);
 }
 
 workspace.windowAdded.connect(function (w) {

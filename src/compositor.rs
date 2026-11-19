@@ -81,7 +81,7 @@ pub fn focus(connection: &gio::DBusConnection, hint: WindowHint) {
         Some(Backend::Hyprland) => {
             std::thread::spawn(move || focus_hyprland(&hint));
         }
-        None => eprintln!("mass-effect-hud: no compositor backend for this desktop; only MPRIS Raise was sent"),
+        None => eprintln!("normandy-hud: no compositor backend for this desktop; only MPRIS Raise was sent"),
     }
 }
 
@@ -170,7 +170,69 @@ async fn focus_kde(connection: &gio::DBusConnection, hint: &WindowHint) {
             return;
         }
     }
-    eprintln!("mass-effect-hud: KWin found no window for {hint:?}");
+    eprintln!("normandy-hud: KWin found no window for {hint:?}");
+}
+
+/// Minimizes the window of process `pid` (`minimized` true), or brings it back (false): un-minimized and made the
+/// active window. KWin keeps the window's fullscreen / maximized state across minimizing, so it returns as it was.
+/// KDE only; elsewhere it does nothing (Hyprland has no minimize).
+///
+/// KWin has no D-Bus call for this, so the same trick the tab indicator uses to focus a window is used: a tiny KWin
+/// script is written to a file, loaded (`org.kde.kwin.Scripting.loadScript`), run once and unloaded. Each call needs a
+/// fresh plugin name (a script that has run once does nothing when run again), hence the counter.
+pub fn set_minimized(connection: &gio::DBusConnection, pid: u32, minimized: bool) {
+    if detect() != Some(Backend::Kde) {
+        return;
+    }
+    let connection = connection.clone();
+    glib::spawn_future_local(async move { run_kwin_script(&connection, &kde_minimize_script(pid, minimized)).await });
+}
+
+/// The KWin script for `set_minimized`. Only `pid` (a number) is put into the text, so nothing needs escaping.
+fn kde_minimize_script(pid: u32, minimized: bool) -> String {
+    let action = if minimized {
+        "w.minimized = true;"
+    } else {
+        "w.minimized = false; workspace.activeWindow = w;"
+    };
+    format!(
+        "var all = workspace.windowList();\n\
+         for (var i = 0; i < all.length; i++) {{\n\
+         \x20   var w = all[i];\n\
+         \x20   if (w.pid === {pid} && w.normalWindow) {{ {action} }}\n\
+         }}\n"
+    )
+}
+
+static SCRIPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Loads `script` into KWin, runs it once and unloads it again. The file lives in $XDG_RUNTIME_DIR (private to you,
+/// cleared at logout) and is removed after the run.
+async fn run_kwin_script(connection: &gio::DBusConnection, script: &str) {
+    let n = SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = glib::user_runtime_dir().join(format!("normandy-hud-kwin-{}-{n}.js", std::process::id()));
+    if let Err(e) = std::fs::write(&path, script) {
+        eprintln!("normandy-hud: could not write a KWin script: {e}");
+        return;
+    }
+    let plugin = format!("io.github.terminus_star.NormandyHud.Script{n}");
+    let call = |object: String, iface: &'static str, method: &'static str, params: Option<glib::Variant>| {
+        connection.call_future(Some(KWIN), &object, iface, method, params.as_ref(), None, gio::DBusCallFlags::NONE, CALL_TIMEOUT_MS)
+    };
+    let load = (path.to_string_lossy().to_string(), plugin.clone()).to_variant();
+    match call("/Scripting".into(), "org.kde.kwin.Scripting", "loadScript", Some(load)).await {
+        Ok(reply) => {
+            if let Some((id,)) = reply.get::<(i32,)>() {
+                // run() returns once the script's top-level code has finished (see the tab indicator's notes)
+                if let Err(e) = call(format!("/Scripting/Script{id}"), "org.kde.kwin.Script", "run", None).await {
+                    eprintln!("normandy-hud: KWin script run failed: {e}");
+                }
+            }
+        }
+        Err(e) => eprintln!("normandy-hud: KWin loadScript failed: {e}"),
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = call("/Scripting".into(), "org.kde.kwin.Scripting", "unloadScript", Some((plugin,).to_variant())).await;
 }
 
 // -------------------------------------------------------------------------------- Hyprland
@@ -263,14 +325,14 @@ fn focus_hyprland(hint: &WindowHint) {
     let Some(socket) = hypr_socket() else { return };
     let windows = hypr_request(&socket, "/clients").map(|text| parse_hypr_clients(&text)).unwrap_or_default();
     let Some(target) = hypr_target(&windows, hint) else {
-        eprintln!("mass-effect-hud: nothing to focus on Hyprland for {hint:?}");
+        eprintln!("normandy-hud: nothing to focus on Hyprland for {hint:?}");
         return;
     };
     // focuswindow also switches to the window's workspace, as hyprctl does.
     match hypr_request(&socket, &format!("/dispatch focuswindow {target}")) {
         Ok(reply) if reply.trim() == "ok" => {}
-        Ok(reply) => eprintln!("mass-effect-hud: Hyprland said {:?} to focuswindow {target}", reply.trim()),
-        Err(err) => eprintln!("mass-effect-hud: Hyprland socket: {err}"),
+        Ok(reply) => eprintln!("normandy-hud: Hyprland said {:?} to focuswindow {target}", reply.trim()),
+        Err(err) => eprintln!("normandy-hud: Hyprland socket: {err}"),
     }
 }
 
@@ -280,6 +342,15 @@ mod tests {
 
     fn hint(pid: Option<u32>, app_id: &str, title: &str) -> WindowHint {
         WindowHint { pid, app_id: app_id.to_string(), identity: String::new(), title: title.to_string() }
+    }
+
+    #[test]
+    fn the_minimize_script_minimizes_or_restores_and_focuses_by_process() {
+        let down = kde_minimize_script(4242, true);
+        assert!(down.contains("w.pid === 4242") && down.contains("w.minimized = true;"));
+        assert!(!down.contains("activeWindow"), "minimizing must not focus it");
+        let up = kde_minimize_script(4242, false);
+        assert!(up.contains("w.minimized = false;") && up.contains("workspace.activeWindow = w;"));
     }
 
     #[test]

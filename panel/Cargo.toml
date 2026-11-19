@@ -1,0 +1,11 @@
+[package]
+name = "normandy-panel"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11" }
+glib = "0.22"
+gtk4-layer-shell = "0.8"
+normandy-common = { path = "../common" }

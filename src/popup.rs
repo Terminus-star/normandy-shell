@@ -88,10 +88,10 @@ impl Tuning {
         t
     }
 
-    /// `~/.config/mass-effect-hud/popup.conf` (or `$XDG_CONFIG_HOME/...`), read at every pop-up so edits apply
+    /// `~/.config/normandy-shell/popup.conf` (or `$XDG_CONFIG_HOME/...`), read at every pop-up so edits apply
     /// at once. No file, no change.
     pub fn load() -> Tuning {
-        let path = glib::user_config_dir().join("mass-effect-hud").join("popup.conf");
+        let path = glib::user_config_dir().join("normandy-shell").join("popup.conf");
         std::fs::read_to_string(path).map(|text| Tuning::parse(&text)).unwrap_or(Tuning::DEFAULT)
     }
 }

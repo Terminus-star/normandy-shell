@@ -21,7 +21,7 @@
 # the same by hand. `status` shows whether they are held (a key list instead of "none").
 #
 # After `enable`, RESTART the HUD (it only registers its keys when it starts):
-#   pkill -x mass-effect-hud ; setsid target/release/mass-effect-hud > /dev/null 2>&1 &
+#   pkill -x normandy-hud ; setsid target/release/normandy-hud > /dev/null 2>&1 &
 # Until the HUD is running again, Play/Pause and Pause do nothing. If the HUD ever crashes the keys do nothing until
 # it is started again; `disable` always gives them back to KDE.
 #
@@ -35,9 +35,9 @@ OBJ=/kglobalaccel
 IFACE=org.kde.KGlobalAccel
 KDE_COMPONENT=mediacontrol
 KDE_COMPONENT_NAME="Media Controller"
-HUD_COMPONENT=mass-effect-hud
-HUD_COMPONENT_NAME="Mass Effect HUD"
-CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mass-effect-hud"
+HUD_COMPONENT=normandy-hud
+HUD_COMPONENT_NAME="Normandy HUD"
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/normandy-shell"
 MARKER="$CONF_DIR/media-keys-owned"
 BACKUP="$CONF_DIR/media-keys-kde-backup"
 
@@ -90,7 +90,7 @@ case "$cmd" in
     done
     [ -e "$MARKER" ] && echo "HUD opt-in marker: on ($MARKER)" || echo "HUD opt-in marker: off"
     [ -e "$BACKUP" ] && echo "Backup of KDE's keys: $BACKUP" || echo "Backup of KDE's keys: none"
-    pgrep -x mass-effect-hud > /dev/null && echo "HUD: running" || echo "HUD: NOT running (its keys do nothing until it is)"
+    pgrep -x normandy-hud > /dev/null && echo "HUD: running" || echo "HUD: NOT running (its keys do nothing until it is)"
     ;;
 
   enable)
@@ -112,7 +112,7 @@ case "$cmd" in
     done
     run touch "$MARKER"
     echo "done. Now restart the HUD so it registers the keys:"
-    echo "   pkill -x mass-effect-hud ; setsid target/release/mass-effect-hud > /dev/null 2>&1 &"
+    echo "   pkill -x normandy-hud ; setsid target/release/normandy-hud > /dev/null 2>&1 &"
     ;;
 
   disable)

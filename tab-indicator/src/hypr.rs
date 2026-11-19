@@ -95,12 +95,19 @@ impl Hypr {
     /// Starts a thread that sets `dirty` whenever the compositor reports a change the bar
     /// cares about, and `switched` when the change is a workspace or monitor switch (the
     /// bar's "just switched" hint). The GLib main loop polls the flags, so no channel crate
-    /// is needed. Reconnects after 2 s if the socket closes.
-    pub fn watch(&self, dirty: Arc<AtomicBool>, switched: Arc<AtomicBool>) {
+    /// is needed. Reconnects after 2 s if the socket closes. Setting `stop` ends the thread; it
+    /// notices on the next event or reconnect (a blocked read cannot be interrupted).
+    pub fn watch(&self, dirty: Arc<AtomicBool>, switched: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
         let socket = self.dir.join(".socket2.sock");
         std::thread::spawn(move || loop {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
             if let Ok(stream) = UnixStream::connect(&socket) {
                 for line in BufReader::new(stream).lines() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let Ok(line) = line else { break };
                     let name = line.split(">>").next().unwrap_or("");
                     if is_relevant_event(name) {

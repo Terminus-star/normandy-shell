@@ -11,7 +11,7 @@
 # whether a bar is up.
 set -u
 SECONDS_UP="${1:-8}"
-BIN="tab-indicator/target/release/wm-tab-indicator"
+BIN="tab-indicator/target/release/normandy-tabbar"
 OUT="scratch/tabbar-kde"
 mkdir -p "$OUT"
 : > "$OUT/state.txt"
@@ -28,7 +28,7 @@ PID=$!
 sleep "$SECONDS_UP"
 
 note "pid $PID alive after ${SECONDS_UP}s: $(kill -0 "$PID" 2>/dev/null && echo yes || echo NO)"
-note "IsVisible before opening a window: $(gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible 2>&1)"
+note "IsVisible before opening a window: $(gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible 2>&1)"
 
 # A bar shows with two or more windows on the desktop, so open one small test window (kitty) for a
 # few seconds, see what the bar does, then close it again.
@@ -36,7 +36,7 @@ if [ "${OPEN_WINDOW:-0}" = "1" ]; then
     kitty --title "tab-bar probe window" > /dev/null 2>&1 &
     KPID=$!
     sleep 4
-    note "IsVisible with a test window open: $(gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible 2>&1)"
+    note "IsVisible with a test window open: $(gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible 2>&1)"
 
     # Click test (needs WM_TAB_DEBUG=1): activate the OTHER window exactly as a tab click does,
     # then see in the log whether it became the active one.
@@ -65,14 +65,14 @@ print(m.group(1) if m else "none")
     fi
     kill "$KPID" 2>/dev/null
     sleep 2
-    note "IsVisible after closing it: $(gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible 2>&1)"
+    note "IsVisible after closing it: $(gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible 2>&1)"
 fi
-note "KWin script loaded (io.github.terminus_star.WmTabIndicator): $(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded io.github.terminus_star.WmTabIndicator 2>&1)"
-note "service name owned: $(qdbus6 2>/dev/null | grep -c io.github.terminus_star.WmTabIndicatorService) (1 = yes)"
-note "IsVisible: $(gdbus call --session --dest io.github.terminus_star.WmTabIndicatorService --object-path /io/github/terminus_star/WmTabIndicator --method io.github.terminus_star.WmTabIndicator.IsVisible 2>&1)"
-note "layer-shell surfaces named wm-tab-indicator (KWin's view): $(qdbus6 org.kde.KWin /KWin org.kde.KWin.supportInformation 2>/dev/null | grep -ci 'wm-tab-indicator')"
+note "KWin script loaded (io.github.terminus_star.NormandyTabbar): $(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded io.github.terminus_star.NormandyTabbar 2>&1)"
+note "service name owned: $(qdbus6 2>/dev/null | grep -c io.github.terminus_star.NormandyTabbarService) (1 = yes)"
+note "IsVisible: $(gdbus call --session --dest io.github.terminus_star.NormandyTabbarService --object-path /io/github/terminus_star/NormandyTabbar --method io.github.terminus_star.NormandyTabbar.IsVisible 2>&1)"
+note "layer-shell surfaces named normandy-tabbar (KWin's view): $(qdbus6 org.kde.KWin /KWin org.kde.KWin.supportInformation 2>/dev/null | grep -ci 'normandy-tabbar')"
 
 kill -TERM "$PID" 2>/dev/null
 sleep 2
 note "after SIGTERM, pid alive: $(kill -0 "$PID" 2>/dev/null && echo STILL-RUNNING || echo gone)"
-note "after SIGTERM, KWin script loaded: $(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded io.github.terminus_star.WmTabIndicator 2>&1)"
+note "after SIGTERM, KWin script loaded: $(qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded io.github.terminus_star.NormandyTabbar 2>&1)"

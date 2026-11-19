@@ -1,8 +1,8 @@
--- Makes hy3's own tab bars invisible so the Mass Effect tab bar (wm-tab-indicator) is the
+-- Makes hy3's own tab bars invisible so the Normandy tab bar (normandy-tabbar) is the
 -- only tab bar on screen: on Hyprland that program acts as a "skin" for hy3's tab groups.
 --
 -- Use it from your Hyprland config AFTER hy3 is loaded:
---     dofile(os.getenv("HOME") .. "/Projects/mass-effect-hud/tab-indicator/hypr/hy3-skin.lua")
+--     dofile(os.getenv("HOME") .. "/Projects/normandy-shell/tab-indicator/hypr/hy3-skin.lua")
 -- (or paste the table below into your own hl.config call).
 --
 -- Not a theme for hy3's bar: the values make it as small and transparent as hy3 allows.
