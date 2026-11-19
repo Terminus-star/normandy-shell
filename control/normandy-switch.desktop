@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Switch Normandy Mode
+Comment=Switch between the standalone programs and the all-in-one host (HUD, panel, tab bar)
+Icon=systems-alliance
+Exec=~/Projects/normandy-shell/target/release/normandy mode toggle
+Terminal=false
+Categories=Utility;

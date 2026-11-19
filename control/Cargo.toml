@@ -1,0 +1,14 @@
+[package]
+name = "normandy-control"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# `normandy`: a small command to see and switch the desktop components' setup (see src/main.rs).
+[[bin]]
+name = "normandy"
+path = "src/main.rs"
+
+[dependencies]
+# kill(2) for SIGTERM only; the workspace already uses libc.
+libc = "0.2"
