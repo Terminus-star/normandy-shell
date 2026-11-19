@@ -371,6 +371,90 @@ def frame_pieces_square(fam, state, spec, x0, y0):
     return out
 
 
+# The shell bar's menu background (shell/src/bar.rs, draw_menu), itself a copy of the SDDM login
+# theme's "glass floor": rgba(2,8,28,0.92) fill; a vertical glow rgba(80,140,225,0.10) at the top
+# to rgba(60,150,255,0.30) at the bottom over it; a 1 px #3199c6 border at 0.6; and a 2 px rim on
+# the top edge, a horizontal gradient rgba(150,185,230,0.20) -> rgba(190,215,245,0.55) at the
+# middle -> rgba(150,185,230,0.25). Written as hex + opacity because Qt's SVG renderer (what
+# Kvantum draws with) handles fill-opacity/stop-opacity, not rgba() colours.
+GLASS = {"fill": ("#02081C", 0.92), "glow_top": ("#508CE1", 0.10), "glow_bottom": ("#3C96FF", 0.30),
+         "border": ("#3199C6", 0.6), "rim_end_l": ("#96B9E6", 0.20), "rim_mid": ("#BED7F5", 0.55),
+         "rim_end_r": ("#96B9E6", 0.25)}
+
+
+def glass_menu_pieces(fam, x0, y0, c=None):
+    """The "SDDM glass" menu background as a Kvantum frame family `fam` ("<fam>-normal" interior plus
+    its 8 pieces), with the same chamfer as frame_pieces(): top-left and bottom-right cut, the
+    triangle beyond each cut left empty (fully transparent). Each piece paints, in draw_menu()'s
+    order: fill, glow, border, rim. Kvantum stretches the pieces independently, so the glow is
+    the top colour in the three top pieces, the bottom colour in the three bottom pieces and a
+    top-to-bottom gradient in left/right/interior (draw_menu's gradient spans the whole height;
+    the difference is the frame's 14 px at each end). Every border is ONE shape per piece (an L or
+    a diagonal band, not two overlapping rects) because at 0.6 opacity an overlap would show as a
+    brighter pixel."""
+    c, L, d = c or TOOLTIP_CHAMFER, 20, 1.4142
+    pid = f"{fam}-normal"
+
+    def shape(points, colour_op):
+        colour, op = colour_op
+        return (f'<polygon points="{" ".join(f"{px},{py}" for px, py in points)}" '
+                f'fill="{colour}" fill-opacity="{op}"/>')
+
+    def rect(x, y, w, h, fill, op=None):
+        o = f' fill-opacity="{op}"' if op is not None else ""
+        return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}"{o}/>'
+
+    def body(points, glow):
+        """Fill plus glow over the same shape; glow is a (colour, opacity) or a gradient url."""
+        g = shape(points, glow) if isinstance(glow, tuple) else \
+            f'<polygon points="{" ".join(f"{px},{py}" for px, py in points)}" fill="{glow}"/>'
+        return shape(points, GLASS["fill"]) + g
+
+    def box(x, y, w, h):
+        return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+
+    def piece(name, w, h, col, row, draw):
+        ox, oy = x0 + col * 40, y0 + row * 40
+        return (f'<g id="{pid}{name}"><rect x="{ox}" y="{oy}" width="{w}" height="{h}" fill="#000" '
+                f'fill-opacity="0"/>{draw(ox, oy)}</g>')
+
+    def stop(off, colour_op):
+        return f'<stop offset="{off}" stop-color="{colour_op[0]}" stop-opacity="{colour_op[1]}"/>'
+
+    glow, rim = f"url(#gr-{fam}-glow)", f"url(#gr-{fam}-rim)"
+    top, bot, bd = GLASS["glow_top"], GLASS["glow_bottom"], GLASS["border"]
+    out = [f'<linearGradient id="gr-{fam}-glow" x1="0" y1="0" x2="0" y2="1">'
+           f'{stop(0, top)}{stop(1, bot)}</linearGradient>',
+           f'<linearGradient id="gr-{fam}-rim" x1="0" y1="0" x2="1" y2="0">'
+           f'{stop(0, GLASS["rim_end_l"])}{stop(0.5, GLASS["rim_mid"])}{stop(1, GLASS["rim_end_r"])}'
+           f'</linearGradient>',
+           f'<g id="{pid}">{body(box(x0, y0 - 40, L, L), glow)}</g>']
+    out.append(piece("-topleft", c, c, 0, 0, lambda x, y:
+                     body([(x + c, y), (x + c, y + c), (x, y + c)], top) +
+                     shape([(x, y + c), (x + c, y), (x + c, y + d), (x + d, y + c)], bd)))
+    out.append(piece("-topright", c, c, 1, 0, lambda x, y:
+                     body(box(x, y, c, c), top) +
+                     shape([(x, y), (x + c, y), (x + c, y + c), (x + c - 1, y + c), (x + c - 1, y + 1),
+                            (x, y + 1)], bd) +
+                     rect(x, y, c, 2, GLASS["rim_end_r"][0], GLASS["rim_end_r"][1])))
+    out.append(piece("-bottomleft", c, c, 2, 0, lambda x, y:
+                     body(box(x, y, c, c), bot) +
+                     shape([(x, y), (x + 1, y), (x + 1, y + c - 1), (x + c, y + c - 1), (x + c, y + c),
+                            (x, y + c)], bd)))
+    out.append(piece("-bottomright", c, c, 3, 0, lambda x, y:
+                     body([(x, y), (x + c, y), (x, y + c)], bot) +
+                     shape([(x + c, y), (x, y + c), (x, y + c - d), (x + c - d, y)], bd)))
+    out.append(piece("-top", L, c, 0, 1, lambda x, y:
+                     body(box(x, y, L, c), top) + shape(box(x, y, L, 1), bd) + rect(x, y, L, 2, rim)))
+    out.append(piece("-bottom", L, c, 1, 1, lambda x, y:
+                     body(box(x, y, L, c), bot) + shape(box(x, y + c - 1, L, 1), bd)))
+    out.append(piece("-left", c, L, 2, 1, lambda x, y:
+                     body(box(x, y, c, L), glow) + shape(box(x, y, 1, L), bd)))
+    out.append(piece("-right", c, L, 3, 1, lambda x, y:
+                     body(box(x, y, c, L), glow) + shape(box(x + c - 1, y, 1, L), bd)))
+    return out
+
+
 def chamfer_svg(svg_text, t):
     """Replace KvFlat's button, tool button, line edit and frame elements with chamfered, gradient
     ones under the same ids, and add a gradient window background. Fails loudly if any reference
@@ -619,8 +703,22 @@ def set_keys(cfg, section, keys):
     return cfg[:m.start(1)] + body + cfg[m.end(1):]
 
 
-def kvantum(t, out_dir, base):
-    name = "MassEffect" + t["name"] + base["suffix"]
+def add_glass_menu(svg_text):
+    """Add the "glassmenu" family (glass_menu_pieces) to a finished theme SVG: gradients into
+    <defs>, pieces at the end, below everything chamfer_svg() placed (it grows the canvas by 1000
+    px; these sit in that extra space, 200 px under the tooltip row)."""
+    root = etree.fromstring(svg_text.encode("utf-8"))
+    defs = root.find(f"{{{SVG_NS}}}defs")
+    chunk = glass_menu_pieces("glassmenu", 20, int(float(root.get("height"))) - 200)
+    for child in etree.fromstring(f'<svg xmlns="{SVG_NS}">{"".join(chunk)}</svg>'.encode()):
+        (defs if child.tag == f"{{{SVG_NS}}}linearGradient" else root).append(child)
+    return etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8")
+
+
+def kvantum(t, out_dir, base, glass=False):
+    """One Kvantum theme. glass=True makes the "-SDDM" variant: identical except [Menu] is drawn
+    with the SDDM/shell-bar glass background (add_glass_menu) instead of the "tooltip" family."""
+    name = "MassEffect" + t["name"] + ("-SDDM" if glass else "") + base["suffix"]
     map_hex, stats = make_mapper(t)
     svg = open(base["path"] + base["name"] + ".svg", encoding="utf-8").read()
     svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
@@ -645,6 +743,8 @@ def kvantum(t, out_dir, base):
     if 'id="button-separator-normal"' not in svg:
         svg = svg.replace("</svg>", '<path style="opacity:0" id="button-separator-normal" '
                                      'd="m 55,485 h 10 v 10 H 55 Z"/></svg>', 1)
+    if glass:
+        svg = add_glass_menu(svg)
     cfg = open(base["path"] + base["name"] + ".kvconfig", encoding="utf-8").read()
 
     P = {k: rgb(v) for k, v in t.items() if isinstance(v, str) and v.startswith("#")}
@@ -686,7 +786,8 @@ def kvantum(t, out_dir, base):
     cfg = re.sub(r"(text\.[a-z]+\.color)=(?:white|black)\b", lambda m: f"{m.group(1)}={t['ink']}", cfg)
     cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
     cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({base['name']}), recoloured for Mass Effect HUD")
-    cfg = cfg.replace(base["comment"], f"comment={t['title']}: {base['name']} recoloured")
+    cfg = cfg.replace(base["comment"], f"comment={t['title']}: {base['name']} recoloured"
+                                       + (", SDDM glass menus" if glass else ""))
     # KvFlat has a plain [Window] section that needs interior/interior.element set explicitly (it
     # isn't there by default). KvSimplicityDark has no [Window] at all - it uses
     # [WindowTranslucent]/[DialogTranslucent] instead, which already declare interior.element=
@@ -759,6 +860,9 @@ def kvantum(t, out_dir, base):
     cfg = set_keys(cfg, "Menu", {"frame.element": "tooltip", "interior.element": "tooltip",
                                   **{f"frame.{side}": TOOLTIP_CHAMFER
                                      for side in ("top", "bottom", "left", "right")}})
+    if glass:
+        # Same frame size (glass_menu_pieces uses TOOLTIP_CHAMFER too), only the art changes.
+        cfg = set_keys(cfg, "Menu", {"frame.element": "glassmenu", "interior.element": "glassmenu"})
     # Stock [Menu]'s own frame.top/bottom/left/right=3 is uniform (so not distorted the way
     # asymmetric values are - see below) but far smaller than "common" is built for elsewhere
     # (GenericFrame's own 4+CHAMFER_BUMP): the same 20x20 chamfer piece stretched down to a
@@ -775,7 +879,14 @@ def kvantum(t, out_dir, base):
     # KvSimplicityDark.kvconfig and against Kvantum's own ThemeConfig.cpp, which reads it via
     # getValue(KSL("Hacks"), KSL("blur_translucent")). Putting it in [%General] (as before) meant
     # it was silently ignored - hspec_.blur_translucent stayed at its false default regardless.
-    cfg = set_keys(cfg, "%General", {"popup_blurring": "true",
+    # popup_blurring=false: with it on, Kvantum asks KWin to blur behind every menu, tooltip and
+    # combo popup (polishing.cpp, Style::polish -> blurHelper_->registerWidget). The blur region is
+    # the popup's whole RECTANGLE (blurhelper.cpp, BlurHelper::blurRegion: with menu_blur_radius=0
+    # and no shadow it returns widget->rect(), and update() turns a full rect into "blur all"), so
+    # the triangle beyond each chamfered corner showed blurred desktop instead of the desktop
+    # itself. Both popups paint their own fill now, so the blur was only ever visible in those
+    # cut-off corners; turning it off changes nothing else. (Kvantum v1.1.9 sources.)
+    cfg = set_keys(cfg, "%General", {"popup_blurring": "false",
                                       "menu_blur_radius": "0", "tooltip_blur_radius": "0",
                                       "menu_shadow_depth": "0", "tooltip_shadow_depth": "0"})
     cfg = set_keys(cfg, "Hacks", {"blur_translucent": "true"})
@@ -957,8 +1068,10 @@ def main():
     for key, t in THEMES.items():
         cs = os.path.join(out, "color-schemes", f"MassEffect{t['name']}.colors")
         open(cs, "w", encoding="utf-8").write(color_scheme(t))
-        for base in BASES:
-            name, stats = kvantum(t, out, base)
+        # Citadel also gets an "-SDDM" variant per base (glass menus, see kvantum()); the SDDM
+        # glass colours are Citadel's blue, so Omega has none.
+        for base, glass in [(b, g) for b in BASES for g in ((False, True) if key == "me1" else (False,))]:
+            name, stats = kvantum(t, out, base, glass)
             print(f"{t['title']} ({base['name']}): color scheme + Kvantum '{name}'; SVG colors remapped {stats}")
             for label, ratio, need in check_contrast(t):
                 ok = ratio >= need
