@@ -10,8 +10,10 @@ pub mod compositor;
 pub mod media;
 pub mod mediakeys;
 pub mod popup;
+mod style_me1;
 
 use chrono::{Datelike, Local, Timelike};
+use normandy_common::anim;
 use normandy_common::audio;
 use normandy_common::draw::*;
 use normandy_common::kwin_report::fullscreen_outputs_of;
@@ -97,6 +99,12 @@ const NET_HISTORY_LEN: usize = NET_GRAPH_W as usize;
 // are used as-is. Buttons are 3-frame horizontal sprites: normal, hover, pressed.
 const MEDIA_PANEL_W: i32 = 300;
 const MEDIA_PANEL_H: i32 = 130;
+// The media WINDOW is wider than the panel artwork by this strip on its left, so the player-volume slider can stick
+// out past the frame's left edge. Everything inside is drawn and hit-tested in panel coordinates (x 0 = the artwork's
+// left edge): the draw function shifts right by this much and the pointer handlers shift x back. Only the slider's
+// rows of the strip take clicks (the window's input region, set in create_media_window); the rest passes through.
+const MEDIA_LEFT_STRIP: i32 = 6;
+const MEDIA_WINDOW_W: i32 = MEDIA_PANEL_W + MEDIA_LEFT_STRIP;
 // Rainmeter font sizes are points; Cairo's set_font_size takes pixels (x 4/3).
 const MEDIA_TEXT_PX: f64 = 13.0;
 const MEDIA_BUTTON_TEXT_PX: f64 = 12.0;
@@ -141,6 +149,21 @@ const MEDIA_SEEK_STEP_US: i64 = 10_000_000;
 const MEDIA_COVER_RECT: (f64, f64, f64, f64) = (218.0, 48.0, 74.0, 74.0);
 // The volume readout at the top right, where the line widens; clicking it toggles mute.
 const MEDIA_VOLUME_RECT: (f64, f64, f64, f64) = (248.0, 0.0, 52.0, 16.0);
+// The shown player's own volume slider, vertical along the left edge: it follows the frame's straight left border
+// (x 0-1 in media-background.png, straight from y 24 to y 92; below that the frame is chamfered), sticking out to the
+// left of it into the window's extra strip (MEDIA_LEFT_STRIP), and fills from the bottom up with the theme accent
+// gradient. A 3 px line (4 px while hovered or dragged) and a hit zone from the strip's left edge to x 14, so a finger
+// can find it. The zone is tested after every other control, so it only gets the pixels they leave. Offered only when
+// the shown player exposes MPRIS Volume.
+const MEDIA_VOLUME_LINE_X: f64 = -3.0;
+const MEDIA_VOLUME_LINE_W: f64 = 3.0;
+const MEDIA_VOLUME_SLIDER_TOP: f64 = 26.0;
+const MEDIA_VOLUME_SLIDER_H: f64 = 64.0; // bottom end at y 90, above the chamfer
+const MEDIA_VOLUME_ZONE: (f64, f64, f64, f64) = (-MEDIA_LEFT_STRIP as f64, 22.0, 14.0 + MEDIA_LEFT_STRIP as f64, 72.0);
+// The slider fill's gradient, bottom to top: a darker shade of the KDE accent up to the accent itself (#FF9241,
+// the YAMIS icons' Highlight colour).
+const MEDIA_VOLUME_FILL_BOTTOM: Rgb = Rgb(0xC8, 0x64, 0x1E);
+const MEDIA_VOLUME_FILL_TOP: Rgb = Rgb(0xFF, 0x92, 0x41);
 // Colours of the drawn loop/shuffle icons, taken from the blue and amber of the chevron art.
 const MEDIA_ICON_BLUE: Rgb = Rgb(72, 132, 220);
 const MEDIA_ICON_AMBER: Rgb = Rgb(255, 168, 40);
@@ -156,15 +179,120 @@ const MEDIA_FORGET_RECT: (f64, f64, f64, f64) = (230.0, 4.3, 16.0, 20.0);
 // The presence dot, just after the player's name (which is fitted into 150 px from x = 28).
 const MEDIA_PRESENCE_POS: (f64, f64) = (184.0, 14.3);
 
+/// Which look the HUD is drawn in. Both styles share every position, size and hit area; only the drawing differs
+/// (`Classic` here in lib.rs, `Me1` in style_me1.rs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HudStyle {
+    /// The Rainmeter-skin look (the default).
+    #[default]
+    Classic,
+    /// Mass Effect 1's own HUD look inside the classic panel backgrounds (or private hi-res game renders of them):
+    /// thin bars with a bright leading edge, the game's text colours and fonts.
+    Me1,
+}
+
+impl HudStyle {
+    /// Reads the `style = classic|me1` line (`#` starts a comment; case does not matter). No such line, or a value
+    /// that is neither name, means `Classic`; the last valid line wins.
+    pub fn parse(text: &str) -> HudStyle {
+        let mut style = HudStyle::Classic;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if key.trim() != "style" {
+                continue;
+            }
+            match value.trim().to_ascii_lowercase().as_str() {
+                "classic" => style = HudStyle::Classic,
+                "me1" => style = HudStyle::Me1,
+                _ => {}
+            }
+        }
+        style
+    }
+
+    /// The style named in `~/.config/normandy-shell/popup.conf` (the HUD's one config file, which `popup::Tuning`
+    /// reads too and which ignores this line). Read when the HUD starts; clicking the CPU logo switches it live
+    /// (`Assets::set_style`) and writes the choice back with `save`.
+    pub fn load() -> HudStyle {
+        fs::read_to_string(config_dir().join("popup.conf")).map(|text| HudStyle::parse(&text)).unwrap_or_default()
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            HudStyle::Classic => "classic",
+            HudStyle::Me1 => "me1",
+        }
+    }
+
+    pub fn toggled(self) -> HudStyle {
+        match self {
+            HudStyle::Classic => HudStyle::Me1,
+            HudStyle::Me1 => HudStyle::Classic,
+        }
+    }
+
+    /// `text` (the config file) with its style set to `self`: every `style = ...` line is replaced by one
+    /// `style = <name>` line at the place of the first one (comments after `#` dropped from that line only); with no
+    /// such line, it is appended. Every other line is kept as it was.
+    pub fn with_style_line(self, text: &str) -> String {
+        let new_line = format!("style = {}", self.name());
+        let mut out: Vec<String> = Vec::new();
+        let mut written = false;
+        for line in text.lines() {
+            let code = line.split('#').next().unwrap_or("");
+            let is_style = code.split_once('=').is_some_and(|(key, _)| key.trim() == "style");
+            if is_style {
+                if !written {
+                    out.push(new_line.clone());
+                    written = true;
+                }
+            } else {
+                out.push(line.to_string());
+            }
+        }
+        if !written {
+            out.push(new_line);
+        }
+        out.join("\n") + "\n"
+    }
+
+    /// Writes this style into popup.conf (creating the folder/file if needed); failures are only logged, since the
+    /// switch itself has already happened on screen.
+    fn save(self) {
+        let path = config_dir().join("popup.conf");
+        let old = fs::read_to_string(&path).unwrap_or_default();
+        let result = fs::create_dir_all(config_dir()).and_then(|_| fs::write(&path, self.with_style_line(&old)));
+        if let Err(e) = result {
+            eprintln!("normandy-hud: could not save the style to {}: {e}", path.display());
+        }
+    }
+}
+
+/// The five panel backgrounds of one style.
+#[derive(Clone)]
+struct Backgrounds {
+    clock: Pixbuf,
+    cpu: Pixbuf,
+    storage: Pixbuf,
+    network: Pixbuf,
+    media: Pixbuf,
+}
+
 #[derive(Clone)]
 struct Assets {
-    clock_bg: Pixbuf,
-    cpu_bg: Pixbuf,
+    // The current style; switched live by clicking the CPU logo (`set_style`), so every panel reads it at draw time.
+    style: Cell<HudStyle>,
+    // Both background sets stay loaded, so a switch needs no file access: classic = the repo's PNGs; me1 = private
+    // hi-res game renders where installed, else the same PNGs.
+    bg_classic: Backgrounds,
+    bg_me1: Backgrounds,
+    // Every panel's drawing area (weak, so a closed window is just skipped), redrawn together on a switch.
+    areas: RefCell<Vec<glib::WeakRef<DrawingArea>>>,
     core: Pixbuf,
     empty_core: Pixbuf,
     amd_logo: Pixbuf,
     intel_logo: Pixbuf,
-    storage_bg: Pixbuf,
     // The original skin's 4 cycle-able drive-logo icons — clicking the logo (see
     // draw_storage_panel, logo_icon_hit) advances through these, per drive.
     storage_logo_icons: [Pixbuf; 4],
@@ -173,9 +301,7 @@ struct Assets {
     // between frames, and slicing it produced a "double icon" artifact. One real
     // asset drawn at two opacities is simpler and can't have that problem.
     storage_drive_button: Pixbuf,
-    network_bg: Pixbuf,
     network_grid: Pixbuf,
-    media_bg: Pixbuf,
     // The progress bar image cut into [left rim, left dark, blue track, right dark, right rim].
     media_bar: [Pixbuf; 5],
     // The << and >> chevron sheets (files still named volume-down/up from when they were the
@@ -190,15 +316,37 @@ struct Assets {
 
 impl Assets {
     fn load() -> Self {
+        Self::load_with(HudStyle::load())
+    }
+
+    fn load_with(style: HudStyle) -> Self {
         let dir = Path::new(ASSET_DIR);
+        // A panel background: for style me1, a private higher-resolution render of the game's art in
+        // `$XDG_DATA_HOME/normandy-shell/me1-art/<name>` wins when present (it is never shipped in the repo); otherwise,
+        // and always for classic, the repo's PNG. draw_scaled_pixbuf resamples to device pixels, so a 2-4x image needs
+        // no other change and stays sharp on a scaled output.
+        let backgrounds = |me1: bool| {
+            let load = |name: &str| {
+                let private = glib::user_data_dir().join("normandy-shell/me1-art").join(name);
+                load_pixbuf(if me1 && private.is_file() { private } else { dir.join(name) })
+            };
+            Backgrounds {
+                clock: load("clock-background.png"),
+                cpu: load("cpu-background.png"),
+                storage: load("storage-background.png"),
+                network: load("network-background.png"),
+                media: load("media-background.png"),
+            }
+        };
         Self {
-            clock_bg: load_pixbuf(dir.join("clock-background.png")),
-            cpu_bg: load_pixbuf(dir.join("cpu-background.png")),
+            style: Cell::new(style),
+            bg_classic: backgrounds(false),
+            bg_me1: backgrounds(true),
+            areas: RefCell::new(Vec::new()),
             core: load_pixbuf(dir.join("core.png")),
             empty_core: load_pixbuf(dir.join("empty-core.png")),
             amd_logo: load_pixbuf(dir.join("amd-logo.png")),
             intel_logo: load_pixbuf(dir.join("intel-logo.png")),
-            storage_bg: load_pixbuf(dir.join("storage-background.png")),
             storage_logo_icons: [
                 load_pixbuf(dir.join("storage-logo-1.png")),
                 load_pixbuf(dir.join("storage-logo-2.png")),
@@ -206,9 +354,7 @@ impl Assets {
                 load_pixbuf(dir.join("storage-logo-4.png")),
             ],
             storage_drive_button: load_pixbuf(dir.join("storage-drive-button.png")),
-            network_bg: load_pixbuf(dir.join("network-background.png")),
             network_grid: load_pixbuf(dir.join("network-grid.png")),
-            media_bg: load_pixbuf(dir.join("media-background.png")),
             media_bar: load_bar_slices(dir.join("media-volume-bar.png")),
             media_seek_back: load_frames(dir.join("media-volume-down.png")),
             media_seek_fwd: load_frames(dir.join("media-volume-up.png")),
@@ -216,6 +362,52 @@ impl Assets {
             media_play: load_frames(dir.join("media-play.png")),
             media_next: load_frames(dir.join("media-next.png")),
         }
+    }
+
+    fn style(&self) -> HudStyle {
+        self.style.get()
+    }
+
+    fn bg(&self) -> &Backgrounds {
+        match self.style() {
+            HudStyle::Classic => &self.bg_classic,
+            HudStyle::Me1 => &self.bg_me1,
+        }
+    }
+
+    fn clock_bg(&self) -> &Pixbuf {
+        &self.bg().clock
+    }
+
+    fn cpu_bg(&self) -> &Pixbuf {
+        &self.bg().cpu
+    }
+
+    fn storage_bg(&self) -> &Pixbuf {
+        &self.bg().storage
+    }
+
+    fn network_bg(&self) -> &Pixbuf {
+        &self.bg().network
+    }
+
+    fn media_bg(&self) -> &Pixbuf {
+        &self.bg().media
+    }
+
+    /// Adds a drawing area to the set redrawn when the style changes.
+    fn register(&self, area: &DrawingArea) {
+        self.areas.borrow_mut().push(area.downgrade());
+    }
+
+    /// Switches every panel to `style` at once (redraws all registered areas) and saves the choice.
+    fn set_style(&self, style: HudStyle) {
+        self.style.set(style);
+        self.areas.borrow_mut().retain(|weak| weak.upgrade().is_some());
+        for area in self.areas.borrow().iter().filter_map(|weak| weak.upgrade()) {
+            area.queue_draw();
+        }
+        style.save();
     }
 }
 
@@ -1494,6 +1686,8 @@ struct Hud {
     stats_timer: RefCell<Option<glib::SourceId>>,
     /// The handler on GDK's monitor list (items-changed).
     monitors_handler: RefCell<Option<glib::SignalHandlerId>>,
+    /// Watches kdeglobals so KDE's animation speed (normandy_common::anim) follows System Settings while the HUD runs.
+    anim_monitors: RefCell<Vec<gio::FileMonitor>>,
     /// The KWin window-report object and the connection it is registered on.
     report_object: RefCell<Option<(gio::DBusConnection, gio::RegistrationId)>>,
 }
@@ -1589,6 +1783,8 @@ impl HudModule {
         if let (Some(id), Some(display)) = (hud.monitors_handler.borrow_mut().take(), gdk::Display::default()) {
             display.monitors().disconnect(id);
         }
+        // the animation-speed watcher (dropping the file monitors stops them)
+        hud.anim_monitors.borrow_mut().clear();
         // the KWin window-report object
         if let Some((connection, id)) = hud.report_object.borrow_mut().take() {
             let _ = connection.unregister_object(id);
@@ -1653,6 +1849,7 @@ fn build_hud(app: &Application) -> Rc<Hud> {
             hold: RefCell::new(Some(app.hold())),
             stats_timer: RefCell::new(None),
             monitors_handler: RefCell::new(None),
+            anim_monitors: RefCell::new(anim::watch()),
             report_object: RefCell::new(None),
         }
     });
@@ -1877,8 +2074,10 @@ impl Hud {
         if self.sets.borrow().is_empty() {
             return;
         }
-        // the speed and the hold come from ~/.config/normandy-shell/popup.conf, read afresh each time
-        self.popup.borrow_mut().start(style, MEDIA_PANEL_W as f64, popup::Tuning::load());
+        // the speed and the hold come from ~/.config/normandy-shell/popup.conf, read afresh each time; the slides
+        // then follow KDE's global animation speed (0 = no slide at all, the widget just appears and goes)
+        let tuning = popup::Tuning::load().scaled(anim::factor());
+        self.popup.borrow_mut().start(style, MEDIA_WINDOW_W as f64, tuning);
         // show the first frame (off to the right, invisible, over the windows) before the timer's first tick
         let frame = self.popup.borrow().frame();
         self.popup_apply(frame);
@@ -1887,7 +2086,10 @@ impl Hud {
         }
         let weak = Rc::downgrade(self);
         let last = Cell::new(Instant::now());
-        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
+        // ~60 Hz for the slides; with animations off nothing moves, so the timer only counts the hold down
+        // (dt is measured, so a slower tick costs nothing but a coarser end of the hold)
+        let interval = if anim::is_off() { 100 } else { 16 };
+        let id = glib::timeout_add_local(Duration::from_millis(interval), move || {
             let Some(hud) = weak.upgrade() else { return glib::ControlFlow::Break };
             let now = Instant::now();
             let dt = now.duration_since(last.replace(now)).as_secs_f64();
@@ -2149,6 +2351,7 @@ fn create_bar_window(
     let area = DrawingArea::new();
     area.add_css_class("normandy-area");
     area.set_content_height(BAR_HEIGHT);
+    assets.register(&area);
     area.set_draw_func(move |_area, cr, width, _height| {
         let stats = stats.borrow();
         draw_clock_bar(cr, width.max(1), BAR_HEIGHT, &assets, &stats);
@@ -2193,6 +2396,18 @@ fn create_cpu_window(
     area.add_css_class("normandy-area");
     area.set_content_width(CPU_PANEL_W);
     area.set_content_height(CPU_PANEL_H);
+    assets.register(&area);
+    // Clicking the CPU vendor logo switches the HUD's style (classic <-> me1) for every panel, and saves it.
+    let click = gtk::GestureClick::new();
+    {
+        let assets = Rc::clone(&assets);
+        click.connect_released(move |_gesture, _n_press, x, y| {
+            if in_rect(x, y, CPU_LOGO_RECT) {
+                assets.set_style(assets.style().toggled());
+            }
+        });
+    }
+    area.add_controller(click);
     area.set_draw_func(move |_area, cr, _width, _height| {
         let stats = stats.borrow();
         draw_cpu_panel(cr, &assets, &stats);
@@ -2235,6 +2450,7 @@ fn create_storage_window(
     area.add_css_class("normandy-area");
     area.set_content_width(CPU_PANEL_W);
     area.set_content_height(CPU_PANEL_H);
+    assets.register(&area);
 
     // Clicking a drive-selector button switches which drive the panel shows. Layer-
     // shell only gates *keyboard* focus (KeyboardMode above) — pointer input reaches
@@ -2316,6 +2532,7 @@ fn create_network_window(
     area.add_css_class("normandy-area");
     area.set_content_width(NET_PANEL_W);
     area.set_content_height(NET_PANEL_H);
+    assets.register(&area);
     area.set_draw_func(move |_area, cr, _width, _height| {
         let stats = stats.borrow();
         draw_network_panel(cr, &assets, &stats);
@@ -2346,6 +2563,8 @@ enum MediaHit {
     /// Header buttons for a browser tab: put it to sleep, remove it from the list.
     Sleep,
     Forget,
+    /// The thin slider along the bottom edge: the shown player's own volume (not the system volume of `Mute`).
+    PlayerVolume,
 }
 
 /// Pointer state of one media window: what is under the pointer and what is held down.
@@ -2359,6 +2578,8 @@ struct MediaUi {
     /// Set while the progress bar is being dragged: the fraction (0..=1) of the track the pointer is at. The bar, the
     /// clock and the bubble show it; the seek itself happens once, when the button is released.
     scrub: Option<f64>,
+    /// Set while the player-volume slider is being dragged (the volume follows the pointer live).
+    volume_drag: bool,
 }
 
 fn in_rect(x: f64, y: f64, r: (f64, f64, f64, f64)) -> bool {
@@ -2377,7 +2598,13 @@ fn scrub_label(fraction: f64, length_us: i64) -> String {
     format!("{} / {}", media::format_clock(at), media::format_clock(length_us))
 }
 
-fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
+/// The player-volume slider's value (0..=1) at y in widget pixels: 0 at its bottom end, 1 at its top end.
+fn player_volume_at(y: f64) -> f64 {
+    media::volume_at(MEDIA_VOLUME_SLIDER_TOP + MEDIA_VOLUME_SLIDER_H - y, 0.0, MEDIA_VOLUME_SLIDER_H)
+}
+
+/// What is under (x, y). `has_volume`: the shown player exposes Volume, so its slider zone exists.
+fn media_hit_at(x: f64, y: f64, has_volume: bool) -> Option<MediaHit> {
     [
         (MEDIA_PREV_RECT, MediaHit::Prev),
         (MEDIA_PLAY_RECT, MediaHit::Play),
@@ -2397,6 +2624,123 @@ fn media_hit_at(x: f64, y: f64) -> Option<MediaHit> {
     .into_iter()
     .find(|(rect, _)| in_rect(x, y, *rect))
     .map(|(_, hit)| hit)
+    // last, so every other control keeps its own pixels
+    .or_else(|| (has_volume && in_rect(x, y, MEDIA_VOLUME_ZONE)).then_some(MediaHit::PlayerVolume))
+}
+
+/// The shown player exposes Volume (see `MediaState::volume_available`).
+fn media_has_volume(media: &Option<Rc<media::Media>>) -> bool {
+    media.as_ref().is_some_and(|m| m.state().volume_available())
+}
+
+/// The text of the bubble beside the player-volume slider: the volume as a whole percent.
+fn volume_label(v: f64) -> String {
+    format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as i32)
+}
+
+/// Size of the volume bubble's popover surface (it is drawn right-aligned inside, see `draw_volume_bubble`).
+const VOLUME_TIP_W: i32 = 52;
+const VOLUME_TIP_H: i32 = 22;
+
+/// The bubble to the left of the media widget showing the player-volume value: a `gtk::Popover` parented to the media
+/// area (so the compositor places it as an xdg_popup of the layer surface, outside the widget, following its slide),
+/// with GTK's own popover look stripped by CSS so only the cairo-drawn bubble shows. Returns the popover and the
+/// small DrawingArea inside it (queue_draw on that to repaint); `shown` is the value it draws.
+fn build_volume_tip(area: &DrawingArea, shown: Rc<Cell<f64>>, assets: Rc<Assets>) -> (gtk::Popover, DrawingArea) {
+    let css = gtk::CssProvider::new();
+    css.load_from_data(
+        "popover.normandy-volume-tip, popover.normandy-volume-tip > contents \
+         { background: none; box-shadow: none; border: none; padding: 0; margin: 0; min-width: 0; min-height: 0; }",
+    );
+    gtk::style_context_add_provider_for_display(&area.display(), &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+    let tip_area = DrawingArea::new();
+    tip_area.set_content_width(VOLUME_TIP_W);
+    tip_area.set_content_height(VOLUME_TIP_H);
+    assets.register(&tip_area);
+    tip_area.set_draw_func(move |_a, cr, w, h| {
+        match assets.style() {
+            HudStyle::Classic => draw_volume_bubble(cr, &volume_label(shown.get()), "Slider", w as f64, h as f64),
+            HudStyle::Me1 => style_me1::draw_volume_bubble(cr, &volume_label(shown.get()), w as f64, h as f64),
+        }
+    });
+
+    let tip = gtk::Popover::new();
+    tip.add_css_class("normandy-volume-tip");
+    tip.set_parent(area);
+    tip.set_position(gtk::PositionType::Left);
+    tip.set_has_arrow(false);
+    tip.set_autohide(false);
+    tip.set_can_focus(false);
+    tip.set_focusable(false);
+    tip.set_can_target(false); // purely visual: never takes pointer input
+    tip.set_child(Some(&tip_area));
+    // a popover must be unparented before its parent goes away
+    let tip_for_destroy = tip.clone();
+    area.connect_destroy(move |_| tip_for_destroy.unparent());
+    (tip, tip_area)
+}
+
+/// Shows, moves or hides the volume bubble from the pointer state: while dragging the slider it shows the player's
+/// current volume (updated optimistically on each set_volume); while hovering the slider zone it shows the value
+/// under the pointer; otherwise (or for a player without Volume) it is hidden.
+fn sync_volume_tip(
+    tip: &gtk::Popover,
+    tip_area: &DrawingArea,
+    shown: &Cell<f64>,
+    ui: MediaUi,
+    media: &Option<Rc<media::Media>>,
+) {
+    let volume = media.as_ref().and_then(|m| m.state().current_view()).and_then(|v| v.volume);
+    let value = match (volume, ui.volume_drag, ui.hover, ui.pointer) {
+        (Some(v), true, _, _) => Some(v),
+        (Some(_), false, Some(MediaHit::PlayerVolume), Some((_, y))) => Some(player_volume_at(y)),
+        _ => None,
+    };
+    match value {
+        Some(v) => {
+            let v = v.clamp(0.0, 1.0);
+            shown.set(v);
+            let y = MEDIA_VOLUME_SLIDER_TOP + MEDIA_VOLUME_SLIDER_H * (1.0 - v);
+            tip.set_pointing_to(Some(&gdk::Rectangle::new(0, y as i32, 1, 1)));
+            if !tip.is_visible() {
+                tip.popup();
+            }
+            tip_area.queue_draw();
+        }
+        None => {
+            if tip.is_visible() {
+                tip.popdown();
+            }
+        }
+    }
+}
+
+/// The bubble inside the volume popover: like `draw_scrub_bubble` (dark body, amber outline) but with the notch on its
+/// right side pointing at the slider, vertically centred. Right-aligned, with a small transparent gap at the right.
+fn draw_volume_bubble(cr: &Context, label: &str, font: &str, w: f64, h: f64) {
+    let width = measure_text_width(cr, label, font, MEDIA_SMALL_TEXT_PX) + 10.0;
+    let height = 14.0;
+    let right = w - 8.0; // 4 px notch + 4 px gap
+    let left = right - width;
+    let top = (h - height) / 2.0;
+    let _ = cr.save();
+    cr.new_path();
+    cr.rectangle(left, top, width, height);
+    set_source(cr, Rgb(10, 21, 36), 0.96);
+    let _ = cr.fill_preserve();
+    set_source(cr, MEDIA_ICON_AMBER, 0.9);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    // the notch, pointing right at the slider
+    cr.new_path();
+    cr.move_to(right, h / 2.0 - 3.0);
+    cr.line_to(right, h / 2.0 + 3.0);
+    cr.line_to(right + 4.0, h / 2.0);
+    cr.close_path();
+    let _ = cr.fill();
+    let _ = cr.restore();
+    draw_text(cr, label, left + width / 2.0, top + 2.5, MEDIA_SMALL_TEXT_PX, Align::Center, font, COLOR_FONT, 1.0);
 }
 
 fn create_media_window(
@@ -2412,7 +2756,7 @@ fn create_media_window(
         .title("Normandy HUD - Media")
         .decorated(false)
         .resizable(false)
-        .default_width(MEDIA_PANEL_W)
+        .default_width(MEDIA_WINDOW_W)
         .default_height(MEDIA_PANEL_H)
         .build();
 
@@ -2438,23 +2782,34 @@ fn create_media_window(
 
     let area = DrawingArea::new();
     area.add_css_class("normandy-area");
-    area.set_content_width(MEDIA_PANEL_W);
+    area.set_content_width(MEDIA_WINDOW_W);
     area.set_content_height(MEDIA_PANEL_H);
+    assets.register(&area);
 
     let ui = Rc::new(Cell::new(MediaUi::default()));
+    // The bubble left of the widget for the player-volume slider (see `build_volume_tip`).
+    let tip_value = Rc::new(Cell::new(0.0f64));
+    let (tip, tip_area) = build_volume_tip(&area, Rc::clone(&tip_value), Rc::clone(&assets));
 
     // Hover: only the sprite buttons and arrows change look, so the redraw is skipped
     // unless the thing under the pointer actually changed.
     let motion = gtk::EventControllerMotion::new();
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let media = media.clone();
+        let (tip, tip_area, tip_value) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value));
         motion.connect_motion(move |_ctl, x, y| {
-            let hit = media_hit_at(x, y);
+            let x = x - MEDIA_LEFT_STRIP as f64; // window -> panel coordinates
+            let hit = media_hit_at(x, y, media_has_volume(&media));
             let mut state = ui.get();
             state.pointer = Some((x, y));
             let hover_changed = state.hover != hit;
             state.hover = hit;
             ui.set(state);
+            // the bubble follows the pointer's y while it is over the slider zone (and hides when it leaves)
+            if hover_changed || hit == Some(MediaHit::PlayerVolume) {
+                sync_volume_tip(&tip, &tip_area, &tip_value, state, &media);
+            }
             if let Some(area) = area_weak.upgrade() {
                 if hover_changed {
                     // A hand over the cover says it is a button.
@@ -2469,8 +2824,10 @@ fn create_media_window(
     }
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
+        let (tip, tip_area, tip_value, media) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value), media.clone());
         motion.connect_leave(move |_ctl| {
             ui.set(MediaUi::default());
+            sync_volume_tip(&tip, &tip_area, &tip_value, ui.get(), &media);
             if let Some(area) = area_weak.upgrade() {
                 area.set_cursor_from_name(None);
                 area.queue_draw();
@@ -2487,9 +2844,10 @@ fn create_media_window(
         let (media, audio) = (media.clone(), Rc::clone(&audio));
         let popup = Rc::clone(&popup);
         click.connect_pressed(move |_gesture, _n_press, x, y| {
+            let x = x - MEDIA_LEFT_STRIP as f64; // window -> panel coordinates
             // a click anywhere on the widget while it is popped up restarts its hold (popup.rs)
             popup.borrow_mut().input();
-            let Some(hit) = media_hit_at(x, y) else { return };
+            let Some(hit) = media_hit_at(x, y, media_has_volume(&media)) else { return };
             let mut state = ui.get();
             state.pressed = Some(hit);
             ui.set(state);
@@ -2505,6 +2863,8 @@ fn create_media_window(
                 MediaHit::SeekForward => media.iter().for_each(|m| m.seek_by(MEDIA_SEEK_STEP_US)),
                 // seeking is done by the drag gesture below (a click is a drag of zero length), once, on release
                 MediaHit::Seek => {}
+                // same for the player-volume slider, but the volume follows the pointer all along
+                MediaHit::PlayerVolume => {}
                 MediaHit::Mute => audio.toggle_mute(),
                 MediaHit::Cover => media.iter().for_each(|m| m.raise_selected()),
                 MediaHit::Sleep => media.iter().for_each(|m| m.discard_selected()),
@@ -2533,12 +2893,31 @@ fn create_media_window(
     // player is not flooded with seeks. Dragging past the ends of the bar means the start or the end.
     let drag = gtk::GestureDrag::new();
     let drag_start_x = Rc::new(Cell::new(0.0f64));
+    // Where a drag on the (vertical) player-volume slider started.
+    let drag_start_y = Rc::new(Cell::new(0.0f64));
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
         let (media, popup, start_x) = (media.clone(), Rc::clone(&popup), Rc::clone(&drag_start_x));
+        let start_y = Rc::clone(&drag_start_y);
+        let (tip, tip_area, tip_value) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value));
         drag.connect_drag_begin(move |_g, x, y| {
+            let x = x - MEDIA_LEFT_STRIP as f64; // window -> panel coordinates
             let can_seek = media.as_ref().is_some_and(|m| m.state().current_view().is_some_and(|v| v.can_seek && v.length_us > 0));
-            if media_hit_at(x, y) != Some(MediaHit::Seek) || !can_seek {
+            // The player-volume slider: the press already sets the volume, and the drag then follows the pointer.
+            if media_hit_at(x, y, media_has_volume(&media)) == Some(MediaHit::PlayerVolume) {
+                popup.borrow_mut().input();
+                start_y.set(y);
+                let mut state = ui.get();
+                state.volume_drag = true;
+                ui.set(state);
+                media.iter().for_each(|m| m.set_volume(player_volume_at(y)));
+                sync_volume_tip(&tip, &tip_area, &tip_value, state, &media);
+                if let Some(area) = area_weak.upgrade() {
+                    area.queue_draw();
+                }
+                return;
+            }
+            if media_hit_at(x, y, false) != Some(MediaHit::Seek) || !can_seek {
                 return;
             }
             popup.borrow_mut().input();
@@ -2553,9 +2932,17 @@ fn create_media_window(
     }
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
-        let (popup, start_x) = (Rc::clone(&popup), Rc::clone(&drag_start_x));
-        drag.connect_drag_update(move |_g, dx, _dy| {
+        let (popup, start_x, start_y) = (Rc::clone(&popup), Rc::clone(&drag_start_x), Rc::clone(&drag_start_y));
+        let media = media.clone();
+        let (tip, tip_area, tip_value) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value));
+        drag.connect_drag_update(move |_g, dx, dy| {
             let mut state = ui.get();
+            if state.volume_drag {
+                popup.borrow_mut().input();
+                media.iter().for_each(|m| m.set_volume(player_volume_at(start_y.get() + dy)));
+                sync_volume_tip(&tip, &tip_area, &tip_value, state, &media);
+                return;
+            }
             if state.scrub.is_none() {
                 return;
             }
@@ -2569,9 +2956,21 @@ fn create_media_window(
     }
     {
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
-        let (media, start_x) = (media.clone(), Rc::clone(&drag_start_x));
-        drag.connect_drag_end(move |_g, dx, _dy| {
+        let (media, start_x, start_y) = (media.clone(), Rc::clone(&drag_start_x), Rc::clone(&drag_start_y));
+        let (tip, tip_area, tip_value) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value));
+        drag.connect_drag_end(move |_g, dx, dy| {
             let mut state = ui.get();
+            if state.volume_drag {
+                state.volume_drag = false;
+                ui.set(state);
+                media.iter().for_each(|m| m.set_volume(player_volume_at(start_y.get() + dy)));
+                // after a drag the bubble goes back to hover behaviour (shown only if the pointer is still on the zone)
+                sync_volume_tip(&tip, &tip_area, &tip_value, state, &media);
+                if let Some(area) = area_weak.upgrade() {
+                    area.queue_draw();
+                }
+                return;
+            }
             if state.scrub.take().is_none() {
                 return;
             }
@@ -2614,10 +3013,22 @@ fn create_media_window(
     // (This window never has keyboard focus: the pop-up's arrow keys arrive as global shortcuts, see
     // `setup_global_keys` and `Hud::popup_arrow`; scroll and click above reach it through the pointer.)
     area.set_draw_func(move |_area, cr, _width, _height| {
+        cr.translate(MEDIA_LEFT_STRIP as f64, 0.0); // panel coordinates: x 0 = the artwork's left edge
         draw_media_panel(cr, &assets, media.as_deref(), &audio, ui.get());
     });
 
     window.set_child(Some(&area));
+    // Clicks: the panel itself, plus only the slider's rows of the extra left strip; the rest of the strip lets clicks
+    // through to whatever is below. (GTK sets a window's input region itself only for client-side shadows, which this
+    // window has none of, so setting it once when the surface exists is enough.)
+    window.connect_map(|window| {
+        let Some(surface) = window.surface() else { return };
+        let strip = MEDIA_LEFT_STRIP;
+        let region = gtk::cairo::Region::create_rectangle(&gtk::cairo::RectangleInt::new(strip, 0, MEDIA_PANEL_W, MEDIA_PANEL_H));
+        let (_, zy, _, zh) = MEDIA_VOLUME_ZONE;
+        let _ = region.union_rectangle(&gtk::cairo::RectangleInt::new(0, zy as i32, strip, zh as i32));
+        surface.set_input_region(Some(&region));
+    });
     window.present();
     area
 }
@@ -2625,8 +3036,11 @@ fn create_media_window(
 /// Layout numbers come from the original skin's Player.ini (see the MEDIA_* constants);
 /// the player selector in the header strip is new.
 fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>, audio: &audio::Audio, ui: MediaUi) {
+    if assets.style() == HudStyle::Me1 {
+        return style_me1::draw_media_panel(cr, assets, media, audio, ui);
+    }
     let font = "Slider";
-    draw_scaled_pixbuf(cr, &assets.media_bg, 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
+    draw_scaled_pixbuf(cr, assets.media_bg(), 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
 
     let state = media.map(|m| m.state());
     // The selected playback with its entries merged (see MediaState::current_view).
@@ -2772,6 +3186,32 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
     draw_text(cr, "Prev", 80.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Right, font, COLOR_FONT, dim(can_prev));
     draw_text(cr, play_label, 120.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Center, font, COLOR_FONT, dim(player.is_some()));
     draw_text(cr, "Next", 160.0, MEDIA_BUTTON_LABEL_Y, MEDIA_BUTTON_TEXT_PX, Align::Left, font, COLOR_FONT, dim(can_next));
+
+    // The shown player's own volume up the left edge: a faint track with an amber fill from the bottom up to the
+    // volume; thicker and lighter while the pointer is over its zone or dragging it. Nothing for a player without Volume.
+    if let Some(volume) = player.and_then(|p| p.volume) {
+        let lit = ui.volume_drag || ui.hover == Some(MediaHit::PlayerVolume);
+        let (x, w, alpha) = if lit {
+            (MEDIA_VOLUME_LINE_X - 1.0, MEDIA_VOLUME_LINE_W + 1.0, 1.0)
+        } else {
+            (MEDIA_VOLUME_LINE_X, MEDIA_VOLUME_LINE_W, 0.9)
+        };
+        let bottom = MEDIA_VOLUME_SLIDER_TOP + MEDIA_VOLUME_SLIDER_H;
+        let filled = MEDIA_VOLUME_SLIDER_H * volume;
+        let _ = cr.save();
+        set_source(cr, COLOR_FONT, 0.25);
+        cr.rectangle(x, MEDIA_VOLUME_SLIDER_TOP, w, MEDIA_VOLUME_SLIDER_H);
+        let _ = cr.fill();
+        // the accent gradient runs over the filled part, darker at the bottom
+        let fill = gtk::cairo::LinearGradient::new(0.0, bottom, 0.0, bottom - filled.max(1.0));
+        for (offset, Rgb(r, g, b)) in [(0.0, MEDIA_VOLUME_FILL_BOTTOM), (1.0, MEDIA_VOLUME_FILL_TOP)] {
+            fill.add_color_stop_rgba(offset, r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, alpha);
+        }
+        let _ = cr.set_source(&fill);
+        cr.rectangle(x, bottom - filled, w, filled);
+        let _ = cr.fill();
+        let _ = cr.restore();
+    }
 
     // The bubble above the progress bar: the time at the pointer while hovering the bar, or at the drag position while
     // the button is down. Only for a track whose length is known and that can be sought.
@@ -3022,7 +3462,10 @@ fn fill_from_right(cr: &Context, x: f64, y: f64, w: f64, h: f64, fraction: f64) 
 }
 
 fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats: &Stats) {
-    draw_scaled_pixbuf(cr, &assets.clock_bg, 0.0, 0.0, width as f64, height as f64);
+    if assets.style() == HudStyle::Me1 {
+        return style_me1::draw_clock_bar(cr, width, height, assets, _stats);
+    }
+    draw_scaled_pixbuf(cr, assets.clock_bg(), 0.0, 0.0, width as f64, height as f64);
 
     let now = Local::now();
     let day = now.format("%A").to_string();
@@ -3095,14 +3538,20 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     draw_text(cr, am_pm, time_x + 85.0, 31.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
 }
 
+/// Where the CPU vendor logo sits in the CPU panel (both styles); clicking it switches the style.
+pub(crate) const CPU_LOGO_RECT: (f64, f64, f64, f64) = (19.0, 66.0, 32.0, 32.0);
+
 fn draw_cpu_panel(cr: &Context, assets: &Assets, stats: &Stats) {
-    draw_scaled_pixbuf(cr, &assets.cpu_bg, 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
+    if assets.style() == HudStyle::Me1 {
+        return style_me1::draw_cpu_panel(cr, assets, stats);
+    }
+    draw_scaled_pixbuf(cr, assets.cpu_bg(), 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
 
     let logo = match stats.cpu_vendor {
         CpuVendor::Intel => &assets.intel_logo,
         CpuVendor::Amd | CpuVendor::Unknown => &assets.amd_logo,
     };
-    draw_scaled_pixbuf(cr, logo, 19.0, 66.0, 32.0, 32.0);
+    draw_scaled_pixbuf(cr, logo, CPU_LOGO_RECT.0, CPU_LOGO_RECT.1, CPU_LOGO_RECT.2, CPU_LOGO_RECT.3);
 
     // Sizes/positions below are bigger and more spread out than a first pass would
     // pick, on purpose — matched against a screenshot of the original Windows skin
@@ -3297,7 +3746,10 @@ fn logo_icon_hit(x: f64, y: f64) -> bool {
 /// matching the original skin's Drive1/2/3 buttons, minus the drive-brand logo
 /// cycling next to them (that stays a fixed decorative icon).
 fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
-    draw_scaled_pixbuf(cr, &assets.storage_bg, 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
+    if assets.style() == HudStyle::Me1 {
+        return style_me1::draw_storage_panel(cr, assets, stats);
+    }
+    draw_scaled_pixbuf(cr, assets.storage_bg(), 0.0, 0.0, CPU_PANEL_W as f64, CPU_PANEL_H as f64);
 
     let font = "Slider";
 
@@ -3388,7 +3840,10 @@ fn draw_storage_panel(cr: &Context, assets: &Assets, stats: &Stats) {
 /// ini's coordinates already describe exactly this canvas — no rescaling to
 /// reconcile.
 fn draw_network_panel(cr: &Context, assets: &Assets, stats: &Stats) {
-    draw_scaled_pixbuf(cr, &assets.network_bg, 0.0, 0.0, NET_PANEL_W as f64, NET_PANEL_H as f64);
+    if assets.style() == HudStyle::Me1 {
+        return style_me1::draw_network_panel(cr, assets, stats);
+    }
+    draw_scaled_pixbuf(cr, assets.network_bg(), 0.0, 0.0, NET_PANEL_W as f64, NET_PANEL_H as f64);
     draw_scaled_pixbuf(cr, &assets.network_grid, NET_GRAPH_X, NET_GRAPH_Y, NET_GRAPH_W, NET_GRAPH_H);
 
     let font = "Slider";
@@ -3653,27 +4108,29 @@ mod preview {
         let count = media.as_ref().and_then(|m| m.state().selection()).map_or(1, |(_, n)| n);
         for i in 0..count {
             // Drawn at 3x device scale so small details (icons, the top-right text) can be inspected.
-            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).unwrap();
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_WINDOW_W * 3, MEDIA_PANEL_H * 3).unwrap();
             surface.set_device_scale(3.0, 3.0);
             {
                 let cr = Context::new(&surface).unwrap();
                 // Opaque backdrop so transparent parts of the art are visible.
                 cr.set_source_rgb(0.15, 0.15, 0.2);
                 let _ = cr.paint();
+                cr.translate(MEDIA_LEFT_STRIP as f64, 0.0); // as the window does
                 draw_media_panel(&cr, &assets, media.as_deref(), &audio, MediaUi::default());
             }
-            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_WINDOW_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
             pixbuf.savev(dir.join(format!("media-preview-{i}.png")), "png", &[]).unwrap();
             // the same player mid-drag of the progress bar (40 %), to review the bubble
-            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).unwrap();
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, MEDIA_WINDOW_W * 3, MEDIA_PANEL_H * 3).unwrap();
             surface.set_device_scale(3.0, 3.0);
             {
                 let cr = Context::new(&surface).unwrap();
                 cr.set_source_rgb(0.15, 0.15, 0.2);
                 let _ = cr.paint();
+                cr.translate(MEDIA_LEFT_STRIP as f64, 0.0); // as the window does
                 draw_media_panel(&cr, &assets, media.as_deref(), &audio, MediaUi { scrub: Some(0.4), ..MediaUi::default() });
             }
-            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_PANEL_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
+            let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, MEDIA_WINDOW_W * 3, MEDIA_PANEL_H * 3).expect("surface to pixbuf");
             pixbuf.savev(dir.join(format!("media-preview-{i}-scrub.png")), "png", &[]).unwrap();
             if let Some(m) = media.as_ref() {
                 m.cycle_player(1);
@@ -3728,7 +4185,7 @@ mod preview {
             let cr = Context::new(&surface).unwrap();
             cr.set_source_rgb(0.15, 0.15, 0.2);
             let _ = cr.paint();
-            draw_scaled_pixbuf(&cr, &assets.media_bg, 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
+            draw_scaled_pixbuf(&cr, assets.media_bg(), 0.0, 0.0, MEDIA_PANEL_W as f64, MEDIA_PANEL_H as f64);
             // row 1: the header as it would look for a ready tab, then the phases of the dot on rows below
             let font = "Slider";
             for (row, (phase, hovered)) in [("ready", None), ("asleep", Some(MediaHit::Sleep)), ("loading", Some(MediaHit::Forget)), ("reviving", None)].into_iter().enumerate() {
@@ -3798,6 +4255,177 @@ mod preview {
             let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, CPU_PANEL_W * 3, CPU_PANEL_H * 3).expect("surface to pixbuf");
             pixbuf.savev(dir.join(format!("storage-preview-{i}.png")), "png", &[]).unwrap();
         }
+    }
+
+    const STYLES: [(HudStyle, &str); 2] = [(HudStyle::Classic, "classic"), (HudStyle::Me1, "me1")];
+
+    /// Draws with `draw` on a wallpaper-coloured backdrop at `scale`x and saves scratch/hud-me1/<name>.png.
+    fn save_panel(name: &str, w: i32, h: i32, scale: i32, draw: impl Fn(&Context)) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch/hud-me1");
+        fs::create_dir_all(&dir).unwrap();
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w * scale, h * scale).unwrap();
+        surface.set_device_scale(scale as f64, scale as f64);
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(0.23, 0.29, 0.37);
+            let _ = cr.paint();
+            draw(&cr);
+        }
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, w * scale, h * scale).expect("surface to pixbuf");
+        pixbuf.savev(dir.join(format!("{name}.png")), "png", &[]).unwrap();
+    }
+
+    /// Stats with this machine's real readings and a synthetic network history, so the graphs show something.
+    fn preview_stats() -> Stats {
+        let mut stats = Stats::new();
+        stats.refresh();
+        for i in 0..NET_HISTORY_LEN {
+            let t = i as f64 / 14.0;
+            stats.upload_history.push_back((t.sin() * 0.5 + 0.5) * 300_000.0 + 20_000.0);
+            stats.download_history.push_back(((t * 0.6 + 1.0).sin() * 0.5 + 0.5) * 2_400_000.0 + 50_000.0);
+        }
+        stats.upload_bps = 310_000.0;
+        stats.download_bps = 1_850_000.0;
+        stats
+    }
+
+    /// Renders every HUD panel in BOTH styles to scratch/hud-me1/{classic,me1}-<panel>.png (3x; the clock bar 2x),
+    /// from this machine's real readings (read-only):  `cargo test --release -p normandy-hud render_hud_styles -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_hud_styles() {
+        load_bundled_font();
+        let ctx = glib::MainContext::default();
+        let _owner = ctx.acquire().expect("main context");
+        let media = media::Media::start(|| {});
+        let audio = audio::Audio::start(|| {});
+        let end = std::time::Instant::now() + Duration::from_millis(3000);
+        while std::time::Instant::now() < end {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut stats = preview_stats();
+        for (style, name) in STYLES {
+            let assets = Assets::load_with(style);
+            save_panel(&format!("{name}-clock"), 1280, BAR_HEIGHT, 2, |cr| draw_clock_bar(cr, 1280, BAR_HEIGHT, &assets, &stats));
+            save_panel(&format!("{name}-cpu"), CPU_PANEL_W, CPU_PANEL_H, 3, |cr| draw_cpu_panel(cr, &assets, &stats));
+            for d in 0..stats.drives.len().min(2) {
+                stats.selected_drive = d;
+                save_panel(&format!("{name}-storage-{d}"), CPU_PANEL_W, CPU_PANEL_H, 3, |cr| draw_storage_panel(cr, &assets, &stats));
+            }
+            save_panel(&format!("{name}-network"), NET_PANEL_W, NET_PANEL_H, 3, |cr| draw_network_panel(cr, &assets, &stats));
+            let states = [
+                ("", MediaUi::default()),
+                ("-scrub", MediaUi { scrub: Some(0.4), ..MediaUi::default() }),
+                ("-hover", MediaUi { hover: Some(MediaHit::Next), pointer: Some((170.0, 114.0)), ..MediaUi::default() }),
+                ("-pressed", MediaUi { hover: Some(MediaHit::Prev), pressed: Some(MediaHit::Prev), ..MediaUi::default() }),
+                ("-volume", MediaUi { hover: Some(MediaHit::PlayerVolume), volume_drag: true, ..MediaUi::default() }),
+            ];
+            for (suffix, ui) in states {
+                save_panel(&format!("{name}-media{suffix}"), MEDIA_WINDOW_W, MEDIA_PANEL_H, 3, |cr| {
+                    cr.translate(MEDIA_LEFT_STRIP as f64, 0.0);
+                    draw_media_panel(cr, &assets, media.as_deref(), &audio, ui);
+                });
+            }
+        }
+        audio.shutdown();
+    }
+
+    /// Side by side: the game's HUD crops (left) and this style's pieces (right), to scratch/hud-me1/compare.png.
+    /// `cargo test --release -p normandy-hud render_hud_compare -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_hud_compare() {
+        use super::style_me1::{bar, bubble_body, loot_button, plate, Btn, Ends, SERIES_A, SERIES_B};
+        load_bundled_font();
+        let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch/me-ui-extract");
+        let crop = |name: &str| load_pixbuf(game.join("survey/PC_ME_HUD/crops").join(name));
+        let (w, h) = (1000, 620);
+        save_panel("compare", w, h, 1, |cr| {
+            let label = |s: &str, x: f64, y: f64| draw_text(cr, s, x, y, 11.0, Align::Left, "Slider", Rgb(204, 255, 255), 1.0);
+            label("GAME (ME1 HUD crops)", 10.0, 6.0);
+            label("normandy-hud me1", 510.0, 6.0);
+
+            // 1: the info-bar plate. The game's is a multiply texture, so it is multiplied over the backdrop.
+            label("info-bar plate (game: multiply texture)", 10.0, 24.0);
+            let _ = cr.save();
+            cr.rectangle(10.0, 40.0, 420.0, 140.0);
+            cr.clip();
+            cr.set_source_rgb(0.62, 0.68, 0.78);
+            let _ = cr.paint();
+            cr.set_operator(gtk::cairo::Operator::Multiply);
+            draw_scaled_pixbuf(cr, &crop("tex_infobar_multiply_plate.png"), 10.0, 40.0, 420.0, 140.0);
+            let _ = cr.restore();
+            let _ = cr.save();
+            cr.rectangle(510.0, 40.0, 420.0, 140.0);
+            cr.clip();
+            cr.set_source_rgb(0.62, 0.68, 0.78);
+            let _ = cr.paint();
+            plate(cr, (510.0, 40.0, 420.0, 140.0), 40.0, 30.0, 15);
+            let _ = cr.restore();
+            label("(same light wallpaper behind both; ours is a normal-blend shade because a layer-shell surface cannot multiply)", 10.0, 184.0);
+
+            // 2: bars at 3x. Game: squad health (red), shield (blue). Ours: the same recipe in the HUD's two series colours.
+            label("squad health / shield bars x3", 10.0, 204.0);
+            draw_scaled_pixbuf(cr, &crop("squad_health_bar_full.png"), 10.0, 224.0, 132.0 * 3.0, 26.0 * 3.0);
+            draw_scaled_pixbuf(cr, &crop("squad_shield_bar_full.png"), 10.0, 316.0, 109.0 * 3.0, 7.0 * 3.0);
+            let _ = cr.save();
+            cr.translate(510.0, 224.0);
+            cr.scale(3.0, 3.0);
+            bar(cr, 0.0, 6.0, 130.0, 8.0, 0.75, SERIES_A);
+            bar(cr, 0.0, 22.0, 130.0, 8.0, 0.45, SERIES_B);
+            let _ = cr.restore();
+
+            // 3: notification row vs tooltip body
+            label("notification row (x0.5) / bubble body (x2)", 10.0, 346.0);
+            draw_scaled_pixbuf(cr, &crop("notification_row.png"), 10.0, 366.0, 420.0, 32.0);
+            let _ = cr.save();
+            cr.translate(510.0, 366.0);
+            cr.scale(2.0, 2.0);
+            bubble_body(cr, 2.0, 2.0, 60.0, 14.0);
+            let _ = cr.restore();
+            draw_text(cr, "01:23 / 03:45", 574.0, 374.0, 14.0, Align::Center, "Tigensu_jpn", Rgb(0x8C, 0xDB, 0xDC), 1.0);
+
+            // 4: the loot screen's buttons (game, 2x shot) vs ours at the same scale
+            label("loot screen bottom buttons", 10.0, 420.0);
+            let shot = load_pixbuf(game.join("loot/shot_bottom_2x.png"));
+            draw_scaled_pixbuf(cr, &shot, 10.0, 440.0, 450.0, 45.0);
+            let _ = cr.save();
+            cr.translate(510.0, 440.0);
+            cr.scale(1.8, 1.8);
+            loot_button(cr, (0.0, 0.0, 61.0, 18.0), "Prev", Btn::Normal, true, Ends::Left);
+            loot_button(cr, (70.0, 0.0, 61.0, 18.0), "Play", Btn::Hover, true, Ends::Straight);
+            loot_button(cr, (140.0, 0.0, 61.0, 18.0), "Pause", Btn::Selected, true, Ends::Straight);
+            loot_button(cr, (210.0, 0.0, 61.0, 18.0), "Next", Btn::Normal, false, Ends::Right);
+            let _ = cr.restore();
+        });
+    }
+}
+
+#[cfg(test)]
+mod volume_slider_tests {
+    use super::*;
+
+    #[test]
+    fn volume_label_is_a_rounded_clamped_percent() {
+        assert_eq!(volume_label(0.0), "0%");
+        assert_eq!(volume_label(0.654), "65%");
+        assert_eq!(volume_label(0.655), "66%");
+        assert_eq!(volume_label(1.0), "100%");
+        assert_eq!(volume_label(-0.3), "0%");
+        assert_eq!(volume_label(1.7), "100%");
+    }
+
+    #[test]
+    fn player_volume_runs_bottom_up_along_the_left_edge() {
+        let bottom = MEDIA_VOLUME_SLIDER_TOP + MEDIA_VOLUME_SLIDER_H;
+        assert_eq!(player_volume_at(bottom), 0.0, "bottom end is silent");
+        assert_eq!(player_volume_at(MEDIA_VOLUME_SLIDER_TOP), 1.0, "top end is full");
+        assert_eq!(player_volume_at(MEDIA_VOLUME_SLIDER_TOP + MEDIA_VOLUME_SLIDER_H / 2.0), 0.5);
+        assert_eq!(player_volume_at(bottom + 40.0), 0.0, "below the slider clamps to 0");
+        assert_eq!(player_volume_at(-40.0), 1.0, "above it clamps to 1");
+        assert!(in_rect(1.0, 50.0, MEDIA_VOLUME_ZONE), "the zone covers the left edge");
+        assert!(!in_rect(1.0, 120.0, MEDIA_VOLUME_ZONE), "but not the chamfered corner");
     }
 }
 
@@ -4095,5 +4723,46 @@ mod config_migration_tests {
         // A second run finds the new folder and does nothing.
         fs::create_dir_all(root.join("sys-ally")).unwrap();
         assert_eq!(migrate_first_legacy_dir(&root, LEGACY_CONFIG_DIRS, "normandy-shell").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod hud_style_tests {
+    use super::*;
+
+    #[test]
+    fn clicking_the_logo_toggles_between_the_two_styles() {
+        assert_eq!(HudStyle::Classic.toggled(), HudStyle::Me1);
+        assert_eq!(HudStyle::Me1.toggled(), HudStyle::Classic);
+    }
+
+    #[test]
+    fn saving_rewrites_only_the_style_line() {
+        // appended when missing, other lines kept as they are
+        assert_eq!(HudStyle::Me1.with_style_line("hold = 3\n# note\n"), "hold = 3\n# note\nstyle = me1\n");
+        assert_eq!(HudStyle::Classic.with_style_line(""), "style = classic\n");
+        // replaced in place; duplicates collapse into the first one
+        let text = "hold = 3\nstyle = classic\nslow = 2\nstyle=me1 # old\n";
+        assert_eq!(HudStyle::Me1.with_style_line(text), "hold = 3\nstyle = me1\nslow = 2\n");
+        // a commented-out style line is just a comment, so it stays and a real line is added
+        assert_eq!(HudStyle::Me1.with_style_line("# style = classic\n"), "# style = classic\nstyle = me1\n");
+        // round trip: what is written parses back to the same style
+        assert_eq!(HudStyle::parse(&HudStyle::Me1.with_style_line(text)), HudStyle::Me1);
+    }
+
+    #[test]
+    fn style_defaults_to_classic_and_reads_the_key() {
+        assert_eq!(HudStyle::parse(""), HudStyle::Classic);
+        assert_eq!(HudStyle::parse("hold = 3\nslow=2"), HudStyle::Classic);
+        assert_eq!(HudStyle::parse("style = me1"), HudStyle::Me1);
+        assert_eq!(HudStyle::parse("hold=3\n  Style=x\nstyle = ME1 # the game look"), HudStyle::Me1);
+        assert_eq!(HudStyle::parse("style = me1\nstyle = classic"), HudStyle::Classic);
+        assert_eq!(HudStyle::parse("style = nonsense"), HudStyle::Classic);
+        assert_eq!(HudStyle::parse("# style = me1"), HudStyle::Classic);
+    }
+
+    #[test]
+    fn the_popup_parser_ignores_the_style_line() {
+        assert_eq!(popup::Tuning::parse("style = me1\nhold = 5"), popup::Tuning::parse("hold = 5"));
     }
 }

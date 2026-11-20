@@ -183,6 +183,8 @@ pub struct Player {
     /// LoopStatus / Shuffle as reported; None when the player doesn't have the property.
     loop_status: Option<Loop>,
     shuffle: Option<bool>,
+    /// MPRIS Volume (0.0..=1.0) of this player's own output, as reported; None when the player has no such property.
+    volume: Option<f64>,
     /// The `prime:can_*` capability keys of an MPRIS-PRIME entry; None for every other entry.
     prime: Option<PrimeCaps>,
     /// `prime:pid` of an MPRIS-PRIME entry: the browser process the tab belongs to, which is how the
@@ -270,6 +272,7 @@ impl Player {
             trackid: String::new(),
             loop_status: None,
             shuffle: None,
+            volume: None,
             prime: None,
             prime_pid: None,
             phase: String::new(),
@@ -381,6 +384,7 @@ impl Player {
                 "CanSeek" => self.can_seek = value.get::<bool>().unwrap_or(false),
                 "LoopStatus" => self.loop_status = value.get::<String>().and_then(|s| Loop::parse(&s)),
                 "Shuffle" => self.shuffle = value.get::<bool>(),
+                "Volume" => self.volume = value.get::<f64>().filter(|v| v.is_finite()),
                 "CanGoNext" => self.can_next = value.get::<bool>().unwrap_or(true),
                 "CanGoPrevious" => self.can_previous = value.get::<bool>().unwrap_or(true),
                 "Metadata" => {
@@ -826,11 +830,22 @@ pub struct View {
     /// None = no entry of this playback supports it (the button is dimmed).
     pub loop_mode: Option<Loop>,
     pub shuffle: Option<bool>,
+    /// The shown player's own volume (0.0..=1.0); None = no entry of this playback exposes it (no slider is offered).
+    pub volume: Option<f64>,
     /// What the browser says about the tab: "ready", "loading", "asleep", "reviving" or "stuck". Empty when the
     /// playback is not a browser tab of MPRIS-PRIME (nothing is known, and the tab buttons are not offered).
     pub phase: String,
     /// The X button can close it: an MPRIS-PRIME tab (the browser closes the tab) or mpv (it quits).
     pub closable: bool,
+}
+
+/// The volume (0.0..=1.0) that x (widget pixels) means on a slider spanning `x0` to `x0 + width`; clamped, so a drag that
+/// leaves the slider sideways still means silent or full.
+pub fn volume_at(x: f64, x0: f64, width: f64) -> f64 {
+    if width <= 0.0 || !x.is_finite() {
+        return 0.0;
+    }
+    ((x - x0) / width).clamp(0.0, 1.0)
 }
 
 /// The words the browser extension reports for a tab (`prime:phase`).
@@ -1199,6 +1214,7 @@ impl MediaState {
             can_seek: timing.iter().any(|p| p.can_seek && p.length_us > 0),
             loop_mode,
             shuffle: clock.iter().find(|p| p.supports_shuffle()).and_then(|p| p.shuffle),
+            volume: self.target_for("Volume").and_then(|name| clock.iter().find(|p| p.bus_name == name)).and_then(|p| p.volume).map(|v| v.clamp(0.0, 1.0)),
             can_next: group.iter().any(|&i| self.players[i].skip_next()),
             can_previous: group.iter().any(|&i| self.players[i].skip_previous()),
             // the first entry of the playback that reports a wait or sleep, else "ready" when one reports at all
@@ -1284,10 +1300,30 @@ impl MediaState {
             "Previous" => members.iter().find(|p| p.skip_previous()),
             "Loop" => members.iter().find(|p| p.supports_loop()),
             "Shuffle" => members.iter().find(|p| p.supports_shuffle()),
+            // The player's own Volume; a bridge entry is the browser tab's stand-in and is not trusted to have one.
+            "Volume" => members.iter().find(|p| p.volume.is_some() && p.kind() != Kind::Bridge),
             "Seek" => timing.iter().find(|p| p.can_seek && p.length_us > 0),
             _ => members.iter().find(|p| p.kind() == Kind::Bridge).or(members.first()),
         };
         pick.map(|p| p.bus_name.clone())
+    }
+
+    /// The shown playback has an entry whose own Volume the slider can set.
+    pub fn volume_available(&self) -> bool {
+        self.target_for("Volume").is_some()
+    }
+
+    /// Where a `set_volume(volume)` goes and with what value: the entry `target_for("Volume")` picks, and `volume`
+    /// clamped to 0..=1. None when nothing exposes Volume, `volume` is not a number, or the player already has this
+    /// volume (within half a percent), so a drag does not send a D-Bus call for every pixel.
+    fn plan_volume(&self, volume: f64) -> Option<(String, f64)> {
+        if !volume.is_finite() {
+            return None;
+        }
+        let volume = volume.clamp(0.0, 1.0);
+        let name = self.target_for("Volume")?;
+        let current = self.players.iter().find(|p| p.bus_name == name)?.volume?;
+        ((current - volume).abs() >= 0.005).then_some((name, volume))
     }
 
     /// What a click on the cover does for the selected playback: which entries get an MPRIS
@@ -1740,6 +1776,17 @@ impl Media {
         self.set_property(&name, "Shuffle", next.to_variant());
         if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
             p.shuffle = Some(next);
+        }
+        self.changed();
+    }
+
+    /// Sets the shown player's own volume (MPRIS Volume), `volume` clamped to 0..=1. Does nothing when no entry
+    /// exposes the property. The change is shown at once; the player's PropertiesChanged confirms or corrects it.
+    pub fn set_volume(&self, volume: f64) {
+        let Some((name, volume)) = self.state.borrow().plan_volume(volume) else { return };
+        self.set_property(&name, "Volume", volume.to_variant());
+        if let Some(p) = self.state.borrow_mut().players.iter_mut().find(|p| p.bus_name == name) {
+            p.volume = Some(volume);
         }
         self.changed();
     }
@@ -3415,6 +3462,65 @@ mod tests {
         assert_eq!(v.shuffle, None, "only the bridge has shuffle, and it doesn't count");
         assert_eq!(st.target_for("Loop").as_deref(), Some("org.mpris.MediaPlayer2.plasma-browser-integration"));
         assert_eq!(st.target_for("Shuffle"), None);
+    }
+
+    #[test]
+    fn volume_is_read_from_the_properties() {
+        let mut p = Player::new("org.mpris.MediaPlayer2.ytm_rs".into(), ":1.9".into(), "ytm".into());
+        assert_eq!(p.volume, None, "unknown until reported");
+        p.apply(&props(vec![("Volume", 0.35f64.to_variant())]));
+        assert_eq!(p.volume, Some(0.35));
+        p.apply(&props(vec![("Volume", f64::NAN.to_variant())]));
+        assert_eq!(p.volume, None, "a number that is not one is no volume");
+        p.apply(&props(vec![("Volume", 0.5f64.to_variant())]));
+        p.apply(&props(vec![("Volume", "loud".to_variant())]));
+        assert_eq!(p.volume, None, "a value of the wrong type is no volume");
+    }
+
+    #[test]
+    fn no_volume_property_means_no_slider() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        // the bridge reports a Volume, but it is not the player's own and does not count
+        tab[2].volume = Some(1.0);
+        st.players = tab;
+        st.reselect();
+        assert_eq!(st.current_view().unwrap().volume, None);
+        assert_eq!(st.target_for("Volume"), None);
+        assert_eq!(st.plan_volume(0.5), None, "nothing to write to");
+
+        st.players[0].volume = Some(0.4); // the native entry exposes it
+        assert_eq!(st.current_view().unwrap().volume, Some(0.4));
+        assert_eq!(st.target_for("Volume").as_deref(), Some("org.mpris.MediaPlayer2.brave.instance1"));
+    }
+
+    #[test]
+    fn set_volume_is_clamped_and_skips_a_no_change() {
+        let mut st = MediaState::default();
+        let mut tab = brave_tab();
+        tab[0].volume = Some(0.4);
+        st.players = tab;
+        st.reselect();
+        let bus = "org.mpris.MediaPlayer2.brave.instance1".to_string();
+        assert_eq!(st.plan_volume(0.7), Some((bus.clone(), 0.7)));
+        assert_eq!(st.plan_volume(1.8), Some((bus.clone(), 1.0)), "above full is full");
+        assert_eq!(st.plan_volume(-0.3), Some((bus.clone(), 0.0)), "below silent is silent");
+        assert_eq!(st.plan_volume(f64::NAN), None);
+        assert_eq!(st.plan_volume(0.402), None, "within half a percent of what it already is");
+        // an over-range value reported by a player is shown clamped
+        st.players[0].volume = Some(1.7);
+        assert_eq!(st.current_view().unwrap().volume, Some(1.0));
+    }
+
+    #[test]
+    fn volume_at_maps_x_onto_the_slider() {
+        assert_eq!(volume_at(12.0, 12.0, 276.0), 0.0);
+        assert_eq!(volume_at(150.0, 12.0, 276.0), 0.5);
+        assert_eq!(volume_at(288.0, 12.0, 276.0), 1.0);
+        assert_eq!(volume_at(-40.0, 12.0, 276.0), 0.0, "left of the slider is silent");
+        assert_eq!(volume_at(500.0, 12.0, 276.0), 1.0, "right of it is full");
+        assert_eq!(volume_at(100.0, 12.0, 0.0), 0.0, "no width, no panic");
+        assert_eq!(volume_at(f64::NAN, 12.0, 276.0), 0.0);
     }
 
     #[test]
