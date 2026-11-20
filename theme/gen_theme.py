@@ -1060,6 +1060,670 @@ def kvantum(t, out_dir, base, glass=False):
     return name, stats
 
 
+# ================================================================== ME1 game-accurate Kvantum variant
+# "MassEffectCitadel-ME1" (KvSimplicityDark base) and "MassEffectCitadel-ME1-KvFlat": built from values
+# measured in the original Mass Effect 1 UI (Flash movies: PCOptions, Codex, Inventory, WindowPop, ...),
+# NOT from the HUD palette above. Nothing here touches the existing themes. Rules, by owner's decision:
+#  * fills, gradients, rims and corner cuts are the game's own (ME1 never rounds a corner: only 45 degree cuts);
+#  * hover/focus is ORANGE, selected/checked is PALE CYAN (the game's two states);
+#  * the 4.5:1 text rule is kept for TEXT only: a game text colour that fails on its game background is
+#    lightened (towards white, in 1 % steps) until it passes, and every bump is printed (me1_text_colors()).
+# Game fills are translucent radials (an ellipse much wider than the widget, so across a widget they act as
+# a horizontal ramp: dark core, lighter ends). Kvantum stretches 9-slice pieces, so the ramp is a horizontal
+# linear gradient on the top/bottom/interior pieces and the end colour on the left/right/corner pieces.
+RAD_INNER, RAD_OUTER = 0.217, 0.373   # radial #753002 @0.584 of u=345 on a 926.5 wide bar -> fractions of width
+ME1_GROUND = [((0x0C, 0x2C, 0x41), 0.30), ((0x4A, 0xD0, 0xDF), 0.22)]   # panel gradient, top -> bottom, over black
+ME1_TOK = {
+    "ink": "#CCFFFF", "white": "#FFFFFF", "muted": "#99CCCC", "rim": "#3199C6", "orange": "#FF9142",
+    "orange_rim": "#FF9C5B", "cyan_text": "#99FFFF", "cyan_rim": "#93C4E3", "cyan_fill": "#53AFD7",
+    "view": "#0C2434", "view_alt": "#133F52", "disabled": "#666666",
+}
+
+
+def _hex_rgb(h):
+    return rgb(h)
+
+
+def _hramp(c0, a0, c1, a1, inner=RAD_INNER, outer=RAD_OUTER):
+    """Symmetric horizontal ramp for a radial: c0 in the core, c1 beyond `outer` (fractions of width)."""
+    lo, hi = 0.5 - outer, 0.5 + outer
+    return [(0.0, c1, a1), (lo, c1, a1), (0.5 - inner, c0, a0), (0.5 + inner, c0, a0), (hi, c1, a1), (1.0, c1, a1)]
+
+
+def _solid(c, a=1.0):
+    return [(0.0, c, a), (1.0, c, a)]
+
+
+def _at(stops, off):
+    """Colour and alpha of a gradient at offset `off` (linear interpolation, clamped)."""
+    for (o0, c0, a0), (o1, c1, a1) in zip(stops, stops[1:]):
+        if o0 <= off <= o1:
+            k = (off - o0) / (o1 - o0) if o1 > o0 else 0
+            return mix(rgb(c0), rgb(c1), k), a0 + (a1 - a0) * k
+    return rgb(stops[-1][1]), stops[-1][2]
+
+
+def _over(fg, a, bg):
+    return tuple(fg[i] * a + bg[i] * (1 - a) for i in range(3))
+
+
+def me1_ground():
+    """Window ground, top and bottom, as opaque colours (the panel gradient over black)."""
+    return [_over(c, a, (0, 0, 0)) for c, a in ME1_GROUND]
+
+
+def me1_specs():
+    """{family: {state: spec}}. spec keys: c (frame/piece size), cuts {corner: size}, orient 'h'|'v',
+    stops [(off, colour, alpha)] or None (no fill), under (opaque colour beneath the fill), capl/capr
+    (vertical stops for the left/right end caps), border (colour, alpha, width) or None, bsides (which
+    edges carry the border), glow (colour, alpha) on top/bottom edges, mult (alpha multiplier)."""
+    T = ME1_TOK
+
+    def S(**kw):
+        d = dict(c=4, cuts={}, orient="h", stops=None, under=None, capl=None, capr=None, border=None,
+                 bsides="tblr", glow=None, mult=1.0)
+        d.update(kw)
+        return d
+
+    def disabled(s):
+        return dict(s, mult=0.398)
+
+    # Push button (PCOptions DefaultBTN): square; body #184a6b -> #237193, 1 px #3199c6, lighter end caps.
+    capl = [(0, "#287FA9", 1), (1, "#2B88B0", 1)]     # r*.398+29 g*.398+92 b*.398+119 of #1c577d -> #226e8f
+    capr = [(0, "#236B92", 1), (1, "#277B9F", 1)]     # r*.699+15 g*.699+46 b*.699+59 of the same
+    hov_caps = [(0, T["orange"], 1), (1, T["orange"], 1)]
+    sel_caps = [(0, "#479BD1", 1), (1, "#BCDFED", 1)]
+    hover_body = _hramp("#753002", .502, "#DC671B", .573)
+    sel_body = _hramp("#2C82BA", .502, "#53AFD7", .573)
+    b_norm = S(stops=_hramp("#184A6B", 1, "#237193", 1), border=(T["rim"], 1, 1), capl=capl, capr=capr)
+    button = {"normal": b_norm,
+              "focused": S(stops=hover_body, border=(T["orange"], 1, 1), capl=hov_caps, capr=hov_caps),
+              "pressed": S(stops=_hramp("#1E5B84", 1, "#2B8AB3", 1), border=(T["rim"], 1, 1), capl=capl, capr=capr),
+              "toggled": S(stops=sel_body, border=(T["cyan_rim"], 1, 1), capl=sel_caps, capr=sel_caps),
+              "disabled": disabled(b_norm)}
+    # Tool button (PCInventory category tab).
+    t_sel = S(stops=_hramp("#54899B", .4, "#92B9C2", 1), border=("#B5EFF5", 1, 1))
+    tbutton = {"normal": S(stops=_solid("#194C65"), border=("#288DBA", 1, 1)),
+               "focused": S(stops=hover_body, border=(T["orange_rim"], 1, 1)),
+               "pressed": t_sel, "toggled": t_sel,
+               "disabled": S(stops=_solid("#666666", .6), border=("#999999", 1, 1))}
+    # Value field (PCOptions primaryCustom): body radial #174868 a.502 -> #226e8f a.573, 2 px outline, 7 px caps.
+    f_body = _hramp("#174868", .502, "#226E8F", .573)
+    f_cap = [(0, "#246997", .82), (1, "#84C6E1", 1)]
+    f_hov = [(0, T["orange"], 1), (1, "#FFCC00", 1)]
+    f_norm = S(stops=f_body, border=(T["rim"], 1, 2), capl=f_cap, capr=f_cap)
+    # DEVIATION: the game's hovered field is solid orange (#733206 -> #e6941a) which no text colour can read on;
+    # the fill stays the normal one and the orange rim + caps carry the hover.
+    f_foc = S(stops=f_body, border=(T["orange"], 1, 2), capl=f_hov, capr=f_hov)
+    sel_cap = [(0, "#54899B", 1), (1, "#92B9C2", 1)]
+    lineedit = {"normal": f_norm, "focused": f_foc, "pressed": f_foc,
+                "toggled": S(stops=f_body, border=(T["cyan_rim"], 1, 2), capl=sel_cap, capr=sel_cap),
+                "disabled": disabled(f_norm)}
+    # Frames: Inventory plate rim 1 px #4471b3 a.60; BL cut (Record panel).
+    c_norm = S(c=5, cuts={"bl": 5}, border=("#4471B3", .60, 1))
+    common = {"normal": c_norm, "focused": dict(c_norm, border=(T["orange"], .8, 1))}
+    plate = [(0, "#243760", .90), (.09, "#243760", .48), (.443, "#243760", .48), (1, "#3D65A0", .80)]
+    g = S(c=6, cuts={"bl": 6}, orient="v", stops=plate, border=("#4471B3", .60, 1))
+    group = {"normal": g}
+    tframe = {"normal": S(c=4, border=("#4471B3", .60, 1))}
+    # Codex tabs: TL lead-in slant (27 of 41-49 high), TR 6; lighter slanted end cap on the left.
+    tab = lambda stops, cap, **kw: S(c=8, cuts={"tl": 8, "tr": 3}, orient="v", stops=stops, capl=cap, **kw)
+    t_n = tab([(0, "#2E95C0", .573), (1, "#184867", .612)], [(0, "#84C6E1", 1), (1, "#246997", 1)])
+    t_h = tab([(0, "#E6941A", .89), (1, "#713006", .78)], [(0, "#FEDC56", 1), (1, "#FF9900", 1)])
+    t_s = tab([(0, "#345D70", 1), (1, "#54899B", 1)], [(0, "#92B9C2", 1), (1, "#54899B", 1)])
+    ctab = {"normal": t_n, "focused": t_h, "pressed": t_s, "toggled": t_s, "disabled": disabled(t_n)}
+    # Selection bar (MainMenu shape 41: TL+BR cuts). Cut = frame size, so it is small (see README).
+    bar = S(c=5, cuts={"tl": 5, "br": 5}, stops=hover_body, border=(T["orange_rim"], 1, 1))
+    menuitem = {"normal": S(c=5, cuts={"tl": 5, "br": 5}), "focused": bar, "pressed": bar, "toggled": bar,
+                "disabled": S(c=5, cuts={"tl": 5, "br": 5})}
+    # Codex list rows: hover #dc671b a.502 + 1 px #ff9900; selected #49a3c5 a.502 + 1 px #99ffff; BL+BR cuts.
+    rc = {"bl": 3, "br": 3}
+    r_sel = S(c=3, cuts=rc, stops=_solid("#49A3C5", .502), border=(T["cyan_text"], 1, 1))
+    itemview = {"normal": S(c=3, cuts=rc),
+                "focused": S(c=3, cuts=rc, stops=_solid("#DC671B", .502), border=("#FF9900", 1, 1)),
+                "pressed": r_sel, "toggled": r_sel, "disabled": S(c=3, cuts=rc)}
+    # Panel (PCOptions info panel): #0c2c41 a.30 top -> #4ad0df a.22 bottom over black, rim #5bccE8 a.70, BR cut.
+    ground = [(0, "#0C2C41", .30), (1, "#4AD0DF", .22)]
+    menu = {"normal": S(c=14, cuts={"br": 14}, orient="v", stops=ground, under="#000000", border=("#5BCCE8", .70, 1))}
+    hd = S(c=4, cuts={"br": 4}, orient="v", stops=ground, under="#000000", border=("#5BCCE8", .70, 1))
+    header = {"normal": hd, "focused": dict(hd, border=(T["orange"], .9, 1)), "pressed": dict(hd, border=(T["cyan_rim"], 1, 1)),
+              "toggled": dict(hd, border=(T["cyan_rim"], 1, 1))}
+    # Tutorial band: #020d44 a.85, 1 px #a5d7de a.85 top and bottom only, ~7 px glow #6379d6 a.10; square.
+    tooltip = {"normal": S(c=6, stops=_solid("#020D44", .85), border=("#A5D7DE", .85, 1), bsides="tb",
+                           glow=("#6379D6", .10))}
+    # Scrollbar: track solid #36598d with all four corners cut (pointed ends); thumb #66ccff a.729, square.
+    sgroove = {"normal": S(c=6, cuts={"tl": 6, "tr": 6, "bl": 6, "br": 6}, stops=_solid("#36598D"))}
+    sthumb = {"normal": S(c=2, stops=_solid("#66CCFF", .729)), "focused": S(c=2, stops=_solid("#FFA800", .83)),
+              "pressed": S(c=2, stops=_solid("#99FFFF")), "toggled": S(c=2, stops=_solid("#99FFFF")),
+              "disabled": S(c=2, stops=_solid("#66CCFF", .729), mult=.398)}
+    # Slider track: 1 px #ff9142 a.498 + fill a.20, sprite alpha .75 (unfocused rows are tinted #3199c6).
+    sl = lambda col: S(c=3, stops=_solid(col, .20 * .75), border=(col, .498 * .75, 1))
+    slider = {"normal": sl(T["rim"]), "focused": sl(T["orange"]), "pressed": sl(T["orange"]),
+              "toggled": S(c=3, stops=_solid(T["cyan_fill"], .45), border=(T["cyan_rim"], .75, 1))}
+    # Stat bar: track #012343 a.60 with a 2 px #818ba4 a.486 outline.
+    pr = S(c=3, stops=_solid("#012343", .60), border=("#818BA4", .486, 2))
+    progress = {"normal": pr, "disabled": dict(pr, mult=.5)}
+    return {"button": button, "tbutton": tbutton, "lineedit": lineedit, "common": common, "group": group,
+            "tframe": tframe, "ctab": ctab, "menuitem": menuitem, "itemview": itemview, "menu": menu,
+            "header": header, "tooltip": tooltip, "sgroove": sgroove, "sthumb": sthumb, "slider": slider,
+            "progress": progress}
+
+
+def me1_frame(fam, state, sp, x0, y0):
+    """Interior plus 8 pieces of one family/state (same grid and ids as frame_pieces()), from a spec of
+    me1_specs(). Returns SVG fragments; gradients first."""
+    c, L, cuts, bs = sp["c"], 20, sp["cuts"], sp["bsides"]
+    mult, stops, orient = sp["mult"], sp["stops"], sp["orient"]
+    pid = f"{fam}-{state}"
+    out, defs_n = [], []
+
+    def stops_xml(st):
+        return "".join(f'<stop offset="{o:g}" stop-color="{col}" stop-opacity="{a * mult:g}"/>' for o, col, a in st)
+
+    def lg(gid, st, vertical):
+        xy = 'x1="0" y1="0" x2="0" y2="1"' if vertical else 'x1="0" y1="0" x2="1" y2="0"'
+        out.append(f'<linearGradient id="{gid}" {xy}>{stops_xml(st)}</linearGradient>')
+
+    main_g = f"gr-{pid}"
+    if stops:
+        lg(main_g, stops, orient == "v")
+    capg = {}
+    for side, st in (("l", sp["capl"]), ("r", sp["capr"])):
+        if st:
+            capg[side] = (f"gr-{pid}-cap{side}", st)
+            lg(f"gr-{pid}-cap{side}", st, True)
+    if sp["glow"]:
+        gc, ga = sp["glow"]
+        lg(f"gr-{pid}-glowt", [(0, gc, ga), (1, gc, 0)], True)
+        lg(f"gr-{pid}-glowb", [(0, gc, 0), (1, gc, ga)], True)
+
+    def solid_attr(col, a):
+        return f'fill="{col}" fill-opacity="{a * mult:g}"'
+
+    def fill_attr(role):
+        """role: 'int' (gradient), 'tl' ... 'br', 'top', 'bottom', 'left', 'right'."""
+        col = role
+        side = "l" if role in ("tl", "bl", "left") else ("r" if role in ("tr", "br", "right") else None)
+        ends = {"tl": 0, "tr": 0, "top": 0, "bl": -1, "br": -1, "bottom": -1}
+        if side in capg:
+            gid, st = capg[side]
+            if role in ("left", "right"):
+                return f'fill="url(#{gid})"'
+            _, cc, ca = st[0] if role in ("tl", "tr") else st[-1]
+            return solid_attr(cc, ca)
+        if not stops:
+            return None
+        if orient == "v":
+            if role in ("int", "left", "right"):
+                return f'fill="url(#{main_g})"'
+            _, cc, ca = stops[0] if role in ("tl", "tr", "top") else stops[-1]
+            return solid_attr(cc, ca)
+        if role in ("int", "top", "bottom"):
+            return f'fill="url(#{main_g})"'
+        _, cc, ca = stops[0] if side == "l" else stops[-1]
+        return solid_attr(cc, ca)
+
+    def poly(pts, attr):
+        return f'<polygon points="{" ".join(f"{px:g},{py:g}" for px, py in pts)}" fill-rule="nonzero" {attr}/>' if attr else ""
+
+    def shape(pts, role):
+        s = poly(pts, f'fill="{sp["under"]}"') if sp["under"] else ""
+        return s + poly(pts, fill_attr(role))
+
+    def bpoly(pts):
+        if not sp["border"]:
+            return ""
+        col, a, w = sp["border"]
+        return poly(pts, f'fill="{col}" fill-opacity="{a * mult:g}"')
+
+    def box(x, y, w, h):
+        return [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+
+    bw = sp["border"][2] if sp["border"] else 0
+    d = bw * 1.4142
+
+    def corner(role, hflip, vflip, has_h, has_v):
+        k = cuts.get(role, 0)
+        f = lambda pts: [((c - px) if hflip else px, (c - py) if vflip else py) for px, py in pts]
+        if k:
+            kk = min(k, c)
+            fill = [(kk, 0), (c, 0), (c, c), (0, c), (0, kk)] if kk < c else [(c, 0), (c, c), (0, c)]
+        else:
+            fill = box(0, 0, c, c)
+        if not bw:
+            brd = []
+        elif has_h and has_v:
+            if k and kk < c:
+                brd = [(0, c), (0, kk), (kk, 0), (c, 0), (c, bw), (kk + d - bw, bw), (bw, kk + d - bw), (bw, c)]
+            elif k:
+                brd = [(0, c), (c, 0), (c, d), (d, c)]
+            else:
+                brd = [(0, 0), (c, 0), (c, bw), (bw, bw), (bw, c), (0, c)]
+        elif has_h:
+            brd = box(0, 0, c, bw)
+        elif has_v:
+            brd = box(0, 0, bw, c)
+        else:
+            brd = []
+        return f(fill), f(brd) if brd else []
+
+    def glow_rect(w, h, top):
+        if not sp["glow"]:
+            return ""
+        g = f'url(#gr-{pid}-glow{"t" if top else "b"})'
+        y = bw if top else 0
+        return f'<rect x="0" y="{y}" width="{w}" height="{c - bw}" fill="{g}"/>'
+
+    def grp(name, w, h, col, row, inner):
+        ox, oy = x0 + col * 40, y0 + row * 40
+        # inner is built in local coordinates; wrap in a translate so every piece sits at its grid cell
+        return (f'<g id="{pid}{name}"><rect x="{ox}" y="{oy}" width="{w}" height="{h}" fill="#000" fill-opacity="0"/>'
+                f'<g transform="translate({ox},{oy})">{inner}</g></g>')
+
+    t_on, b_on, l_on, r_on = "t" in bs, "b" in bs, "l" in bs, "r" in bs
+    # interior
+    inner_fill = ""
+    if sp["under"]:
+        inner_fill += _rect(0, 0, L, L, sp["under"])
+    if stops:
+        inner_fill += f'<rect x="0" y="0" width="{L}" height="{L}" fill="url(#{main_g})"/>'
+    else:
+        inner_fill = f'<rect x="0" y="0" width="{L}" height="{L}" fill="#000" fill-opacity="0"/>'
+    out.append(f'<g id="{pid}"><g transform="translate({x0},{y0 - 40})">{inner_fill}</g></g>')
+    # the interior's own box for bounds: Qt takes the group's bbox, which the transparent rect inside fixes
+    out[-1] = out[-1].replace(f'<g transform="translate({x0},{y0 - 40})">',
+                              f'<rect x="{x0}" y="{y0 - 40}" width="{L}" height="{L}" fill="#000" fill-opacity="0"/>'
+                              f'<g transform="translate({x0},{y0 - 40})">', 1)
+
+    def corner_piece(name, role, col, hflip, vflip, hside, vside):
+        fp, bp = corner(role, hflip, vflip, hside, vside)
+        ex = ""
+        if sp["glow"] and role in ("tl", "tr"):
+            ex = glow_rect(c, c, True)
+        if sp["glow"] and role in ("bl", "br"):
+            ex = glow_rect(c, c, False)
+        return grp(name, c, c, col, 0, shape(fp, role) + ex + (bpoly(bp) if bp else ""))
+
+    out.append(corner_piece("-topleft", "tl", 0, False, False, t_on, l_on))
+    out.append(corner_piece("-topright", "tr", 1, True, False, t_on, r_on))
+    out.append(corner_piece("-bottomleft", "bl", 2, False, True, b_on, l_on))
+    out.append(corner_piece("-bottomright", "br", 3, True, True, b_on, r_on))
+
+    def strip(name, w, h, col, row, role, bpts, ex=""):
+        return grp(name, w, h, col, row, shape(box(0, 0, w, h), role) + ex + (bpoly(bpts) if bpts and bw else ""))
+
+    out.append(strip("-top", L, c, 0, 1, "top", box(0, 0, L, bw) if t_on else None, glow_rect(L, c, True)))
+    out.append(strip("-bottom", L, c, 1, 1, "bottom", box(0, c - bw, L, bw) if b_on else None, glow_rect(L, c, False)))
+    out.append(strip("-left", c, L, 2, 1, "left", box(0, 0, bw, L) if l_on else None))
+    out.append(strip("-right", c, L, 3, 1, "right", box(c - bw, 0, bw, L) if r_on else None))
+    return out
+
+
+def me1_singles(x, y):
+    """Non-9-slice art: check boxes, radios, slider handle, scrollbar arrows, window and dialog fill.
+    Returns (defs, elements, ids). Everything is drawn inside its own transparent bounds rect."""
+    T = ME1_TOK
+    defs, els = [], []
+    pos = [x, y]
+
+    def cell(w, h):
+        ox, oy = pos
+        pos[0] += 40
+        if pos[0] > x + 40 * 14:
+            pos[0], pos[1] = x, pos[1] + 40
+        return ox, oy
+
+    def single(sid, w, h, body, opacity=1.0):
+        ox, oy = cell(w, h)
+        op = f' opacity="{opacity:g}"' if opacity != 1 else ""
+        els.append(f'<g id="{sid}"><rect x="{ox}" y="{oy}" width="{w}" height="{h}" fill="#000" fill-opacity="0"/>'
+                   f'<g transform="translate({ox},{oy})"{op}>{body}</g></g>')
+
+    def frame_path(w, h, t=1):
+        return f"M0,0H{w}V{h}H0Z M{t},{t}V{h - t}H{w - t}V{t}Z"
+
+    # --- check boxes: 16 x 16, 1 px outline + inner block (game toggle), unfocused tint #3199c6.
+    def check(kind, state):
+        rim = {"normal": T["rim"], "disabled": T["rim"]}.get(state, T["orange"])
+        if kind != "":
+            rim = T["cyan_rim"] if state in ("normal", "disabled") else T["orange"]
+        body = f'<path fill-rule="evenodd" fill="{rim}" d="{frame_path(16, 16)}"/>'
+        if kind == "checked":
+            body += f'<rect x="3" y="3" width="10" height="10" fill="{T["cyan_fill"]}"/>'
+        elif kind == "tristate":
+            body += f'<rect x="3" y="7" width="10" height="2" fill="{T["cyan_fill"]}"/>'
+        else:
+            body += f'<rect x="3" y="3" width="10" height="10" fill="{rim}" fill-opacity="0.251"/>'
+        return body
+
+    # --- radios: ME1 has no circles; an octagon (45 degree cuts) with an octagonal dot.
+    def octo(a, b, k):
+        return [(a + k, a), (b - k, a), (b, a + k), (b, b - k), (b - k, b), (a + k, b), (a, b - k), (a, a + k)]
+
+    def pts(p):
+        return " ".join(f"{px:g},{py:g}" for px, py in p)
+
+    def radio(checked, state):
+        rim = {"normal": T["rim"], "disabled": T["rim"]}.get(state, T["orange"])
+        if checked:
+            rim = T["cyan_rim"] if state in ("normal", "disabled") else T["orange"]
+        k = 4
+        body = (f'<path fill-rule="evenodd" fill="{rim}" d="M{pts(octo(0, 16, k)).replace(" ", " L")}Z '
+                f'M{pts(octo(1, 15, k - 0.5858)).replace(" ", " L")}Z"/>')
+        if checked:
+            body += f'<polygon points="{pts(octo(4, 12, 2))}" fill="{T["cyan_fill"]}"/>'
+        else:
+            body += f'<polygon points="{pts(octo(3, 13, 3))}" fill="{rim}" fill-opacity="0.251"/>'
+        return body
+
+    for state in ("normal", "focused", "pressed", "disabled"):
+        dim = 0.398 if state == "disabled" else 1
+        for kind in ("", "checked", "tristate"):
+            nm = f"{kind}-" if kind else ""
+            for pre in ("checkbox", "item-checkbox"):
+                single(f"{pre}-{nm}{state}", 16, 16, check(kind, state), dim)
+                if state == "normal":
+                    single(f"{pre}-{nm}{state}-inactive", 16, 16, check(kind, state), 0.6)
+        for kind in ("", "checked"):
+            nm = f"{kind}-" if kind else ""
+            for pre in ("radio", "item-radio"):
+                single(f"{pre}-{nm}{state}", 16, 16, radio(bool(kind), state), dim)
+                if state == "normal":
+                    single(f"{pre}-{nm}{state}-inactive", 16, 16, radio(bool(kind), state), 0.6)
+
+    # --- slider handle 14 x 16: game thumb = outer #ff9142 + inner radial #753002 a.353 -> #dc671b a.573 + 1 px #996633
+    defs.append('<linearGradient id="gr-sh-focus" x1="0" y1="0" x2="1" y2="0">'
+                '<stop offset="0" stop-color="#DC671B" stop-opacity="0.573"/><stop offset="0.5" stop-color="#753002" '
+                'stop-opacity="0.353"/><stop offset="1" stop-color="#DC671B" stop-opacity="0.573"/></linearGradient>')
+    defs.append('<linearGradient id="gr-sh-sel" x1="0" y1="0" x2="1" y2="0">'
+                '<stop offset="0" stop-color="#53AFD7" stop-opacity="0.573"/><stop offset="0.5" stop-color="#2C82BA" '
+                'stop-opacity="0.502"/><stop offset="1" stop-color="#53AFD7" stop-opacity="0.573"/></linearGradient>')
+    for state in ("normal", "focused", "pressed", "disabled"):
+        if state in ("normal", "disabled"):
+            body = f'<rect width="14" height="16" fill="{T["rim"]}"/>'
+        else:
+            outer, grad, ring = ((T["orange"], "gr-sh-focus", "#996633") if state == "focused"
+                                 else (T["cyan_rim"], "gr-sh-sel", T["cyan_rim"]))
+            body = (f'<rect width="14" height="16" fill="{outer}"/><rect x="2" y="2" width="10" height="12" fill="url(#{grad})"/>'
+                    f'<path fill-rule="evenodd" fill="{ring}" d="M2,2H12V14H2Z M3,3V13H11V3Z"/>')
+        single(f"slidercursor-{state}", 14, 16, body, 0.398 if state == "disabled" else 1)
+
+    # --- scrollbar arrows: game = double chevron in the track colour over a black under-shape; hover #ff9933, pressed #58ade0
+    chev = ('M2,6 L6,2 L10,6 M2,10 L6,6 L10,10')
+    rot = {"up": 0, "right": 90, "down": 180, "left": 270}
+    for d, r in rot.items():
+        for state, col in (("normal", "#36598D"), ("focused", "#FF9933"), ("pressed", "#58ADE0"), ("disabled", "#36598D")):
+            body = (f'<rect width="12" height="12" fill="#000" fill-opacity="0.55"/>'
+                    f'<g transform="rotate({r} 6 6)"><path d="{chev}" fill="none" stroke="{col}" stroke-width="1.7" '
+                    f'stroke-linejoin="miter"/></g>')
+            single(f"sarrow-{d}-{state}", 12, 12, body, 0.4 if state == "disabled" else 1)
+
+    # --- progress fill (interior of ProgressbarContents): solid #4ee280, square, no stripes
+    for nm, col, op in (("normal", "#4EE280", 1), ("normal-inactive", "#4EE280", .6), ("disabled", "#666666", 1)):
+        single(f"progress-pattern-{nm}", 20, 20, f'<rect width="20" height="20" fill="{col}"/>', op)
+
+    # --- window / dialog: panel gradient over black (opaque), top #0c2c41 a.30 -> bottom #4ad0df a.22
+    defs.append('<linearGradient id="gr-me1win" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0C2C41" '
+                'stop-opacity="0.30"/><stop offset="1" stop-color="#4AD0DF" stop-opacity="0.22"/></linearGradient>')
+    for nm in ("window-normal", "dialog-normal"):
+        single(nm, 40, 40, '<rect width="40" height="40" fill="#000"/><rect width="40" height="40" fill="url(#gr-me1win)"/>')
+    return defs, els
+
+
+ME1_STRIP = re.compile(r"^(?:expand-)?(?:button|tbutton|lineedit|common|group|tframe|menu|menuitem|itemview|slider|slidercursor|"
+                       r"checkbox|radio|item-checkbox|item-radio|eprogress|progress|progress-pattern|sarrow|ctab|sgroove|sthumb|"
+                       r"header|tooltip)-(?:normal|focused|focus|pressed|toggled|disabled|checked|tristate|pattern|inactive)"
+                       r"(?:-.*)?$|^(?:scrollbarslider|ss|scrollbargroove)(?:-.*)?$|^(?:window|dialog)-normal(?:-pattern)?$|"
+                       r"^titlebar(?:-.*)?$")
+
+
+def me1_t(t):
+    """The Citadel token dict retuned for the game: grey ramp onto the game's navy/teal/cyan, focus = orange,
+    selection = cyan (only used to recolour the base art that is not rebuilt: grips, arrows, tab-close...)."""
+    return dict(t, ramp=[(0, "#000000"), (16, "#030A10"), (30, "#040D14"), (46, "#0C2434"), (61, "#102C3C"),
+                         (85, "#174868"), (100, "#3199C6"), (125, "#4F9FC0"), (165, "#99CCCC"), (200, "#B5E3E3"),
+                         (230, "#CCFFFF"), (255, "#E8FFFF")], focus_hs=(27, 0.95), select_hs=(197, 0.55), focus_l=0.9)
+
+
+def _lift(text, bgs, need=4.5):
+    """Lighten `text` towards white in 1 % steps until it reaches `need` against every bg. Returns
+    (hex, steps or None when even white fails, worst ratio at the result)."""
+    t0 = rgb(text)
+    for s in range(0, 101):
+        c = mix(t0, (255, 255, 255), s / 100)
+        worst = min(contrast(c, b) for b in bgs)
+        if worst >= need:
+            return hexs(c), s, worst
+    return "#FFFFFF", None, min(contrast((255, 255, 255), b) for b in bgs)
+
+
+def me1_text_colors():
+    """Every game text colour used by the ME1 theme, checked against the composited game backgrounds
+    (4.5:1). Returns ({role: hex}, [(role, game_hex, final_hex, steps, ratio, ok)]).
+    Backgrounds: translucent game fills composited over both ends of the window ground; for ramps the core
+    and the middle of the ramp (text never reaches the end caps); for vertical fills 25 % and 75 % height."""
+    T, sp = ME1_TOK, me1_specs()
+    G = me1_ground()
+    VIEW = [rgb(T["view"]), rgb(T["view_alt"])]
+
+    def fills(spec, grounds, offs=None):
+        st = spec["stops"]
+        if offs is None:
+            offs = (0.25, 0.75) if spec["orient"] == "v" else (0.5, 0.5 + (RAD_INNER + RAD_OUTER) / 2)
+        res = []
+        for o in offs:
+            col, a = _at(st, o)
+            if spec["under"]:
+                res += [_over(col, a * spec["mult"], rgb(spec["under"]))]
+            else:
+                res += [_over(col, a * spec["mult"], g) for g in grounds]
+        return res
+
+    menu_stops = sp["menu"]["normal"]["stops"]
+    menu_ground = [_over(_at(menu_stops, o)[0], _at(menu_stops, o)[1], (0, 0, 0)) for o in (0, 1)]
+    hb = sp["menuitem"]["focused"]
+    roles = [
+        ("ink text", T["ink"], G + VIEW),
+        ("muted text", T["muted"], G),
+        ("button text", T["white"], fills(sp["button"]["normal"], G)),
+        ("button hover text", T["orange"], fills(sp["button"]["focused"], G)),
+        ("button pressed text", T["white"], fills(sp["button"]["pressed"], G)),
+        ("button toggled text", T["cyan_text"], fills(sp["button"]["toggled"], G)),
+        ("tool button text", T["ink"], fills(sp["tbutton"]["normal"], G) + fills(sp["tbutton"]["focused"], G)),
+        ("field text", T["white"], fills(sp["lineedit"]["normal"], G + VIEW)),
+        ("tab text", T["ink"], fills(sp["ctab"]["normal"], G)),
+        ("tab hover text", T["ink"], fills(sp["ctab"]["focused"], G)),
+        ("tab selected text", T["ink"], fills(sp["ctab"]["toggled"], G)),
+        ("menu text", T["rim"], menu_ground),
+        ("menu item hover text", T["orange"], fills(hb, menu_ground)),
+        ("list hover text", T["orange"], fills(sp["itemview"]["focused"], VIEW, (0.5,))),
+        ("list selected text", T["cyan_text"], fills(sp["itemview"]["toggled"], VIEW, (0.5,))),
+        ("group text", T["ink"], fills(sp["group"]["normal"], G, (0.0, 0.5, 1.0))),
+        ("tooltip text", "#8CDBDC", fills(sp["tooltip"]["normal"], [(0, 0, 0)], (0.5,))),
+        ("link", "#66CCFF", G), ("visited link", T["cyan_rim"], G),
+    ]
+    sel_bg = _over(rgb("#2C82BA"), .502, mix(G[0], G[1], .5))     # palette highlight = selected fill over the ground
+    roles.append(("highlight text", T["cyan_text"], [sel_bg]))
+    colors, report = {}, []
+    for role, game, bgs in roles:
+        fin, steps, ratio = _lift(game, bgs)
+        colors[role] = fin
+        report.append((role, game, fin, steps, ratio, steps is not None))
+    colors["_highlight"] = hexs(sel_bg)
+    return colors, report
+
+
+def me1_kvantum(t, out_dir, base):
+    """One ME1 Kvantum theme (see the block comment above). Name: MassEffectCitadel-ME1[-KvFlat]."""
+    name = "MassEffect" + t["name"] + "-ME1" + ("" if base["name"] == "KvSimplicityDark" else "-" + base["name"])
+    tt = me1_t(t)
+    map_hex, stats = make_mapper(tt)
+    svg = open(base["path"] + base["name"] + ".svg", encoding="utf-8").read()
+    svg = re.sub(r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b", lambda m: map_hex(m.group(0)), svg)
+    root = etree.fromstring(svg.encode("utf-8"))
+    q = lambda tag: f"{{{SVG_NS}}}{tag}"
+    href = f"{{{XLINK}}}href"
+
+    def dangling(r):
+        ids = {e.get("id") for e in r.iter() if e.get("id")}
+        refs = set()
+        for e in r.iter():
+            if e.get(href, "").startswith("#"):
+                refs.add(e.get(href)[1:])
+            refs.update(re.findall(r"url\(#([^)]+)\)", e.get("style", "") + " " + e.get("fill", "")))
+        return refs - ids
+
+    before = dangling(root)
+    removed = 0
+    for e in list(root.iter()):
+        eid = e.get("id") or ""
+        if ME1_STRIP.match(eid) and eid not in ("button-separator-normal",) and e.getparent() is not None:
+            e.getparent().remove(e)
+            removed += 1
+    defs = root.find(q("defs"))
+    if defs is None:
+        defs = etree.SubElement(root, q("defs"))
+        root.insert(0, defs)
+    y_start = int(float(root.get("height", "800"))) + 100
+    specs = me1_specs()
+    holder = etree.Element(q("g"))
+    i, n_states = 0, 0
+    for fam, states in specs.items():
+        for state, sp in states.items():
+            frag = me1_frame(fam, state, sp, 20 + (i % 6) * 190, y_start + 60 + (i // 6) * 100)
+            xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(frag)}</svg>'
+            for child in etree.fromstring(xml.encode()):
+                (defs if child.tag == q("linearGradient") else holder).append(child)
+            i += 1
+            n_states += 1
+    y_sing = y_start + 60 + ((i - 1) // 6 + 1) * 100 + 40
+    sdefs, sels = me1_singles(20, y_sing)
+    xml = f'<svg xmlns="{SVG_NS}" xmlns:xlink="{XLINK}">{"".join(sdefs)}{"".join(sels)}</svg>'
+    for child in etree.fromstring(xml.encode()):
+        (defs if child.tag == q("linearGradient") else holder).append(child)
+    # joined tabs would merge the slanted tabs into one bar; they stay separate, so no marker is needed.
+    for child in list(holder):
+        root.append(child)
+    root.set("height", str(y_sing + 40 * 16 + 100))
+    left_over = dangling(root) - before
+    if left_over:
+        raise SystemExit(f"me1_kvantum: {len(left_over)} new dangling refs {sorted(left_over)[:5]}")
+    svg_out = etree.tostring(root, xml_declaration=True, encoding="utf-8").decode("utf-8")
+    stats["ME1 elements"] = f"{removed} base ids replaced by {n_states} frame states + singles"
+
+    # ---- kvconfig
+    colors, _report = me1_text_colors()
+    T = ME1_TOK
+    G = me1_ground()
+    mid = hexs(mix(G[0], G[1], .5))
+    general = {
+        "window.color": mid, "base.color": T["view"], "alt.base.color": T["view_alt"], "button.color": "#174868",
+        "light.color": "#3199C6", "mid.light.color": "#226E8F", "dark.color": "#040D14",
+        "mid.color": hexs(mix(G[0], G[1], .8)), "highlight.color": colors["_highlight"],
+        "inactive.highlight.color": "#36598D", "text.color": T["ink"], "window.text.color": T["ink"],
+        "button.text.color": T["white"], "disabled.text.color": T["disabled"], "tooltip.text.color": colors["tooltip text"],
+        "tooltip.base.color": "#020D44", "highlight.text.color": colors["highlight text"],
+        "link.color": colors["link"], "link.visited.color": colors["visited link"],
+    }
+    cfg = open(base["path"] + base["name"] + ".kvconfig", encoding="utf-8").read()
+    body = "[GeneralColors]\n" + "\n".join(f"{k}={v}" for k, v in general.items()) + "\n"
+    cfg = re.sub(r"\[GeneralColors\]\n(?:[^\[\n][^\n]*\n)*", lambda m: body, cfg, count=1)
+    cfg = re.sub(r"(text\.[a-z]+\.color)=(?:white|black)\b", lambda m: f"{m.group(1)}={T['ink']}", cfg)
+    cfg = re.sub(r"#[0-9a-fA-F]{6}\b", lambda m: m.group(0) if m.group(0) in general.values() else map_hex(m.group(0)), cfg)
+    cfg = cfg.replace("author=Tsu Jan", f"author=Tsu Jan ({base['name']}), ME1 game values")
+    cfg = cfg.replace(base["comment"], f"comment={t['title']}: original Mass Effect 1 UI values on {base['name']}")
+
+    def setk(section, keys):
+        nonlocal cfg
+        if not re.search(rf"^\[{re.escape(section)}\]\n", cfg, re.M):
+            cfg += f"\n[{section}]\ninherits=PanelButtonCommand\n"
+        cfg = set_keys(cfg, section, keys)
+
+    def drop(section, key):
+        nonlocal cfg
+        m = re.search(rf"^\[{re.escape(section)}\]\n((?:[^\[\n][^\n]*\n)*)", cfg, re.M)
+        if m:
+            nb = re.sub(rf"^{re.escape(key)}=.*\n", "", m.group(1), flags=re.M)
+            cfg = cfg[:m.start(1)] + nb + cfg[m.end(1):]
+
+    def frame(section, c, **kw):
+        setk(section, {f"frame.{s}": c for s in ("top", "bottom", "left", "right")} | kw)
+
+    if re.search(r"^\[Window\]\n", cfg, re.M):
+        setk("Window", {"interior": "true", "interior.element": "window"})
+    else:
+        cfg = re.sub(r"^interior\.[xy]\.patternsize=.*\n", "", cfg, flags=re.M)
+    setk("%General", {"popup_blurring": "false", "menu_blur_radius": "0", "tooltip_blur_radius": "0",
+                      "menu_shadow_depth": "0", "tooltip_shadow_depth": "0", "joined_inactive_tabs": "false",
+                      "attach_active_tab": "false", "embedded_tabs": "false", "combo_menu": "true",
+                      "scroll_arrows": "true", "scroll_width": "14", "transient_scrollbar": "false",
+                      "slider_width": "12", "slider_handle_width": "14", "slider_handle_length": "16",
+                      "progressbar_thickness": "14", "textless_progressbar": "true", "check_size": "16"})
+    setk("Hacks", {"blur_translucent": "true"})
+    # text colours: roles come from me1_text_colors()
+    frame("PanelButtonCommand", 4, **{"frame.element": "button", "interior.element": "button", "frame.expansion": 0,
+          "text.margin.left": 6, "text.margin.right": 6, "text.normal.color": T["white"],
+          "text.focus.color": colors["button hover text"], "text.press.color": colors["button pressed text"],
+          "text.toggle.color": colors["button toggled text"]})
+    frame("PanelButtonTool", 4, **{"frame.element": "tbutton", "interior.element": "tbutton",
+          "text.normal.color": colors["tool button text"], "text.press.color": colors["tool button text"],
+          "text.toggle.color": colors["tool button text"], "text.focus.color": colors["tool button text"]})
+    frame("IndicatorSpinBox", 4)
+    frame("LineEdit", 4, **{"frame.element": "lineedit", "interior.element": "lineedit", "frame.expansion": 0,
+          "text.margin.left": 4, "text.margin.right": 4, "text.normal.color": colors["field text"],
+          "text.focus.color": colors["field text"], "text.press.color": colors["field text"],
+          "text.toggle.color": colors["field text"]})
+    frame("GenericFrame", 5, **{"frame.element": "common", "interior.element": "common"})
+    frame("GroupBox", 6, **{"frame.element": "group", "interior.element": "group", "interior": "true",
+          "text.normal.color": colors["group text"], "text.focus.color": colors["group text"],
+          "text.press.color": colors["group text"]})
+    frame("TabFrame", 4, **{"frame.element": "tframe"})
+    frame("Tab", 8, **{"frame.element": "ctab", "interior.element": "ctab", "frame.expansion": 0,
+          "text.margin.top": 0, "text.margin.bottom": 0, "text.margin.left": 2, "text.margin.right": 2,
+          "text.normal.color": colors["tab text"], "text.focus.color": colors["tab hover text"],
+          "text.press.color": colors["tab selected text"], "text.toggle.color": colors["tab selected text"]})
+    frame("Slider", 3, **{"frame.element": "slider", "interior.element": "slider"})
+    setk("SliderCursor", {"interior.element": "slidercursor"})
+    frame("Progressbar", 3, **{"frame.element": "progress", "interior.element": "progress",
+          "text.normal.color": colors["ink text"], "text.focus.color": colors["ink text"],
+          "text.press.color": colors["ink text"], "text.toggle.color": colors["ink text"]})
+    setk("ProgressbarContents", {"frame": "false", "interior": "true", "interior.element": "progress-pattern"})
+    for sec in ("Progressbar", "ProgressbarContents"):
+        drop(sec, "frame.expandedElement")
+    frame("ItemView", 3, **{"frame.element": "itemview", "interior.element": "itemview", "frame.expansion": 0,
+          "text.normal.color": colors["ink text"], "text.focus.color": colors["list hover text"],
+          "text.press.color": colors["list selected text"], "text.toggle.color": colors["list selected text"]})
+    setk("Scrollbar", {"indicator.element": "sarrow", "indicator.size": 11, "frame": "false", "interior": "false"})
+    frame("ScrollbarSlider", 2, **{"frame.element": "sthumb", "interior.element": "sthumb", "interior": "true",
+          "frame.expansion": 0, "indicator.size": 0})
+    frame("ScrollbarGroove", 6, **{"frame": "true", "interior": "true", "frame.element": "sgroove",
+          "interior.element": "sgroove"})
+    if re.search(r"^\[ScrollbarTransientSlider\]\n", cfg, re.M):
+        frame("ScrollbarTransientSlider", 2, **{"frame.element": "sthumb", "interior.element": "sthumb",
+              "interior": "true", "frame.expansion": 0})
+    frame("MenuItem", 5, **{"frame.element": "menuitem", "interior.element": "menuitem", "frame.expansion": 0,
+          "text.margin.top": 0, "text.margin.bottom": 0, "text.normal.color": colors["menu text"],
+          "text.focus.color": colors["menu item hover text"], "text.press.color": colors["menu item hover text"],
+          "text.toggle.color": colors["menu item hover text"]})
+    frame("MenuBarItem", 5, **{"frame.element": "menuitem", "interior.element": "menuitem", "interior": "true",
+          "frame.expansion": 0, "text.margin.top": 0, "text.normal.color": colors["menu text"],
+          "text.focus.color": colors["menu item hover text"], "text.press.color": colors["menu item hover text"]})
+    frame("Menu", 14, **{"frame.element": "menu", "interior.element": "menu", "text.normal.color": colors["menu text"]})
+    frame("ToolTip", 6, **{"frame.element": "tooltip", "interior.element": "tooltip", "interior": "true"})
+    frame("HeaderSection", 4, **{"frame.element": "header", "interior.element": "header",
+          "text.normal.color": colors["ink text"], "text.focus.color": colors["ink text"],
+          "text.press.color": colors["ink text"], "text.toggle.color": colors["ink text"]})
+    setk("TitleBar", {"interior.element": "header"})
+    for sec in ("CheckBox", "RadioButton", "Dock", "DockTitle", "ToolboxTab", "MenuBar", "Toolbar"):
+        if re.search(rf"^\[{sec}\]\n", cfg, re.M):
+            setk(sec, {"text.normal.color": colors["ink text"]})
+    d = os.path.join(out_dir, "Kvantum", name)
+    os.makedirs(d, exist_ok=True)
+    open(os.path.join(d, name + ".svg"), "w", encoding="utf-8").write(svg_out)
+    open(os.path.join(d, name + ".kvconfig"), "w", encoding="utf-8").write(cfg)
+    return name, stats
+
+
 def main():
     out = sys.argv[1]
     install = "--install" in sys.argv
@@ -1084,6 +1748,22 @@ def main():
                 dst = f"{home}/.config/Kvantum/{name}"
                 shutil.copytree(os.path.join(out, "Kvantum", name), dst, dirs_exist_ok=True)
                 print(f"   installed -> ~/.local/share/color-schemes and ~/.config/Kvantum/{name} (nothing activated)")
+    # ME1 game-accurate variants (Citadel only): MassEffectCitadel-ME1 and MassEffectCitadel-ME1-KvFlat
+    t = THEMES["me1"]
+    _, report = me1_text_colors()
+    for base in BASES:
+        name, stats = me1_kvantum(t, out, base)
+        print(f"{t['title']} ({base['name']}): ME1 game-values Kvantum '{name}'; {stats}")
+        if install:
+            home = os.path.expanduser("~")
+            dst = f"{home}/.config/Kvantum/{name}"
+            shutil.copytree(os.path.join(out, "Kvantum", name), dst, dirs_exist_ok=True)
+            print(f"   installed -> ~/.config/Kvantum/{name} (nothing activated)")
+    print("ME1 text colours (4.5:1 against the composited game backgrounds; BUMP = lightened from the game value):")
+    for role, game, fin, steps, ratio, ok in report:
+        tag = "ok  " if steps == 0 else ("BUMP" if ok else "FAIL")
+        extra = "" if ok else "  (even white cannot reach 4.5:1 here; kept white)"
+        print(f"   {tag} {ratio:5.2f}:1  {role}: {game}" + ("" if steps == 0 else f" -> {fin}") + extra)
     sys.exit(1 if failed else 0)
 
 

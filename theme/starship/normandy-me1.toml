@@ -1,0 +1,221 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+# normandy-me1: Mass Effect 1 look for this prompt (NOT applied; to try it for one shell:
+#   STARSHIP_CONFIG=~/Projects/normandy-shell/theme/starship/normandy-me1.toml exec zsh
+# ). Same modules and order as ~/.config/starship.toml (copied 2026-11-20); only colours and separators change:
+# - colours from ME1's own UI (extracted from the game, see scratch/me-ui-extract/survey/survey.md):
+#   #3199C6 control rim, #237193 / #184A6B DefaultBTN body, #0C2434 list body, #CCFFFF body text,
+#   #99FFFF selected text, #99CCCC labels, #FF9142 hover/attention orange, #50E280 "activated" green,
+#   #FE4E4E danger, #020D44 tutorial-band navy;
+# - separators are 45-degree cuts (U+E0BC), because ME1 never rounds a corner, it cuts it.
+
+# Left side (os, dir, git) ported 1:1 from p10k's POWERLEVEL9K_LEFT_PROMPT_ELEMENTS
+# (os_icon, dir, vcs). status/cmd_duration moved to right_format (right-aligned,
+# same line) per explicit request. Remaining right-side segments (jobs, direnv,
+# the env-manager cluster, kubecontext, terraform, aws, azure, gcloud, nix_shell,
+# context) still flow left after git, same order as POWERLEVEL9K_RIGHT_PROMPT_ELEMENTS.
+# p10k also lists nordvpn, ranger, yazi, nnn, lf, xplr, vim_shell,
+# midnight_commander, chezmoi_shell, vi_mode, todo, timewarrior, taskwarrior and
+# per_directory_history -- none of these have a Starship module, so they're left
+# out rather than faked. $time had no p10k counterpart (commented out in
+# ~/.p10k.zsh), so it's dropped from the rendered format too; the [time] config
+# block is left intact below to make re-enabling it a one-line change.
+format = """
+[░▒▓](#3199C6)\
+$os\
+$shell\
+[](bg:#237193 fg:#3199C6)\
+$directory\
+[](fg:#99FFFF bg:#184A6B)\
+$git_branch\
+$git_status\
+[](fg:#184A6B bg:#0C2434)\
+$status\
+$cmd_duration\
+$jobs\
+$direnv\
+$nodejs\
+$bun\
+$rust\
+$golang\
+$php\
+$kubernetes\
+$terraform\
+$aws\
+$azure\
+$gcloud\
+$nix_shell\
+$username\
+$hostname\
+[ ](fg:#0C2434)\
+\n$character"""
+
+
+[directory]
+style = "fg:#CCFFFF bg:#237193"
+format = "[  $path ]($style)"
+truncation_length = 0
+truncation_symbol = "…/"
+truncate_to_repo = false
+
+[directory.substitutions]
+"Documents" = "󰈙 "
+"Downloads" = " "
+"Music" = " "
+"Pictures" = " "
+
+[git_branch]
+symbol = ""
+style = "bg:#184A6B"
+format = '[[ $symbol $branch ](fg:#99FFFF bg:#184A6B)]($style)'
+
+[git_status]
+style = "bg:#184A6B"
+format = '[[($all_status$ahead_behind )](fg:#FF9142 bg:#184A6B)]($style)'
+conflicted = '=$count'
+ahead = '⇡$count'
+behind = '⇣$count'
+diverged = '⇕$count'
+untracked = '?$count'
+stashed = '\$$count'
+modified = '!$count'
+staged = '+$count'
+renamed = '»$count'
+deleted = '✘$count'
+
+# p10k: POWERLEVEL9K_STATUS_OK=true -- always show, checkmark on success.
+[status]
+style = "bg:#0C2434"
+format = '[[ $symbol ](fg:#99CCCC bg:#0C2434)]($style)'
+success_symbol = "[✔](fg:#50E280 bg:#0C2434)"
+symbol = "[✘](fg:#FF9142 bg:#0C2434)"
+disabled = false
+
+# min_time=0 so duration always shows, not just for commands over Starship's
+# 2s default threshold.
+[cmd_duration]
+style = "bg:#0C2434"
+format = '[[ $duration ](fg:#99CCCC bg:#0C2434)]($style)'
+min_time = 0
+show_milliseconds = false
+
+[jobs]
+style = "bg:#0C2434"
+format = '[[ $symbol$number ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[direnv]
+style = "bg:#0C2434"
+format = '[[ $symbol$loaded/$allowed ](fg:#99CCCC bg:#0C2434)]($style)'
+disabled = false
+
+[nodejs]
+symbol = ""
+style = "bg:#0C2434"
+format = '[[ $symbol ($version) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[bun]
+symbol = ""
+style = "bg:#0C2434"
+format = '[[ $symbol ($version) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[rust]
+symbol = ""
+style = "bg:#0C2434"
+format = '[[ $symbol ($version) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[golang]
+symbol = ""
+style = "bg:#0C2434"
+format = '[[ $symbol ($version) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[php]
+symbol = ""
+style = "bg:#0C2434"
+format = '[[ $symbol ($version) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[kubernetes]
+style = "bg:#0C2434"
+format = '[[ $symbol$context ](fg:#99CCCC bg:#0C2434)]($style)'
+disabled = false
+
+[terraform]
+style = "bg:#0C2434"
+format = '[[ $symbol$workspace ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[aws]
+style = "bg:#0C2434"
+format = '[[ $symbol($profile) ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[azure]
+style = "bg:#0C2434"
+format = '[[ $symbol($subscription) ](fg:#99CCCC bg:#0C2434)]($style)'
+disabled = false
+
+[gcloud]
+style = "bg:#0C2434"
+format = '[[ $symbol$account ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[nix_shell]
+style = "bg:#0C2434"
+format = '[[ $symbol$state ](fg:#99CCCC bg:#0C2434)]($style)'
+
+# p10k context: user@hostname, only shown for root or over SSH.
+[username]
+style_user = "fg:#99CCCC bg:#0C2434"
+style_root = "fg:#FE4E4E bg:#0C2434"
+format = '[[ $user](fg:#99CCCC bg:#0C2434)]($style)'
+disabled = false
+
+[hostname]
+ssh_only = true
+style = "fg:#99CCCC bg:#0C2434"
+format = '[[@$hostname ](fg:#99CCCC bg:#0C2434)]($style)'
+disabled = false
+
+[shell]
+style = "bg:#3199C6 fg:#020D44"
+format = "[$indicator]($style)"
+bash_indicator = "b"
+zsh_indicator = "z"
+fish_indicator = "f"
+disabled = false
+
+[time]
+disabled = false
+time_format = "%R" # Hour:Minute Format
+style = "bg:#0C2434"
+format = '[[  $time ](fg:#99CCCC bg:#0C2434)]($style)'
+
+[os]
+style = "bg:#3199C6 fg:#020D44"
+format = "[ $symbol ]($style)"
+disabled = false
+
+[os.symbols]
+Windows = "󰍲"
+Ubuntu = "󰕈"
+SUSE = ""
+Raspbian = "󰐿"
+Mint = "󰣭"
+Macos = "󰀵"
+Manjaro = ""
+Linux = "󰌽"
+Gentoo = "󰣨"
+Fedora = "󰣛"
+Alpine = ""
+Amazon = ""
+Android = ""
+AOSC = ""
+Arch = ""
+Artix = ""
+EndeavourOS = ""
+CentOS = ""
+Debian = "󰣚"
+Redhat = "󱄛"
+RedHatEnterprise = "󱄛"
+Pop = ""
+CachyOS = ""
+
+[character]
+success_symbol = "[❯](bold #3199C6)"
+error_symbol = "[❯](bold #FF9142)"
