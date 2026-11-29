@@ -26,5 +26,5 @@ normandy-common = { path = "common" }
 # One Cargo workspace (one shared target/ build folder) for the separate programs and the library they share:
 # the HUD (this package), the panel (panel/), the tab indicator (tab-indicator/), and common/.
 [workspace]
-members = [".", "common", "panel", "tab-indicator", "host", "control"]
+members = [".", "common", "panel", "tab-indicator", "host", "control", "launcher", "desktop", "notify"]
 resolver = "2"
