@@ -6,8 +6,10 @@
 //! and calls the `on_refused` callback.
 
 pub mod hypr;
+pub mod switcher;
+mod glow;
 
-use gtk::cairo::{Context, FontSlant, FontWeight};
+use gtk::cairo::{Context, FontSlant, FontWeight, Operator};
 use gtk::gdk;
 use gtk::gio;
 use gtk::gio::prelude::*;
@@ -15,7 +17,11 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, DrawingArea};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use normandy_common::anim;
+use normandy_common::tasks::view::{shared_source, TaskView};
+use normandy_common::theme;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,6 +41,14 @@ const KWIN_SCRIPT_PLUGIN_NAME: &str = "io.github.terminus_star.NormandyTabbar";
 pub const SERVICE: &str = "io.github.terminus_star.NormandyTabbarService";
 const DBUS_PATH: &str = "/io/github/terminus_star/NormandyTabbar";
 const DBUS_IFACE: &str = "io.github.terminus_star.NormandyTabbar";
+/// The interface contract, kept as a file (dbus/): what is registered is exactly what is documented.
+const DBUS_XML: &str = include_str!("../dbus/io.github.terminus_star.NormandyTabbar.xml");
+
+// The Alt watcher that normandy-menu (menu/) owns on its existing bus name. It is optional: without it Alt-hold does
+// nothing, while the task switcher's SetSwitching still works.
+const KEYS_SERVICE: &str = "io.github.terminus_star.NormandyMenu";
+const KEYS_PATH: &str = "/io/github/terminus_star/NormandyKeys";
+const KEYS_IFACE: &str = "io.github.terminus_star.NormandyKeys";
 
 // Same ASCII Unit/Record Separator scheme as watch.js — see that file's own comment for
 // why this beats both JSON-with-escaping and a naive comma/newline split.
@@ -54,6 +68,18 @@ const COLOR_DOWNLOAD: Rgb = Rgb(255, 156, 91);
 const COLOR_DARK: Rgb = Rgb(5, 27, 52);
 const COLOR_FONT: Rgb = Rgb(204, 255, 255);
 
+/// The bar's background opacity, unchanged from the flat bar: the active background only changes the colours, never
+/// how much of the desktop shows through.
+const BAR_ALPHA: f64 = 0.85;
+
+/// The shared palette's tutorial-band colours, read from theme.conf through `common::theme` like `accent` was.
+#[derive(Clone, Copy)]
+struct ActiveColors {
+    band: Rgb,
+    glow: Rgb,
+    line: Rgb,
+}
+
 // As small as the text allows: Slider's full-line ink (caps + descenders) is 11px at
 // 11pt, so a 16px bar leaves ~2px above and below the text inside a 1px-inset tab.
 const TAB_HEIGHT: i32 = 16;
@@ -70,6 +96,9 @@ const CLOCK_PAD: f64 = 8.0;
 // it would otherwise stay hidden). Shown WITHOUT its exclusive zone, so nothing gets
 // resized underneath it.
 const FLASH_MS: u64 = 500;
+
+/// The active background's fade tick: ~60 fps, like KWin's own animations.
+const ACTIVE_TICK_MS: u64 = 16;
 
 #[derive(Clone)]
 struct WindowRecord {
@@ -175,9 +204,32 @@ struct MonitorBar {
     alive: Rc<Cell<bool>>,
     /// The pending clock-redraw timer (see schedule_clock_redraw), removed with the bar.
     clock: Rc<RefCell<Option<glib::SourceId>>>,
+    /// The window a task switcher would pick now (SetPending), drawn in the active tab's style instead of the active
+    /// tab; "" = none. Only ever set to a window on this bar.
+    pending: Rc<RefCell<String>>,
+    /// The active background's fade state (glow.rs): on while Alt is held here or a switcher is open on this output.
+    active: Rc<RefCell<glow::ActiveBackground>>,
+    /// What the last update asked the background to be, kept separately from `active.on`: the safety timeout can
+    /// clear `active` without a new source event re-enabling it on the next window push.
+    active_desired: Cell<bool>,
+    /// A task switcher is open on this output (SetSwitching), one of the two sources of the active background.
+    switching_open: Cell<bool>,
+    /// The last pushed fullscreen state of this output, so a one-window flash from SetSwitching can respect it.
+    has_fullscreen: Cell<bool>,
+    /// `active_timeout_ms` from tabbar.conf: the safety clear for both sources.
+    active_timeout_ms: u64,
+    /// The ticker that fades the background and watches its timeout; None while it is off and fully faded out.
+    active_timer: Rc<RefCell<Option<glib::SourceId>>>,
 }
 
-fn build_bar(app: &Application, monitor: Option<&gdk::Monitor>, connector: String, clock_slot: f64) -> MonitorBar {
+fn build_bar(
+    app: &Application,
+    monitor: Option<&gdk::Monitor>,
+    connector: String,
+    clock_slot: f64,
+    active_colors: ActiveColors,
+    active_timeout_ms: u64,
+) -> MonitorBar {
     let window = ApplicationWindow::builder()
         .application(app)
         .title("Normandy Tabbar")
@@ -223,9 +275,22 @@ fn build_bar(app: &Application, monitor: Option<&gdk::Monitor>, connector: Strin
 
     let windows: Rc<RefCell<Vec<WindowRecord>>> = Rc::new(RefCell::new(Vec::new()));
 
+    let pending: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let active = Rc::new(RefCell::new(glow::ActiveBackground::new()));
     let draw_windows = Rc::clone(&windows);
+    let draw_pending = Rc::clone(&pending);
+    let draw_active = Rc::clone(&active);
     area.set_draw_func(move |_area, cr, width, height| {
-        draw_tab_bar(cr, width, height, clock_slot, &draw_windows.borrow());
+        draw_tab_bar(
+            cr,
+            width,
+            height,
+            clock_slot,
+            &draw_windows.borrow(),
+            &draw_pending.borrow(),
+            draw_active.borrow().level(),
+            active_colors,
+        );
     });
 
     // Pointer input reaches a layer-shell surface regardless of KeyboardMode (that only
@@ -272,6 +337,13 @@ fn build_bar(app: &Application, monitor: Option<&gdk::Monitor>, connector: Strin
         monitor: monitor.cloned(),
         alive,
         clock,
+        pending,
+        active,
+        active_desired: Cell::new(false),
+        switching_open: Cell::new(false),
+        has_fullscreen: Cell::new(false),
+        active_timeout_ms,
+        active_timer: Rc::new(RefCell::new(None)),
     }
 }
 
@@ -317,6 +389,27 @@ struct Shell {
     hypr_stop: Arc<AtomicBool>,
     /// Whether this module loaded the KWin script (so teardown unloads it).
     kwin_loaded: Cell<bool>,
+    /// Watches kdeglobals so KDE's animation speed (normandy_common::anim) follows System Settings while the bar runs.
+    anim_monitors: RefCell<Vec<gio::FileMonitor>>,
+    /// The task-switcher settings of tabbar.conf (read at start; see switcher.rs).
+    switcher: switcher::SwitcherConfig,
+    /// The shared palette's tutorial-band colours, the active background (theme.conf; the panel reads the same palette).
+    active_colors: ActiveColors,
+    /// `active_timeout_ms` from tabbar.conf, handed to every bar.
+    active_timeout_ms: u64,
+    /// `active_on_alt` from tabbar.conf: whether Alt alone may turn the background on.
+    active_on_alt: bool,
+    /// Alt is currently held down (the normandy-menu watcher; false without it).
+    alt_held: Cell<bool>,
+    /// The ModifierChanged subscription on the session bus, dropped by teardown.
+    keys_subscription: RefCell<Option<gio::SignalSubscription>>,
+    /// One task-service view per output whose switcher order follows a Plasma panel (connector, view). Dropping a
+    /// view closes it in the task service.
+    panel_views: RefCell<Vec<(String, TaskView)>>,
+    /// The last order sent with OrderChanged, per output (so it is only sent when it changes).
+    orders_sent: RefCell<HashMap<String, Vec<String>>>,
+    /// The output of the active window in the last push: what GetOrder("") answers for.
+    active_output: RefCell<String>,
 }
 
 /// The tab bar module. `start` it once; `stop` removes everything and gives the service name back.
@@ -392,6 +485,15 @@ impl TabBarModule {
         if self.running.borrow().is_some() || self.stopped.get() {
             return;
         }
+        let switcher_config = switcher::load_config();
+        let palette = theme::load("normandy-tabbar");
+        let active_colors = ActiveColors {
+            band: Rgb(palette.tip_band.0, palette.tip_band.1, palette.tip_band.2),
+            glow: Rgb(palette.tip_glow.0, palette.tip_glow.1, palette.tip_glow.2),
+            line: Rgb(palette.tip_line.0, palette.tip_line.1, palette.tip_line.2),
+        };
+        let active_timeout_ms = switcher_config.active_timeout_ms;
+        let active_on_alt = switcher_config.active_on_alt;
         let shell = Rc::new(Shell {
             app: self.app.clone(),
             clock_slot: measure_clock_slot(),
@@ -408,11 +510,23 @@ impl TabBarModule {
             hypr_poll: RefCell::new(None),
             hypr_stop: Arc::new(AtomicBool::new(false)),
             kwin_loaded: Cell::new(false),
+            anim_monitors: RefCell::new(anim::watch()),
+            switcher: switcher_config,
+            active_colors,
+            active_timeout_ms,
+            active_on_alt,
+            alt_held: Cell::new(false),
+            keys_subscription: RefCell::new(None),
+            panel_views: RefCell::new(Vec::new()),
+            orders_sent: RefCell::new(HashMap::new()),
+            active_output: RefCell::new(String::new()),
         });
         // Stored first, so a failure further down is still cleaned up by teardown.
         *self.running.borrow_mut() = Some(Rc::clone(&shell));
 
         register_dbus_object(&shell);
+        // Optional: without normandy-menu Alt-hold does nothing, but SetSwitching still works.
+        start_modifier_watch(&shell);
         sync_monitors(&shell);
 
         // GDK's monitor list is a live ListModel: it fires items-changed whenever an output is
@@ -453,7 +567,11 @@ impl TabBarModule {
         if let (Some(id), Some(connection)) = (shell.dbus_object.borrow_mut().take(), shell.bus.borrow().as_ref()) {
             let _ = connection.unregister_object(id);
         }
+        // Dropping the SignalSubscription unsubscribes.
+        shell.keys_subscription.borrow_mut().take();
         *shell.bus.borrow_mut() = None;
+        shell.anim_monitors.borrow_mut().clear(); // stops following the animation speed
+        shell.panel_views.borrow_mut().clear(); // closes the task-service views
         let bars: Vec<MonitorBar> = shell.bars.borrow_mut().drain(..).collect();
         for bar in bars {
             remove_bar(bar);
@@ -548,7 +666,7 @@ fn sync_monitors(shell: &Rc<Shell>) {
         if bars.iter().any(|b| b.connector == *connector) {
             continue;
         }
-        let bar = build_bar(&shell.app, Some(monitor), connector.clone(), shell.clock_slot);
+        let bar = build_bar(&shell.app, Some(monitor), connector.clone(), shell.clock_slot, shell.active_colors, shell.active_timeout_ms);
         show_last_push(shell, &bar);
         bars.push(bar);
     }
@@ -558,24 +676,308 @@ fn sync_monitors(shell: &Rc<Shell>) {
         // session (both outputs did), but rather than building nothing at all, fall back
         // to one bar on whichever output the compositor picks, matching every window
         // regardless of its own output field (see windows_for).
-        let bar = build_bar(&shell.app, None, String::new(), shell.clock_slot);
+        let bar = build_bar(&shell.app, None, String::new(), shell.clock_slot, shell.active_colors, shell.active_timeout_ms);
         show_last_push(shell, &bar);
         bars.push(bar);
     }
+    // The set of outputs may have changed, and with it which outputs follow a panel's order (docked or not).
+    drop(bars);
+    refresh_panel_views(shell);
+}
+
+/// The connectors of the current bars (the outputs the tab bar knows; the no-monitor-info fallback bar has none).
+fn bar_connectors(shell: &Shell) -> Vec<String> {
+    shell.bars.borrow().iter().map(|b| b.connector.clone()).filter(|c| !c.is_empty()).collect()
+}
+
+/// Opens, updates or closes the task-service views so that exactly the outputs whose switcher order follows a Plasma
+/// panel (switcher.rs, `order_source`) have one, with that panel's options. Without such a panel in the appletsrc, or
+/// without a task service, those outputs follow the tab bar instead. Not on Hyprland (no Plasma panels).
+fn refresh_panel_views(shell: &Rc<Shell>) {
+    if !shell.active.get() || shell.hypr.is_some() {
+        return;
+    }
+    let outputs = bar_connectors(shell);
+    let wanted: Vec<String> = outputs
+        .iter()
+        .filter(|o| switcher::order_source(shell.switcher.order, o, &outputs) == switcher::OrderSource::Panel)
+        .cloned()
+        .collect();
+    let panel = if wanted.is_empty() {
+        None
+    } else {
+        let path = glib::user_config_dir().join("plasma-org.kde.plasma.desktop-appletsrc");
+        let found = switcher::panel_tasks(&std::fs::read_to_string(path).unwrap_or_default(), shell.switcher.panel_screen, shell.switcher.panel_edge);
+        if found.is_none() {
+            eprintln!(
+                "normandy-tabbar: no Plasma panel with a task manager on screen {} ({:?}); the switcher follows the tab bar on {wanted:?}",
+                shell.switcher.panel_screen, shell.switcher.panel_edge
+            );
+        }
+        found
+    };
+    {
+        let mut views = shell.panel_views.borrow_mut();
+        views.retain(|(o, _)| panel.is_some() && wanted.contains(o));
+        if let Some(panel) = &panel {
+            for output in &wanted {
+                let options = switcher::panel_view_options(panel, output);
+                if let Some((_, view)) = views.iter().find(|(o, _)| o == output) {
+                    view.set_options(options);
+                    continue;
+                }
+                let Some(source) = shared_source() else { break };
+                let weak = Rc::downgrade(shell);
+                let on_change: Rc<dyn Fn()> = Rc::new(move || {
+                    if let Some(shell) = weak.upgrade() {
+                        emit_orders(&shell);
+                    }
+                });
+                views.push((output.clone(), TaskView::open(source, "tabbar-switcher", options, on_change)));
+            }
+        }
+    }
+    emit_orders(shell);
+}
+
+/// GetOrder: the switcher order of `output` ("" = the active window's output), as window ids, leftmost first.
+fn order_for(shell: &Shell, output: &str) -> Vec<String> {
+    let output = if output.is_empty() { shell.active_output.borrow().clone() } else { output.to_string() };
+    if let Some((_, view)) = shell.panel_views.borrow().iter().find(|(o, _)| *o == output) {
+        return switcher::panel_order(&view.tasks(), &view.options());
+    }
+    let last = shell.last_push.borrow();
+    let Some(last) = last.as_ref() else { return Vec::new() };
+    let pairs: Vec<(&str, &str)> = last.windows.iter().map(|w| (w.id.as_str(), w.output.as_str())).collect();
+    switcher::bar_order(&pairs, &output)
+}
+
+/// Sends OrderChanged(output, ids) for every output whose order differs from what was last sent, so a switcher can
+/// keep a copy and pick a tab without waiting for a reply when Alt+Tab is pressed.
+fn emit_orders(shell: &Shell) {
+    for output in bar_connectors(shell) {
+        let ids = order_for(shell, &output);
+        if shell.orders_sent.borrow().get(&output) == Some(&ids) {
+            continue;
+        }
+        if let Some(connection) = shell.bus.borrow().as_ref() {
+            if let Err(e) = connection.emit_signal(None, DBUS_PATH, DBUS_IFACE, "OrderChanged", Some(&(output.as_str(), ids.clone()).to_variant())) {
+                eprintln!("warning: could not emit OrderChanged: {e}");
+            }
+        }
+        shell.orders_sent.borrow_mut().insert(output, ids);
+    }
+}
+
+/// SetPending: gives the pending highlight to the bar that shows `id` (if its output follows the tab bar's order) and
+/// takes it from every other bar. "" clears it everywhere.
+fn set_pending(shell: &Shell, id: &str) {
+    let panel_outputs: Vec<String> = shell.panel_views.borrow().iter().map(|(o, _)| o.clone()).collect();
+    let wanted = switcher::normalize_id(id);
+    for bar in shell.bars.borrow().iter() {
+        let on_bar = !id.is_empty()
+            && !panel_outputs.contains(&bar.connector)
+            && bar.windows.borrow().iter().any(|w| switcher::normalize_id(&w.id) == wanted);
+        let new = if on_bar { id.to_string() } else { String::new() };
+        if *bar.pending.borrow() != new {
+            *bar.pending.borrow_mut() = new;
+            bar.area.queue_draw();
+        }
+    }
+}
+
+/// The rule for the active background: one of its two sources is on AND this bar shows 2+ windows. Alt is passed as
+/// `alt_target` only for the bar on the active window's output (see `bar_follows_alt`), so it is screen-independent.
+fn active_background_wanted(alt_target: bool, switching_open: bool, count: usize) -> bool {
+    count >= 2 && (switching_open || alt_target)
+}
+
+/// Whether this bar is the one Alt-hold applies to: the output with the active window (the same `active_output` the
+/// bar's active tab and GetOrder use), or the no-monitor-info fallback bar. 1 window: the rule in
+/// `active_background_wanted` still says no, so holding Alt does nothing there.
+fn bar_follows_alt(shell: &Shell, bar: &MonitorBar) -> bool {
+    shell.active_on_alt
+        && shell.alt_held.get()
+        && (bar.connector.is_empty() || bar.connector == *shell.active_output.borrow())
+}
+
+/// SetSwitching: the task switcher opened (on) or closed on `output`; the bar on that output follows (its active
+/// background, or a one-window flash). "" means the active window's output, like GetOrder. A bar that is hidden draws
+/// nothing anyway; its state still follows so a bar that appears while the switcher is open is right. The safety
+/// timeout (active_timeout_ms) clears a missed off call.
+fn set_switching(shell: &Rc<Shell>, output: &str, on: bool) {
+    let output = if output.is_empty() { shell.active_output.borrow().clone() } else { output.to_string() };
+    for bar in shell.bars.borrow().iter() {
+        // The no-monitor-info fallback bar (connector "") shows every output's windows, so it answers every output.
+        if !bar.connector.is_empty() && bar.connector != output {
+            continue;
+        }
+        bar.switching_open.set(on);
+        if !bar.has_fullscreen.get() {
+            if let Some(flash_for) = switching_flash(on, bar.windows.borrow().len(), anim::ms(FLASH_MS)) {
+                show_flash(bar, flash_for);
+            }
+        }
+        refresh_active_background(shell, bar);
+    }
+}
+
+/// Recomputes one bar's active background from the two sources and its window count. Only a change of the wanted
+/// state starts a fade, so a window push does not restart a held Alt's fade or its safety timeout.
+fn refresh_active_background(shell: &Rc<Shell>, bar: &MonitorBar) {
+    let wanted = active_background_wanted(
+        bar_follows_alt(shell, bar),
+        bar.switching_open.get(),
+        bar.windows.borrow().len(),
+    );
+    if bar.active_desired.replace(wanted) == wanted {
+        return;
+    }
+    bar.active.borrow_mut().set(wanted, now_ms(), anim::ms(glow::FADE_MS));
+    bar.area.queue_draw();
+    start_active_ticker(shell, bar);
+}
+
+fn refresh_all_active(shell: &Rc<Shell>) {
+    for bar in shell.bars.borrow().iter() {
+        refresh_active_background(shell, bar);
+    }
+}
+
+/// Alt pressed/released from normandy-menu (`ModifierChanged("alt", pressed)`): screen-independent, so only the bar
+/// on the active window's output may turn on; every bar is re-evaluated because the active output may have moved too.
+fn set_alt_held(shell: &Rc<Shell>, pressed: bool) {
+    if shell.alt_held.replace(pressed) == pressed {
+        return;
+    }
+    refresh_all_active(shell);
+}
+
+/// Monotonic milliseconds for the background's fade and timeout (glib's clock is microseconds).
+fn now_ms() -> u64 {
+    glib::monotonic_time().max(0) as u64 / 1000
+}
+
+/// The active background's ticker: advances the fade, clears an `on` background whose safety timeout ran out, and
+/// stops once there is nothing left to draw (off and fully faded out). One per bar, kept in `active_timer` so
+/// remove_bar can stop it. On expiry both sources are cleared (a switcher or Alt watcher died without its closing
+/// call), which is what makes the timeout a real safety clear rather than just a one-frame hide.
+fn start_active_ticker(shell: &Rc<Shell>, bar: &MonitorBar) {
+    if bar.active_timer.borrow().is_some() {
+        return;
+    }
+    let active = Rc::clone(&bar.active);
+    let area = bar.area.clone();
+    let slot = Rc::clone(&bar.active_timer);
+    let timeout_ms = bar.active_timeout_ms;
+    let weak = Rc::downgrade(shell);
+    let id = glib::timeout_add_local(std::time::Duration::from_millis(ACTIVE_TICK_MS), move || {
+        let now = now_ms();
+        let before = active.borrow().level();
+        let expired = {
+            let mut active = active.borrow_mut();
+            let expired = active.expired(now, timeout_ms);
+            if expired {
+                active.set(false, now, anim::ms(glow::FADE_MS));
+            }
+            active.tick(now);
+            expired
+        };
+        if expired {
+            if let Some(shell) = weak.upgrade() {
+                shell.alt_held.set(false);
+                for bar in shell.bars.borrow().iter() {
+                    bar.switching_open.set(false);
+                    bar.active_desired.set(false);
+                }
+            }
+        }
+        if (active.borrow().level() - before).abs() > f64::EPSILON {
+            area.queue_draw();
+        }
+        if active.borrow().wants_frames() {
+            glib::ControlFlow::Continue
+        } else {
+            slot.borrow_mut().take();
+            glib::ControlFlow::Break
+        }
+    });
+    *bar.active_timer.borrow_mut() = Some(id);
+}
+
+/// Subscribes to normandy-menu's Alt watcher and asks `GetPressed` once at start (D-Bus auto-start is left on, so an
+/// activation file for `io.github.terminus_star.NormandyMenu` starts the helper if it is not running). The helper is optional:
+/// when it is absent or fails, Alt-hold simply never turns the background on; the task switcher's SetSwitching still
+/// works. Only listens; nothing here sets or latches a key.
+fn start_modifier_watch(shell: &Rc<Shell>) {
+    let Some(connection) = shell.bus.borrow().clone() else { return };
+    match connection.call_sync(
+        Some(KEYS_SERVICE),
+        KEYS_PATH,
+        KEYS_IFACE,
+        "GetPressed",
+        None,
+        None,
+        gio::DBusCallFlags::NONE,
+        2000,
+        gio::Cancellable::NONE,
+    ) {
+        Ok(reply) => {
+            if let Some((pressed,)) = reply.get::<(Vec<String>,)>() {
+                set_alt_held(shell, alt_is_pressed(&pressed));
+            }
+        }
+        Err(e) => eprintln!(
+            "normandy-tabbar: no Alt watcher on {KEYS_SERVICE} ({e}); Alt-hold background is off, SetSwitching still works"
+        ),
+    }
+    let weak = Rc::downgrade(shell);
+    let subscription = connection.subscribe_to_signal(
+        Some(KEYS_SERVICE),
+        Some(KEYS_IFACE),
+        Some("ModifierChanged"),
+        Some(KEYS_PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((key, pressed)) = parse_modifier_changed(signal.parameters) else { return };
+            if key.eq_ignore_ascii_case("alt") {
+                if let Some(shell) = weak.upgrade() {
+                    set_alt_held(&shell, pressed);
+                }
+            }
+        },
+    );
+    *shell.keys_subscription.borrow_mut() = Some(subscription);
+}
+
+/// The arguments of `ModifierChanged(s key, b pressed)`: None when the call did not carry exactly those two.
+fn parse_modifier_changed(params: &glib::Variant) -> Option<(String, bool)> {
+    params.get::<(String, bool)>()
+}
+
+/// `GetPressed() -> as`: true when the list carries "alt" (the helper's fixed lower-case names).
+fn alt_is_pressed(pressed: &[String]) -> bool {
+    pressed.iter().any(|key| key.eq_ignore_ascii_case("alt"))
 }
 
 /// Gives every bar one new window list (from the KWin script or from Hyprland), remembers it
 /// for bars built later, and tells the session bus when "is any bar showing" changed. Shared
 /// by both sources so they behave identically.
 fn apply_push(
-    shell: &Shell,
+    shell: &Rc<Shell>,
     switched: bool,
     fullscreen_outputs: std::collections::HashSet<String>,
     windows: Vec<WindowRecord>,
 ) {
+    // The active output first: the Alt source picks its bar by it, and both update_bar and the refresh below use it.
+    if let Some(active) = windows.iter().find(|w| w.active) {
+        *shell.active_output.borrow_mut() = active.output.clone();
+    }
     for bar in shell.bars.borrow().iter() {
         update_bar(bar, switched, &fullscreen_outputs, &windows);
     }
+    refresh_all_active(shell);
     // WM_TAB_DEBUG=1: say what arrived and what each bar decided (for finding out why no bar shows).
     if std::env::var_os("WM_TAB_DEBUG").is_some() {
         let list: Vec<String> = windows
@@ -593,6 +995,7 @@ fn apply_push(
     // Remembered so a bar built later (monitor hot-plug) can replay it.
     *shell.last_push.borrow_mut() = Some(LastPush { fullscreen_outputs, windows });
     emit_visibility(shell);
+    emit_orders(shell);
 }
 
 /// Emits VisibilityChanged(b) when the answer to "is any bar showing" has changed since the
@@ -636,10 +1039,11 @@ fn start_hypr_source(shell: Rc<Shell>) {
 
 /// Brings a freshly built bar up to date with the most recent KWin push, if there has been
 /// one — otherwise it would sit hidden until the next window event made the script push.
-fn show_last_push(shell: &Shell, bar: &MonitorBar) {
+fn show_last_push(shell: &Rc<Shell>, bar: &MonitorBar) {
     if let Some(last) = shell.last_push.borrow().as_ref() {
         update_bar(bar, false, &last.fullscreen_outputs, &last.windows);
     }
+    refresh_active_background(shell, bar);
 }
 
 /// Tears one bar down: stops its clock timer, cancels any pending flash (its closure holds
@@ -650,6 +1054,9 @@ fn remove_bar(bar: MonitorBar) {
         id.remove();
     }
     if let Some(id) = bar.flash.borrow_mut().take() {
+        id.remove();
+    }
+    if let Some(id) = bar.active_timer.borrow_mut().take() {
         id.remove();
     }
     bar.window.destroy();
@@ -676,6 +1083,11 @@ fn update_bar(
 ) {
     let filtered = windows_for(bar, all);
     let count = filtered.len();
+    // A pending highlight whose window has left this bar (closed, moved) would never be cleared otherwise.
+    let pending = switcher::normalize_id(&bar.pending.borrow());
+    if !pending.is_empty() && !filtered.iter().any(|w| switcher::normalize_id(&w.id) == pending) {
+        bar.pending.borrow_mut().clear();
+    }
     *bar.windows.borrow_mut() = filtered;
     // The no-monitor-info fallback bar (connector == "") shows every window regardless of
     // output, so it hides for a fullscreen window on ANY output, matching that same
@@ -686,8 +1098,48 @@ fn update_bar(
     } else {
         fullscreen_outputs.contains(&bar.connector)
     };
+    bar.has_fullscreen.set(has_fullscreen);
     apply_bar_state(bar, switched, count, has_fullscreen);
     bar.area.queue_draw();
+}
+
+/// How long to flash the bar for, if it should: right after a switch to a desktop with a single window, for
+/// `scaled_ms` (FLASH_MS under KDE's animation speed). None otherwise. With animations off (0 ms) the bar still
+/// shows for the plain FLASH_MS (owner, 2026-11-21): it is a "here's where you are" notice, not motion, like
+/// Plasma's on-screen displays, which stay visible with animations off.
+fn flash_ms(switched: bool, count: usize, scaled_ms: u64) -> Option<u64> {
+    let ms = if scaled_ms == 0 { FLASH_MS } else { scaled_ms };
+    (switched && count == 1).then_some(ms)
+}
+
+/// The one-window flash when a task switcher opens: `SetSwitching(output, true)` on a bar with exactly one window
+/// reuses `FLASH_MS` (KDE's animation-speed scaling included), so Alt+Tab on a one-window desktop shows the bar's
+/// existing overlay instead of a second pop-up. Two or more windows take the active background instead; zero nothing.
+fn switching_flash(on: bool, count: usize, scaled_ms: u64) -> Option<u64> {
+    if on {
+        flash_ms(true, count, scaled_ms)
+    } else {
+        None
+    }
+}
+
+/// Shows the bar as a pure overlay for `flash_for` ms (zone 0, so nothing is resized), cancelling any pending flash
+/// first. Shared by the workspace-switch flash in `apply_bar_state` and by `SetSwitching` on a one-window bar.
+fn show_flash(bar: &MonitorBar, flash_for: u64) {
+    if let Some(id) = bar.flash.borrow_mut().take() {
+        id.remove();
+    }
+    bar.window.set_exclusive_zone(0);
+    bar.window.set_visible(true);
+    let hide_window = bar.window.clone();
+    let pending = Rc::clone(&bar.flash);
+    let id = glib::timeout_add_local_once(std::time::Duration::from_millis(flash_for), move || {
+        // Clear the slot first: the source has already fired, so a later remove()
+        // on this id would be an error.
+        pending.borrow_mut().take();
+        hide_window.set_visible(false);
+    });
+    *bar.flash.borrow_mut() = Some(id);
 }
 
 /// Applies one bar's visibility/exclusive-zone/flash state from its OWN window count —
@@ -715,24 +1167,11 @@ fn apply_bar_state(bar: &MonitorBar, switched: bool, count: usize, has_fullscree
         }
         bar.window.set_exclusive_zone(TAB_HEIGHT);
         bar.window.set_visible(true);
-    } else if switched && count == 1 {
+    } else if let Some(flash_for) = flash_ms(switched, count, anim::ms(FLASH_MS)) {
         // Just switched to a desktop with a single window on THIS monitor: show the bar
         // briefly as a pure overlay (zone 0, so nothing is resized) instead of reserving
         // space and then giving it back.
-        if let Some(id) = bar.flash.borrow_mut().take() {
-            id.remove();
-        }
-        bar.window.set_exclusive_zone(0);
-        bar.window.set_visible(true);
-        let hide_window = bar.window.clone();
-        let pending = Rc::clone(&bar.flash);
-        let id = glib::timeout_add_local_once(std::time::Duration::from_millis(FLASH_MS), move || {
-            // Clear the slot first: the source has already fired, so a later remove()
-            // on this id would be an error.
-            pending.borrow_mut().take();
-            hide_window.set_visible(false);
-        });
-        *bar.flash.borrow_mut() = Some(id);
+        show_flash(bar, flash_for);
     } else if bar.flash.borrow().is_none() {
         // Ordinary <=1-window state. If a flash is still pending (e.g. the window
         // activation that follows a desktop switch), leave it up.
@@ -779,12 +1218,17 @@ fn tab_at(x: f64, _y: f64, width: i32, clock_slot: f64, count: usize) -> Option<
     (index < count).then_some(index)
 }
 
-fn draw_tab_bar(cr: &Context, width: i32, height: i32, clock_slot: f64, windows: &[WindowRecord]) {
-    let _ = cr.save();
-    set_source(cr, COLOR_DARK, 0.85);
-    cr.rectangle(0.0, 0.0, width as f64, height as f64);
-    let _ = cr.fill();
-    let _ = cr.restore();
+fn draw_tab_bar(
+    cr: &Context,
+    width: i32,
+    height: i32,
+    clock_slot: f64,
+    windows: &[WindowRecord],
+    pending: &str,
+    active_level: f64,
+    active_colors: ActiveColors,
+) {
+    draw_background(cr, width, height, active_level, active_colors);
 
     let clock = clock_text();
     // Clock is always plain ASCII (font_for_char classifies every character in it as
@@ -806,10 +1250,57 @@ fn draw_tab_bar(cr: &Context, width: i32, height: i32, clock_slot: f64, windows:
     // third each, ...), computed from the real surface width the draw function is given,
     // since the compositor sets it.
     let tab_w = tab_width(width, clock_slot, windows.len());
+    // While a task switcher is open, the tab it would pick takes the active tab's look (switcher.rs).
+    let ids: Vec<&str> = windows.iter().map(|w| w.id.as_str()).collect();
+    let highlighted = switcher::highlight_index(&ids, windows.iter().position(|w| w.active), pending);
     for (i, w) in windows.iter().enumerate() {
         let x = i as f64 * (tab_w + TAB_GAP);
-        draw_tab(cr, x, 0.0, tab_w, height as f64, &w.caption, w.active);
+        draw_tab(cr, x, 0.0, tab_w, height as f64, &w.caption, highlighted == Some(i));
     }
+}
+
+/// Linear mix between two palette colours at `t` (0 = `a`, 1 = `b`), as 0..1 channel values.
+fn mix(a: Rgb, b: Rgb, t: f64) -> (f64, f64, f64) {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t) / 255.0;
+    (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+}
+
+/// The bar's background: today's flat `COLOR_DARK` at `level` 0, cross-fading at every stop into the shared palette's
+/// tutorial band (`tip_band` at the top and bottom, `tip_glow` in the middle) at `level` 1, plus the 1 px `tip_line`
+/// along the top and bottom edges as it comes in. The alpha stays `BAR_ALPHA` (0.85) at every level, so nothing behind
+/// the bar changes; the cross-fade is done in the colour stops, not by stacking two fills.
+fn draw_background(cr: &Context, width: i32, height: i32, level: f64, colors: ActiveColors) {
+    let level = level.clamp(0.0, 1.0);
+    if level <= 0.0 {
+        // Not in use: exactly today's flat fill, not a gradient whose stops happen to be the same colour.
+        let _ = cr.save();
+        set_source(cr, COLOR_DARK, BAR_ALPHA);
+        cr.rectangle(0.0, 0.0, width as f64, height as f64);
+        let _ = cr.fill();
+        let _ = cr.restore();
+        return;
+    }
+    let gradient = gtk::cairo::LinearGradient::new(0.0, 0.0, 0.0, height as f64);
+    for (stop, color) in [(0.0, colors.band), (0.5, colors.glow), (1.0, colors.band)] {
+        let (r, g, b) = mix(COLOR_DARK, color, level);
+        gradient.add_color_stop_rgba(stop, r, g, b, BAR_ALPHA);
+    }
+    let _ = cr.save();
+    let _ = cr.set_source(&gradient);
+    cr.rectangle(0.0, 0.0, width as f64, height as f64);
+    let _ = cr.fill();
+    if level > 0.0 {
+        let (r, g, b) = mix(COLOR_DARK, colors.line, level);
+        // Source, not Over: the line replaces the pixel at the same 0.85 alpha.
+        let _ = cr.set_operator(Operator::Source);
+        cr.set_source_rgba(r, g, b, BAR_ALPHA);
+        cr.rectangle(0.0, 0.0, width as f64, 1.0);
+        let _ = cr.fill();
+        cr.rectangle(0.0, height as f64 - 1.0, width as f64, 1.0);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
 }
 
 fn draw_tab(cr: &Context, x: f64, y: f64, w: f64, h: f64, caption: &str, active: bool) {
@@ -847,6 +1338,9 @@ fn draw_tab(cr: &Context, x: f64, y: f64, w: f64, h: f64, caption: &str, active:
 /// actually show up in real window titles and aren't Latin — Arabic and CJK/Hangul —
 /// both confirmed installed on this machine (`fc-list | grep -i "noto sans arabic\|noto
 /// sans cjk"`), not assumed.
+///
+/// (Since 2026-11-26 draw_text and measure_text_width send strings with right-to-left characters to Pango instead, so
+/// the limitation described next no longer applies to them; it remains for this per-script path.)
 ///
 /// What this does NOT fix: Arabic is right-to-left and contextually shaped (letters join
 /// into different forms depending on their neighbors) — real text shaping, which needs
@@ -899,6 +1393,9 @@ fn font_runs(text: &str) -> Vec<(&str, &'static str)> {
 }
 
 fn measure_text_width(cr: &Context, text: &str, size: f64) -> f64 {
+    if normandy_common::text::needs_shaping(text) {
+        return normandy_common::text::shaped_width(cr, text, "Slider", size);
+    }
     font_runs(text)
         .into_iter()
         .map(|(run, font)| {
@@ -951,6 +1448,21 @@ fn fit_label(cr: &Context, text: &str, max_width: f64, size: f64) -> String {
 /// fonts having different metrics at the "same" pixel size doesn't need special handling
 /// beyond that, since every run is still centered on the one shared line.
 fn draw_text(cr: &Context, text: &str, cx: f64, cy: f64, size: f64, color: Rgb) {
+    if normandy_common::text::needs_shaping(text) {
+        // Right-to-left text: Pango joins the letters and orders them right to left; the line is centred on cy by
+        // its logical height. Everything else keeps the per-script toy-API path below, unchanged.
+        let line = normandy_common::text::Text::new(
+            cr,
+            &normandy_common::text::escape(text),
+            "Slider",
+            size,
+            normandy_common::text::TextStyle::default(),
+            100_000.0,
+        );
+        let baseline = cy - line.height() / 2.0 + line.baseline();
+        normandy_common::text::draw_shaped_line(cr, text, "Slider", size, cx, baseline, normandy_common::draw::Align::Center, normandy_common::draw::Rgb(color.0, color.1, color.2), 1.0);
+        return;
+    }
     let _ = cr.save();
     set_source(cr, color, 1.0);
 
@@ -985,6 +1497,12 @@ fn set_source(cr: &Context, rgb: Rgb, alpha: f64) {
     cr.set_source_rgba(rgb.0 as f64 / 255.0, rgb.1 as f64 / 255.0, rgb.2 as f64 / 255.0, alpha);
 }
 
+/// The arguments of `SetSwitching(s output, b on)`: None when the call did not carry exactly those two (a malformed
+/// call then does nothing, like SetPending's empty id). Kept separate so the parsing is testable without a bus.
+fn parse_set_switching(params: &glib::Variant) -> Option<(String, bool)> {
+    params.get::<(String, bool)>()
+}
+
 /// Registers the module's D-Bus object on the connection that owns the service name (must
 /// be live before the KWin script's very first push, or that first call goes nowhere);
 /// only afterwards does the module tell KWin to load and run watch.js. The reverse order —
@@ -992,22 +1510,7 @@ fn set_source(cr: &Context, rgb: Rgb, alpha: f64) {
 /// fire before this object exists to receive it.
 fn register_dbus_object(shell: &Rc<Shell>) {
     let Some(connection) = shell.bus.borrow().clone() else { return };
-    let introspection_xml = format!(
-        r#"<node>
-  <interface name="{DBUS_IFACE}">
-    <method name="UpdateWindows">
-      <arg type="s" name="payload" direction="in"/>
-    </method>
-    <method name="IsVisible">
-      <arg type="b" name="visible" direction="out"/>
-    </method>
-    <signal name="VisibilityChanged">
-      <arg type="b" name="visible"/>
-    </signal>
-  </interface>
-</node>"#
-    );
-    let node_info = gio::DBusNodeInfo::for_xml(&introspection_xml).expect("valid introspection XML");
+    let node_info = gio::DBusNodeInfo::for_xml(DBUS_XML).expect("valid introspection XML (dbus/io.github.terminus_star.NormandyTabbar.xml)");
     let interface_info = node_info
         .lookup_interface(DBUS_IFACE)
         .expect("interface present in the XML it was just parsed from");
@@ -1033,10 +1536,23 @@ fn register_dbus_object(shell: &Rc<Shell>) {
                     let visible = method_shell.bars.borrow().iter().any(|b| b.window.is_visible());
                     invocation.return_value(Some(&(visible,).to_variant()));
                 }
-                _ => invocation.return_error(
-                    gio::DBusError::UnknownMethod,
-                    "only UpdateWindows and IsVisible are implemented",
-                ),
+                // The task switcher (kwin-switcher/): the order to cycle, and the tab to highlight meanwhile.
+                "GetOrder" => {
+                    let (output,): (String,) = params.get().unwrap_or_default();
+                    let ids = order_for(&method_shell, &output);
+                    invocation.return_value(Some(&(ids,).to_variant()));
+                }
+                "SetPending" => {
+                    let (id,): (String,) = params.get().unwrap_or_default();
+                    set_pending(&method_shell, &id);
+                    invocation.return_value(None);
+                }
+                "SetSwitching" => {
+                    let (output, on) = parse_set_switching(&params).unwrap_or_default();
+                    set_switching(&method_shell, &output, on);
+                    invocation.return_value(None);
+                }
+                _ => invocation.return_error(gio::DBusError::UnknownMethod, "not in dbus/io.github.terminus_star.NormandyTabbar.xml"),
             }
         })
         .build();
@@ -1255,4 +1771,79 @@ pub fn activate_window(id: &str) {
         -1,
         gio::Cancellable::NONE,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use normandy_common::anim::ms_with;
+
+    #[test]
+    fn the_flash_follows_kdes_animation_speed() {
+        assert_eq!(flash_ms(true, 1, ms_with(FLASH_MS, 1.0)), Some(500));
+        assert_eq!(flash_ms(true, 1, ms_with(FLASH_MS, 0.5)), Some(250));
+        assert_eq!(flash_ms(true, 1, ms_with(FLASH_MS, 2.0)), Some(1000));
+    }
+
+    #[test]
+    fn with_animations_off_the_bar_still_flashes_for_the_plain_duration() {
+        assert_eq!(flash_ms(true, 1, ms_with(FLASH_MS, 0.0)), Some(FLASH_MS), "a notice, not motion: still shown");
+    }
+
+    #[test]
+    fn only_a_switch_to_a_single_window_flashes() {
+        assert_eq!(flash_ms(false, 1, 500), None, "no switch");
+        assert_eq!(flash_ms(true, 0, 500), None, "empty desktop");
+        assert_eq!(flash_ms(true, 2, 500), None, "two windows: the bar is persistent instead");
+    }
+
+    #[test]
+    fn set_switching_takes_an_output_and_a_bool() {
+        use gtk::glib::variant::ToVariant;
+        let on = ("eDP-1".to_string(), true).to_variant();
+        assert_eq!(parse_set_switching(&on), Some(("eDP-1".to_string(), true)));
+        let off = ("HDMI-A-1".to_string(), false).to_variant();
+        assert_eq!(parse_set_switching(&off), Some(("HDMI-A-1".to_string(), false)));
+        let wrong = ("eDP-1".to_string(),).to_variant();
+        assert_eq!(parse_set_switching(&wrong), None, "only one argument");
+    }
+
+    #[test]
+    fn the_active_background_needs_two_windows_and_one_source() {
+        for count in [0, 1] {
+            for (alt, switching) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert!(!active_background_wanted(alt, switching, count), "{count} windows: nothing");
+            }
+        }
+        assert!(active_background_wanted(true, false, 2), "Alt held on this output");
+        assert!(active_background_wanted(false, true, 2), "switcher open on this output");
+        assert!(active_background_wanted(true, true, 3), "both sources are harmless together");
+        assert!(!active_background_wanted(false, false, 9), "no source, however many windows");
+        assert!(
+            !active_background_wanted(false, false, 2),
+            "active_on_alt = false: the caller passes alt_target = false, so holding Alt does nothing"
+        );
+    }
+
+    #[test]
+    fn only_a_switcher_opening_on_a_one_window_bar_flashes() {
+        assert_eq!(switching_flash(true, 1, 500), Some(500));
+        assert_eq!(switching_flash(true, 1, 0), Some(FLASH_MS), "animations off: the notice still shows");
+        assert_eq!(switching_flash(true, 0, 500), None, "empty desktop");
+        assert_eq!(switching_flash(true, 2, 500), None, "two windows: the active background instead");
+        assert_eq!(switching_flash(false, 1, 500), None, "closing the switcher never flashes");
+    }
+
+    #[test]
+    fn modifier_changed_takes_a_key_name_and_a_bool() {
+        use gtk::glib::variant::ToVariant;
+        let alt = ("alt".to_string(), true).to_variant();
+        assert_eq!(parse_modifier_changed(&alt), Some(("alt".to_string(), true)));
+        let control = ("control".to_string(), false).to_variant();
+        assert_eq!(parse_modifier_changed(&control), Some(("control".to_string(), false)));
+        let wrong = ("alt".to_string(),).to_variant();
+        assert_eq!(parse_modifier_changed(&wrong), None, "only one argument");
+        let wrong_type = (1i32, true).to_variant();
+        assert_eq!(parse_modifier_changed(&wrong_type), None, "the key must be a string");
+    }
 }

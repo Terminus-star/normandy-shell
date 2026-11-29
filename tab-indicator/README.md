@@ -1,4 +1,4 @@
-# wm-tab-indicator
+# normandy-tabbar
 
 A full-width top bar, one per monitor, that shows one tab per real app window on that
 monitor's current virtual desktop, with the focused one highlighted — an i3/sway-style
@@ -7,8 +7,8 @@ to activate that window. The tabs split the width left over by a reserved clock 
 the top-right (2 windows = half each, 3 = a third each, ...). With 2+ windows a bar
 reserves its own space like a normal panel, so maximized windows sit below it. With one
 window or fewer it stays hidden — except for a 0.5s overlay when you switch to a desktop
-that has exactly one window (on that monitor), shown WITHOUT reserving space so nothing
-gets resized under it. Styled to match `mass-effect-hud` (same Slider font, blue/orange
+that has exactly one window (on that monitor), or when Alt+Tab opens a switcher there, shown
+WITHOUT reserving space so nothing gets resized under it. Styled to match `normandy-hud` (same Slider font, blue/orange
 palette), with a fallback font for Arabic and CJK window titles Slider can't render.
 
 **Backends: KWin (Plasma 6, Wayland) and Hyprland.** On Hyprland the bar is a *skin for hy3's
@@ -16,7 +16,7 @@ tab groups* (see "Hyprland (hy3)" below): it shows only for a tab group of two o
 
 ## How it works
 
-- The Rust binary owns a D-Bus service (`io.github.terminus_star.WmTabIndicatorService`) and draws one
+- The Rust binary owns a D-Bus service (`io.github.terminus_star.NormandyTabbarService`) and draws one
   `gtk4-layer-shell` surface per real monitor (`Layer::Overlay`, anchored Top+Left+Right,
   no keyboard input, exclusive zone = the bar height), each bound to its own output via
   `set_monitor()`. It has to be `Overlay`, not `Top`: measured on KWin, a `Top` bar
@@ -82,6 +82,101 @@ tab groups* (see "Hyprland (hy3)" below): it shows only for a tab group of two o
   contextual shaping are NOT done (that needs Pango/HarfBuzz, not the toy API): Arabic
   renders with the right glyph shapes but in logical rather than visual order.
 
+## Task switcher: Alt+Tab in the tab bar's order (KWin)
+
+`kwin-switcher/io.github.terminus_star.normandy.tabbar/` is a KWin task-switcher package ("Normandy Tab Bar", Apache-2.0) with
+**no pop-up**. KWin still runs Alt+Tab (keyboard grab, Tab / Shift+Tab, activation on Alt release); the package only
+steers which window is selected, so that each step goes to the next / previous tab **of the screen in use**, left to
+right, wrapping. While Alt is held, the tab bar highlights the tab that would be chosen, in place, in the active tab's
+style (no strip, no space reserved). With the bar hidden (one window) nothing is highlighted; Alt+Tab there shows the
+one-window flash described below instead.
+
+While Alt is held, the bar on that output shows an **active background** instead of its flat one: with two or more
+windows, its background cross-fades into the shell's tutorial band — a vertical gradient `tip_band` (#020d44) at the
+top and bottom to `tip_glow` (#6379d6) in the middle, with a 1 px `tip_line` (#a5d7de) along the top and bottom edges
+(`common/src/theme.rs`, so `theme.conf` can override them as the panel does). The bar's alpha stays 0.85, exactly as
+before, so nothing behind it changes; the fade follows KDE's animation speed (`common/src/anim.rs`; factor 0 = instant).
+With one window, holding Alt does nothing; Alt+Tab on a one-window desktop instead reuses the existing 500 ms flash
+(`FLASH_MS`) when the switcher opens. KWin 6.8's `TabBoxHandlerPrivate::show()` (tabboxhandler.cpp) has no client-count
+guard and creates/shows the package's root item unconditionally, so the package's `onVisibleChanged` runs with one
+client too; this was read from the source, not tried with the layout selected. Not in use, the bar is flat exactly as
+before.
+
+Two sources drive it:
+
+- the KWin switcher package calls `SetSwitching(output, true)` when its switcher appears and `false` when it closes;
+- normandy-menu's Alt watcher publishes `ModifierChanged("alt", pressed)` on `io.github.terminus_star.NormandyMenu`
+  (`menu/dbus/io.github.terminus_star.NormandyKeys.xml`), and the bar asks `GetPressed` once at start (D-Bus auto-start allowed).
+  Alt is screen-independent: it applies to the bar on the output of the active window (the same output the bar's
+  active tab and the switcher's `KWin.Workspace.activeScreen` use). Without normandy-menu, Alt-hold does nothing (one
+  log line); `SetSwitching` still works. `active_on_alt = false` turns the Alt source off.
+
+The background is drawn **inside the bar**, not by making the surface taller: gtk4-layer-shell 0.8 has no input-region
+call, so a transparent margin below a taller surface would swallow clicks meant for the window underneath. The surface
+stays 16 px, its exclusive zone stays the bar height, and a hidden bar (one window or fewer) draws nothing.
+`SetSwitching(false)` clears the switcher source at once, and `active_timeout_ms` clears both sources when no call
+arrives for that long (a switcher or Alt watcher that dies without its closing call cannot leave the bar on).
+
+- **Install / select:** `bash scripts/install-tabbar-switcher.sh` installs it and prints, without running them, the
+  commands to select it (`kwriteconfig6 --file kwinrc --group TabBox --key LayoutName io.github.terminus_star.normandy.tabbar`,
+  then `qdbus6 org.kde.KWin /KWin reconfigure`) and to undo that (`... --key LayoutName --delete`). Only the primary
+  switcher (`[TabBox]`, Alt+Tab) changes. The alternative switcher (`[TabBoxAlternative]`, Meta+Tab, KWin's Thumbnail
+  Grid) is KWin's own: kwin_wayland draws it itself, so it keeps working without plasmashell.
+- **Interface** (`dbus/io.github.terminus_star.NormandyTabbar.xml`, loaded by `src/lib.rs` with `include_str!`):
+  `GetOrder(s output) -> as window_ids` (leftmost first; `""` = the active window's output), the signal
+  `OrderChanged(s output, as window_ids)`, `SetPending(s window_id)` (`""` clears), and `SetSwitching(s output, b on)`
+  (`""` = the active window's output; the bar on that output shows the active background while `on`, or the one-window
+  flash when it has exactly one window; see above). Any other front end can use them the same way.
+- **Which order and the active background** (`~/.config/normandy-shell/tabbar.conf`, read at start, rules in `src/switcher.rs`):
+
+  | key | values (default first) | meaning |
+  |---|---|---|
+  | `switcher_order` | `auto`, `tabbar`, `panel` | `auto`: a Plasma panel's task order on a built-in screen (connector `eDP-*`, `LVDS-*`, `DSI-*`) while two or more outputs are connected, the tab bar's order everywhere else. `tabbar` / `panel`: always that one. |
+  | `switcher_panel_screen` | `1` | Plasma screen index (`lastScreen` in the appletsrc) of the panel to follow; 1 is the laptop's role when docked (docs/plan-panels-tray.md, C2) |
+  | `switcher_panel_edge` | `top`, `bottom`, `left`, `right` | the edge of that panel (the docked laptop has the top bar 473 and the right dock 515 on screen 1) |
+  | `active_on_alt` | `true` | whether holding Alt alone may turn the active background on (the switcher always does); `false` leaves only `SetSwitching` |
+  | `active_timeout_ms` | `30000` | safety clear for both sources: milliseconds with no call after which an `on` background clears itself; `0` = no timeout. The old name `glow_timeout_ms` is still accepted. |
+
+  `glow_width` and `glow_intensity` were removed with the edge band: the active background is the whole bar, always at
+  the bar's existing 0.85 alpha.
+
+  The panel's order comes from the task service (`io.github.terminus_star.NormandyTasks`, common/src/tasks): a view with that
+  panel's launchers and desktop / activity filters, read from `plasma-org.kde.plasma.desktop-appletsrc`, always filtered
+  to the output in question. That is libtaskmanager's own order, as Plasma's icontasks shows it, except for tasks you
+  dragged by hand (those positions live only inside plasmashell). In panel mode nothing is highlighted (the panel is
+  Plasma's). No such panel in the appletsrc, or no task service: the tab bar's order is used. The task service is only
+  asked when some output needs a panel order.
+- **Window ids** are KWin's window uuid, `{8-4-4-4-12 hex}` in lower case, on every side: watch.js sends
+  `internalId` (the bar's tab ids), the switcher model's `windowId` role is the same `internalId` (KWin's
+  `ClientModel` `WIdRole`), and the task service's rows are `w:` + the same uuid (checked live on 2026-11-22 for the
+  bar, `KWin.Workspace.activeWindow.internalId` inside KWin's QML engine, and the task service).
+- **How the steering works** (`contents/ui/order.js`, tested by `bash scripts/test-tabbar-switcher.sh`): KWin's list
+  is in recency order. When the switcher opens, the package reads the active window and screen
+  (`KWin.Workspace.activeWindow` / `activeScreen`, the screen KWin opens the switcher on), works out how many steps
+  KWin has already taken (Alt+Tab is one forward, Alt+Shift+Tab one back), and moves KWin's selection to the tab that
+  many steps away in the bar's order. After that, each move KWin makes from that row (+1 or -1) becomes one step in the
+  bar's order. Windows KWin lists but the order does not (other screens, other desktops, minimized windows the bar
+  leaves out) are skipped. Fewer than two windows to follow (the bar shows 0 or 1 tab, or the tab bar is not
+  running): KWin's own order, still invisible, so Alt+Tab never breaks. The package keeps a copy of each output's
+  order from `OrderChanged`, so it does not wait for a reply when Alt+Tab is pressed.
+- **Limits:**
+  - KWin waits `DelayTime` (90 ms by default) before it shows a switcher, and only then does the package run. An
+    Alt+Tab tap released sooner is decided by KWin alone, in its recency order. The install script prints
+    `kwriteconfig6 --file kwinrc --group TabBox --key DelayTime 0` for that. Not tried: it is your setting to change.
+  - The first Alt+Tab after KWin starts has no copy of the order yet. It steers only if the `GetOrder` reply arrives
+    while Alt is still held.
+  - Holding Tab down (key repeat) stops at the ends of KWin's own list, because KWin does not wrap on repeat.
+  - If KWin moves the selection by itself (the selected window closes), the package stops steering for that Alt+Tab.
+  - KWin keeps a switcher's QML loaded once it has used it. After `--upgrade`, the new code may only load after KWin
+    restarts (log out and in). This is a guess from how its QML engine caches files; it was not tested.
+  - Not tested live: an actual Alt+Tab with this layout selected (that needs your layout changed), so the step
+    mapping inside KWin and reading `windowId` through the `Instantiator` delegates rest on KWin's source and the
+    tests; `auto` with a real second screen. What was tested (2026-11-22): the pure rules (cargo and
+    qmltestrunner); the D-Bus members with busctl; `main.qml` loading in kwin_wayland's own QML engine with its imports
+    resolved (`org.kde.kwin`, `org.kde.plasma.workspace.dbus`); a three-id `OrderChanged` arriving there as three
+    strings; and panel mode, with a scratch `XDG_CONFIG_HOME` (`switcher_order = panel`): `GetOrder eDP-1` gave the task
+    service's windows with the pinned app first.
+
 ## Hyprland (hy3)
 
 Started inside Hyprland (it finds `$HYPRLAND_INSTANCE_SIGNATURE`), the program uses
@@ -97,9 +192,9 @@ Hyprland's two IPC sockets instead of the KWin script (`src/hypr.rs`):
 - It hides on a screen with a real fullscreen window (`fullscreen: 2`; `1` is only maximized, and
   hy3 gives its visible tab that).
 - hy3's own tab bars are made invisible with `hypr/hy3-skin.lua` (load it from your Hyprland config
-  after hy3: `dofile(os.getenv("HOME") .. "/Projects/mass-effect-hud/tab-indicator/hypr/hy3-skin.lua")`).
+  after hy3: `dofile(os.getenv("HOME") .. "/Projects/normandy-shell/tab-indicator/hypr/hy3-skin.lua")`).
 - The D-Bus service also has `IsVisible() -> b` and a signal `VisibilityChanged(b)` ("is any bar
-  showing"), which the mass-effect shell uses to hide its clock-only panel while this bar (which
+  showing"), which the normandy shell uses to hide its clock-only panel while this bar (which
   has its own clock) is up.
 
 Tested in a nested Hyprland 0.57.1 with hy3 r473 and a second virtual output standing in for an
@@ -116,7 +211,7 @@ r473.
 ```bash
 sudo pacman -S rust gtk4 gtk4-layer-shell fontconfig noto-fonts noto-fonts-cjk noto-fonts-extra pkgconf   # Arch-family
 cargo build --release
-./target/release/wm-tab-indicator
+./target/release/normandy-tabbar
 ```
 
 Stop it with `kill` or Ctrl+C — SIGTERM/SIGINT are handled so the KWin script is
@@ -124,20 +219,20 @@ unloaded cleanly.
 
 ## Start menu entry
 
-`wm-tab-indicator-toggle.sh` starts the indicator if it isn't running and stops it if it
-is (it runs the already-built `target/release/wm-tab-indicator`, so build first).
-`wm-tab-indicator.desktop` is a launcher for it; to get it in the start menu:
+`normandy-tabbar-toggle.sh` starts the indicator if it isn't running and stops it if it
+is (it runs the already-built `target/release/normandy-tabbar`, so build first).
+`normandy-tabbar.desktop` is a launcher for it; to get it in the start menu:
 
 ```bash
-cp wm-tab-indicator.desktop ~/.local/share/applications/
+cp normandy-tabbar.desktop ~/.local/share/applications/
 ```
 
-The `Exec=` and `Icon=` paths in that file are absolute (`~/Projects/mass-effect-hud/tab-indicator/...`),
+The `Exec=` and `Icon=` paths in that file are absolute (`~/Projects/normandy-shell/tab-indicator/...`),
 so edit them if the repo lives somewhere else. The same two paths are in any autostart entry
 (`~/.config/autostart/wm-tab-indicator.desktop`) you made from it: if the bar silently never starts,
-check that the `Exec=` path exists and that `target/release/wm-tab-indicator` has been built (this is
+check that the `Exec=` path exists and that `target/release/normandy-tabbar` has been built (this is
 exactly what broke it once: the entries pointed at the old standalone folder, which had no build).
-`WM_TAB_DEBUG=1 target/release/wm-tab-indicator` prints every window list the bar receives and
+`WM_TAB_DEBUG=1 target/release/normandy-tabbar` prints every window list the bar receives and
 whether each bar is shown (a bar shows only with two or more windows on the desktop, on its screen).
 
 ## Known limitations

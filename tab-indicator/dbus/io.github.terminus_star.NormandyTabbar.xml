@@ -1,0 +1,64 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  The tab bar's D-Bus interface (normandy-tabbar, tab-indicator/).
+  Bus name: io.github.terminus_star.NormandyTabbarService (session bus). Object: /io/github/terminus_star/NormandyTabbar.
+  This file is the contract: src/lib.rs loads it with include_str! and registers exactly this.
+  Licence: Apache-2.0.
+
+  Window ids are KWin's window uuid as a string, braced and lower case:
+  "{8-4-4-4-12 hex}" (KWin's Window.internalId; the same string the task switcher's model
+  role "windowId" gives, and the task service's "w:<uuid>" rows without their "w:").
+-->
+<node>
+  <interface name="io.github.terminus_star.NormandyTabbar">
+    <!-- The KWin watcher script's push (kwin-script/watch.js): the window list of the current
+         desktop, as a record/unit-separated string (format: src/lib.rs, parse_payload). -->
+    <method name="UpdateWindows">
+      <arg type="s" name="payload" direction="in"/>
+    </method>
+    <!-- Is any bar showing right now. -->
+    <method name="IsVisible">
+      <arg type="b" name="visible" direction="out"/>
+    </method>
+    <signal name="VisibilityChanged">
+      <arg type="b" name="visible"/>
+    </signal>
+
+    <!-- The task-switcher order for an output (connector name, "eDP-1"; "" = the output of
+         the active window): window ids, first = leftmost. Which order is given follows the
+         config key switcher_order (README, "Task switcher"): the tab bar's tabs on that
+         output, or the Plasma top panel's task order there. Empty when there is nothing to
+         follow; a caller then keeps its own order. -->
+    <method name="GetOrder">
+      <arg type="s" name="output" direction="in"/>
+      <arg type="as" name="window_ids" direction="out"/>
+    </method>
+    <!-- Sent when GetOrder(output) would now give a different list. -->
+    <signal name="OrderChanged">
+      <arg type="s" name="output"/>
+      <arg type="as" name="window_ids"/>
+    </signal>
+
+    <!-- Highlight this window's tab as "about to be chosen" (in the active tab's style), in
+         place of the active tab, while a task switcher is open. "" clears it. Only drawn on a
+         bar that is showing and whose output follows the tab bar's order. -->
+    <method name="SetPending">
+      <arg type="s" name="window_id" direction="in"/>
+    </method>
+
+    <!-- The task switcher is open (true, while Alt+Tab is held) or closed (false) on an output
+         (connector name, "eDP-1"; "" = the output of the active window, as GetOrder): the bar
+         on that output shows its active background (the tutorial-band gradient) while "on" and
+         it shows two or more windows. With exactly one window it shows the existing 500 ms
+         one-window flash instead (the same overlay used after a workspace switch); zero windows
+         draws nothing. false clears the switcher source at once; it also clears by itself if
+         no call arrives for active_timeout_ms (tabbar.conf), so a switcher that dies without
+         its closing call cannot leave the bar active. Alt-hold is the other source, published
+         by normandy-menu (menu/dbus/io.github.terminus_star.NormandyKeys.xml). -->
+    <method name="SetSwitching">
+      <arg type="s" name="output" direction="in"/>
+      <arg type="b" name="on" direction="in"/>
+    </method>
+  </interface>
+</node>

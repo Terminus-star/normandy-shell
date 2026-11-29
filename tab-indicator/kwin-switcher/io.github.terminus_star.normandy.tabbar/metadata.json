@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "KWin/WindowSwitcher",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Seifelden Abdelmonem"
+            }
+        ],
+        "Description": "No pop-up: Alt+Tab walks the tabs of the screen in use in the Normandy tab bar's order (or the top panel's when docked)",
+        "Icon": "preferences-system-windows-switcher",
+        "Id": "io.github.terminus_star.normandy.tabbar",
+        "License": "Apache-2.0",
+        "Name": "Normandy Tab Bar",
+        "Version": "1.0"
+    }
+}

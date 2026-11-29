@@ -132,6 +132,14 @@ function pushState() {
     // call simply fails and nothing else happens.
     callDBus(HUD_SERVICE, HUD_PATH, HUD_IFACE, "UpdateWindows", payload, function () {});
     callDBus(SHELL_SERVICE, SHELL_PATH, SHELL_IFACE, "UpdateWindows", payload, function () {});
+    // normandy-notify (notify/dbus/io.github.terminus_star.NormandyNotify.xml, UpdateWindows) keeps its popups off a fullscreen output.
+    // No .service file exists for the name, so the call cannot start anything; when it is absent the call just fails.
+    callDBus("io.github.terminus_star.NormandyNotify", "/io/github/terminus_star/NormandyNotify", "io.github.terminus_star.NormandyNotify", "UpdateWindows", payload, function () {});
+    // Its do-not-disturb trigger is KDE's "the FOCUSED window is fullscreen" (global, not per output), which the
+    // payload above cannot say (fullscreen skipTaskbar windows have no record), so it gets that one flag on its own.
+    var aw = workspace.activeWindow;
+    var focusedFullscreen = !!(aw && aw.fullScreen && !aw.minimized && !removedIds[aw.internalId]);
+    callDBus("io.github.terminus_star.NormandyNotify", "/io/github/terminus_star/NormandyNotify", "io.github.terminus_star.NormandyNotify", "UpdateFocus", focusedFullscreen, function () {});
 }
 
 // windowAdded/windowRemoved/windowActivated/currentDesktopChanged cover the common
