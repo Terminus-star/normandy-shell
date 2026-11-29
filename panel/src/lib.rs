@@ -8,18 +8,29 @@
 //! KWin script pushes its window report to that name, so whichever copy runs receives it.
 
 mod bar;
+mod icons;
+mod menus;
+mod paint;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, Application, DrawingArea};
+use normandy_common::clock::{ClockSubscription, ClockTick};
 use normandy_common::{audio, kwin_report};
 
 /// The module's guard name, and where the shared KWin script (tab-indicator/kwin-script/watch.js) sends its report.
 pub const SERVICE: &str = "io.github.terminus_star.NormandyPanelService";
 const WINDOWS_PATH: &str = "/io/github/terminus_star/NormandyPanel/Windows";
 const WINDOWS_IFACE: &str = "io.github.terminus_star.NormandyPanel.Windows";
+/// TEST ONLY. With this environment variable set (any value) the module also serves `OpenMenu(s applet) -> s` on
+/// `/io/github/terminus_star/NormandyPanel/Test`: it opens that applet's right-click menu on the first bar through the same
+/// function a real right click calls, and returns the menu service's request id so a script can screenshot the menu
+/// and then close it with the service's `Close` (never choosing an entry).
+pub const TEST_ENV: &str = "NORMANDY_PANEL_TEST_MENUS";
+const TEST_PATH: &str = "/io/github/terminus_star/NormandyPanel/Test";
+const TEST_IFACE: &str = "io.github.terminus_star.NormandyPanel.Test";
 
 /// What runs while the module holds its name.
 struct Running {
@@ -27,9 +38,12 @@ struct Running {
     audio: Rc<audio::Audio>,
     /// One bar per monitor (GDK's monitor list), rebuilt when monitors come and go.
     bars: RefCell<Vec<(gdk::Monitor, DrawingArea)>>,
-    clock: RefCell<Option<glib::SourceId>>,
+    /// The bar's place on the shared clock tick; dropped (unsubscribed) by `teardown`.
+    clock: RefCell<Option<ClockSubscription>>,
     monitors_handler: RefCell<Option<glib::SignalHandlerId>>,
     report_object: RefCell<Option<gio::RegistrationId>>,
+    /// The test trigger's object, only registered when NORMANDY_PANEL_TEST_MENUS is set.
+    test_object: RefCell<Option<gio::RegistrationId>>,
     connection: gio::DBusConnection,
 }
 
@@ -38,6 +52,15 @@ impl Running {
         if let Ok(bars) = self.bars.try_borrow() {
             for (_, area) in bars.iter() {
                 area.queue_draw();
+            }
+        }
+    }
+
+    /// Tells the clock tick what the bar shows now (12/24 h follows KDE's locale, re-read when its file changes).
+    fn sync_clock_face(&self) {
+        if let Ok(clock) = self.clock.try_borrow() {
+            if let Some(sub) = clock.as_ref() {
+                sub.set_face(self.bar.clock_face());
             }
         }
     }
@@ -136,6 +159,7 @@ impl PanelModule {
             let bar_weak = weak.clone();
             let bar = bar::PanelBar::new(move || {
                 if let Some(r) = bar_weak.upgrade() {
+                    r.sync_clock_face();
                     r.redraw();
                 }
             });
@@ -147,10 +171,14 @@ impl PanelModule {
                 clock: RefCell::new(None),
                 monitors_handler: RefCell::new(None),
                 report_object: RefCell::new(None),
+                test_object: RefCell::new(None),
                 connection,
             }
         });
         register_report_object(&running);
+        if std::env::var_os(TEST_ENV).is_some() {
+            register_test_object(&running);
+        }
         sync_monitors(&self.app, &running);
         if let Some(display) = gdk::Display::default() {
             let (app, r) = (self.app.clone(), Rc::downgrade(&running));
@@ -161,14 +189,17 @@ impl PanelModule {
             });
             *running.monitors_handler.borrow_mut() = Some(id);
         }
-        // The clock: redraw every second while the bar is shown.
+        // The clock: the process's shared tick (normandy_common::clock) calls back only when the shown hours:minutes
+        // or date change, once a minute, instead of a 1 s timer repainting the bar 60 times a minute. In normandy-host
+        // the HUD's clock is on the same tick (one timer). Each bar is one DrawingArea and GTK 4 has no partial
+        // invalidation, so the whole bar is repainted, but once a minute.
         let r = Rc::downgrade(&running);
-        let clock = glib::timeout_add_seconds_local(1, move || {
-            let Some(r) = r.upgrade() else { return glib::ControlFlow::Break };
-            if r.bar.visible.get() {
-                r.redraw();
+        let clock = ClockTick::shared().subscribe(running.bar.clock_face(), move || {
+            if let Some(r) = r.upgrade() {
+                if r.bar.visible.get() {
+                    r.redraw();
+                }
             }
-            glib::ControlFlow::Continue
         });
         *running.clock.borrow_mut() = Some(clock);
         *self.running.borrow_mut() = Some(running);
@@ -176,13 +207,15 @@ impl PanelModule {
 
     fn teardown(&self) {
         let Some(r) = self.running.borrow_mut().take() else { return };
-        if let Some(id) = r.clock.borrow_mut().take() {
-            id.remove();
-        }
+        // dropping the subscription unsubscribes (the last one stops the shared timer)
+        r.clock.borrow_mut().take();
         if let (Some(id), Some(display)) = (r.monitors_handler.borrow_mut().take(), gdk::Display::default()) {
             display.monitors().disconnect(id);
         }
         if let Some(id) = r.report_object.borrow_mut().take() {
+            let _ = r.connection.unregister_object(id);
+        }
+        if let Some(id) = r.test_object.borrow_mut().take() {
             let _ = r.connection.unregister_object(id);
         }
         for (_, area) in r.bars.borrow_mut().drain(..) {
@@ -251,5 +284,43 @@ fn register_report_object(r: &Rc<Running>) {
     match result {
         Ok(id) => *r.report_object.borrow_mut() = Some(id),
         Err(e) => eprintln!("normandy-panel: could not register the KWin window-report object: {e}"),
+    }
+}
+
+/// The test trigger (see `TEST_ENV`). It calls `bar::open_test_menu`, which calls the right click's `bar::open_menu`.
+fn register_test_object(r: &Rc<Running>) {
+    let xml = format!(
+        r#"<node><interface name="{TEST_IFACE}"><method name="OpenMenu"><arg type="s" name="applet" direction="in"/><arg type="s" name="request_id" direction="out"/></method></interface></node>"#
+    );
+    let Ok(node) = gio::DBusNodeInfo::for_xml(&xml) else { return };
+    let Some(interface) = node.lookup_interface(TEST_IFACE) else { return };
+    let weak = Rc::downgrade(r);
+    let result = r
+        .connection
+        .register_object(TEST_PATH, &interface)
+        .method_call(move |_conn, _sender, _path, _iface, method, params, invocation| {
+            if method != "OpenMenu" {
+                invocation.return_error(gio::DBusError::UnknownMethod, "only OpenMenu is implemented");
+                return;
+            }
+            let (applet,): (String,) = params.get().unwrap_or_default();
+            let Some(r) = weak.upgrade() else {
+                invocation.return_error(gio::DBusError::Failed, "the bar is gone");
+                return;
+            };
+            let first = r.bars.borrow().first().map(|(_, area)| area.clone());
+            let Some(area) = first else {
+                invocation.return_error(gio::DBusError::Failed, "no bar yet");
+                return;
+            };
+            match bar::open_test_menu(&r.bar, &area, &r.audio, &applet) {
+                Ok(id) => invocation.return_value(Some(&(id,).to_variant())),
+                Err(e) => invocation.return_error(gio::DBusError::InvalidArgs, &e),
+            }
+        })
+        .build();
+    match result {
+        Ok(id) => *r.test_object.borrow_mut() = Some(id),
+        Err(e) => eprintln!("normandy-panel: could not register the test trigger: {e}"),
     }
 }

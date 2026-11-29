@@ -16,28 +16,28 @@
 //! hides and shows it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use gtk::cairo::{Context, LinearGradient};
-use gtk::gdk_pixbuf::Pixbuf;
+use gtk::cairo::Context;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib, Application, ApplicationWindow, DrawingArea};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
-use normandy_common::draw::{self, draw_text, Align, Rgb};
+use normandy_common::draw::{self, draw_text, Align};
 use normandy_common::kde_settings::{self, KdeSettings};
+use normandy_common::menu_client;
+use normandy_common::theme::{self, Palette};
+
+use crate::icons::IconCache;
+use crate::menus::{self, Action, Applet};
+use crate::paint::{
+    blit, build_tip, draw_clock_frame, draw_clock_text, draw_glass_floor, draw_highlight, draw_idle_cell, draw_pill,
+    draw_tinted, draw_tip, Look, Tip, TIP_DELAY_MS, TIP_ICON,
+};
 
 /// Logical height, the same as Plasma's bottom panel (`thickness=40` in plasmashellrc).
 pub const HEIGHT: i32 = 40;
-
-// The login screen's colours (/usr/share/sddm/themes/mass-effect-1, Main.qml `pal` for ME1, GlassFloor.qml).
-const MENU_BLUE: Rgb = Rgb(0x31, 0x99, 0xc6); // pal.unselected / pal.line
-const MENU_ORANGE: Rgb = Rgb(0xff, 0x91, 0x42); // pal.selected / pal.accent
-const CLOCK_WHITE: Rgb = Rgb(0xff, 0xff, 0xff);
-const DATE_BLUE_GREY: Rgb = Rgb(0x9a, 0xcb, 0xcb); // pal.help
-// Plasma recolours symbolic icons with the colour scheme's text colour: Citadel's `ink` (theme/gen_theme.py).
-const THEME_INK: Rgb = Rgb(0xcc, 0xff, 0xff);
 
 // Plasma's system tray (plasma-workspace 6.8.2, applets/systemtray/qml/main.qml) with its default settings
 // (scaleIconsToFit off, iconSpacing 2): each icon is Kirigami.Units.iconSizes.smallMedium (22) in a cell of
@@ -57,10 +57,10 @@ impl Rect {
     fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
-    fn cx(&self) -> f64 {
+    pub(crate) fn cx(&self) -> f64 {
         self.x + self.w / 2.0
     }
-    fn cy(&self) -> f64 {
+    pub(crate) fn cy(&self) -> f64 {
         self.y + self.h / 2.0
     }
 }
@@ -180,6 +180,61 @@ const KWIN: &str = "org.kde.KWin";
 const VDM_PATH: &str = "/VirtualDesktopManager";
 const VDM_IFACE: &str = "org.kde.KWin.VirtualDesktopManager";
 
+/// The notification service's public D-Bus interface (notify/dbus/io.github.terminus_star.NormandyNotify.xml). The bar talks to
+/// it over the bus only, so any program that serves that interface under this name works here.
+const NOTIFY_NAME: &str = "io.github.terminus_star.NormandyNotify";
+const NOTIFY_PATH: &str = "/io/github/terminus_star/NormandyNotify";
+const NOTIFY_IFACE: &str = "io.github.terminus_star.NormandyNotify";
+
+/// What the bell shows while the notification service runs: its `UnreadCount`, `ExpiredCount`, (S5) `Dnd` and (S6)
+/// `JobCount` / `JobPercent` properties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotifyState {
+    pub unread: u32,
+    pub expired: u32,
+    pub dnd: bool,
+    /// S6: running file copies and similar, and their average percentage (0 .. 100).
+    pub jobs: u32,
+    pub job_percent: u32,
+}
+
+/// The text of the bell's pill: the unread count, "99+" above 99 (KDE caps its bell at 99), none at 0 or without the
+/// service (`None`: the bell then looks as it always did). None in do-not-disturb too: Plasma's bell then shows only
+/// its DND icon (CompactRepresentation.qml: the "do not disturb" state comes before the "unread" one). S6: while jobs
+/// run, their count (Plasma's "active process" state comes before both).
+pub fn bell_badge(state: Option<NotifyState>) -> Option<String> {
+    match state {
+        Some(s) if s.jobs > 0 => Some(s.jobs.to_string()),
+        Some(s) if s.dnd => None,
+        Some(s) if s.unread > 99 => Some("99+".to_string()),
+        Some(s) if s.unread > 0 => Some(s.unread.to_string()),
+        _ => None,
+    }
+}
+
+/// S6: the bell's progress ring while jobs run (Plasma draws a pie chart of `jobsPercentage` around the bell,
+/// CompactRepresentation.qml): the part done, 0 .. 1; None without running jobs.
+pub fn bell_ring(state: Option<NotifyState>) -> Option<f64> {
+    state.filter(|s| s.jobs > 0).map(|s| s.job_percent.min(100) as f64 / 100.0)
+}
+
+/// The bell's icon: Plasma's `notifications-disabled-symbolic` (its CompactRepresentation's `dndIcon`; YAMIS-Citadel
+/// and Papirus have it) while do-not-disturb is on, else the plain bell.
+pub fn bell_icon(state: Option<NotifyState>) -> &'static str {
+    if state.is_some_and(|s| s.dnd) {
+        "notifications-disabled-symbolic"
+    } else {
+        "notification-inactive-symbolic"
+    }
+}
+
+/// An xdg-activation token for the bell's click, from GDK's app launch context (on Wayland it asks KWin, with the
+/// serial of the last press); "" when there is none. The history panel uses it to get the keyboard focus
+/// (`ToggleHistoryWithToken`). Asked on the press, while KWin still sees the button down.
+fn click_token(area: &DrawingArea) -> String {
+    area.display().app_launch_context().startup_notify_id(None::<&gio::AppInfo>, &[]).map(|s| s.to_string()).unwrap_or_default()
+}
+
 /// State shared by every monitor's bar.
 pub struct PanelBar {
     pub visible: Cell<bool>,
@@ -187,42 +242,58 @@ pub struct PanelBar {
     /// report. None until the first report: the bar then stays opaque.
     busy_outputs: RefCell<Option<HashSet<String>>>,
     desktops: RefCell<Desktops>,
-    /// Icon name + pixel size -> the icon from the current icon theme (None: the theme has no such icon).
-    icons: RefCell<HashMap<(String, i32), Option<Pixbuf>>>,
+    /// KDE's icon theme in the bar's own theme object, and the icons drawn from it (icons.rs).
+    icons: IconCache,
     /// KDE's System Settings choices the bar follows (kde_settings.rs), re-read when their files change.
     settings: RefCell<KdeSettings>,
-    /// The bar's own icon theme object, set to KDE's icon theme (so the HUD's other windows are not affected).
-    icon_theme: gtk::IconTheme,
+    /// The shared palette (common/src/theme.rs): the defaults, or theme.conf's colours. Read once at start.
+    palette: Palette,
     _settings_monitors: RefCell<Vec<gio::FileMonitor>>,
     connection: Option<gio::DBusConnection>,
     /// The system bus (UPower, power-profiles-daemon), for the battery tooltip.
     system: Option<gio::DBusConnection>,
     on_change: Box<dyn Fn()>,
     _subs: RefCell<Vec<gio::SignalSubscription>>,
+    /// The notification service's counts; None while its name is not on the bus.
+    notify: Cell<Option<NotifyState>>,
+    /// Its PropertiesChanged subscription, while it is there.
+    notify_subs: RefCell<Vec<gio::SignalSubscription>>,
+    /// Ends the watch on its name (gio's watcher id kept inside a closure, as notify/src/server.rs does).
+    notify_unwatch: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl Drop for PanelBar {
+    fn drop(&mut self) {
+        if let Some(unwatch) = self.notify_unwatch.borrow_mut().take() {
+            unwatch();
+        }
+    }
 }
 
 impl PanelBar {
     pub fn new(on_change: impl Fn() + 'static) -> Rc<Self> {
         let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok();
         let settings = kde_settings::load();
-        // Named right away: asking a new, unnamed IconTheme for its name crashes in the gtk4-rs binding (GTK returns
-        // NULL where the binding expects a string), so the name is never read back, only compared in `apply_settings`.
-        let icon_theme = gtk::IconTheme::new();
-        icon_theme.set_theme_name(Some(&settings.icon_theme));
+        // The theme's name is never read back from the theme object, only compared in `apply_settings` (icons.rs).
+        let icons = IconCache::new(&settings.icon_theme);
         let bar = Rc::new(Self {
             visible: Cell::new(false),
             busy_outputs: RefCell::new(None),
             desktops: RefCell::new(Desktops::default()),
-            icons: RefCell::new(HashMap::new()),
+            icons,
             settings: RefCell::new(settings),
-            icon_theme,
+            palette: theme::load("normandy-panel"),
             _settings_monitors: RefCell::new(Vec::new()),
             connection,
             system: gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok(),
             on_change: Box::new(on_change),
             _subs: RefCell::new(Vec::new()),
+            notify: Cell::new(None),
+            notify_subs: RefCell::new(Vec::new()),
+            notify_unwatch: RefCell::new(None),
         });
         bar.watch_desktops();
+        bar.watch_notify();
         let weak = Rc::downgrade(&bar);
         *bar._settings_monitors.borrow_mut() = kde_settings::watch(move || {
             if let Some(bar) = weak.upgrade() {
@@ -235,14 +306,22 @@ impl PanelBar {
 
     fn apply_settings(&self, new: KdeSettings) {
         if self.settings.borrow().icon_theme != new.icon_theme {
-            self.icon_theme.set_theme_name(Some(&new.icon_theme));
-            self.icons.borrow_mut().clear();
+            self.icons.set_theme(&new.icon_theme);
         }
         *self.settings.borrow_mut() = new;
     }
 
     fn font(&self) -> String {
         self.settings.borrow().font_family.clone()
+    }
+
+    /// What the bar's clock shows (see `draw`): hours and minutes, 12 or 24 h from KDE's locale, and the date.
+    pub fn clock_face(&self) -> normandy_common::clock::ClockFace {
+        normandy_common::clock::ClockFace {
+            shows_seconds: false,
+            use_24h: self.settings.borrow().use_24h,
+            date_format: "%d/%m/%y".into(),
+        }
     }
 
     /// Which outputs have an application window on the current desktop (from the KWin report, kwin_report.rs).
@@ -335,20 +414,17 @@ impl PanelBar {
         );
     }
 
-    fn run_menu_action(&self, action: MenuAction) {
+    /// What a chosen right-click menu entry does (the entries are in menus.rs).
+    fn run_menu_action(&self, action: Action) {
         match action {
-            MenuAction::Settings(module) => {
-                // Started detached; wait_async reaps it when the settings window is closed.
-                match gio::Subprocess::newv(&[std::ffi::OsStr::new("kcmshell6"), std::ffi::OsStr::new(module)], gio::SubprocessFlags::NONE) {
-                    Ok(child) => child.wait_async(gio::Cancellable::NONE, |_| {}),
-                    Err(e) => eprintln!("normandy-hud: could not start kcmshell6 {module}: {e}"),
-                }
-            }
-            MenuAction::AddDesktop => {
+            // Started detached; menus::spawn reaps it when the settings window is closed.
+            Action::Settings(module) => menus::spawn(&["kcmshell6", &module]),
+            Action::InfoCenter(module) => menus::spawn(&["kinfocenter", &module]),
+            Action::AddDesktop => {
                 let count = self.desktops.borrow().ids.len() as u32;
                 self.call_vdm("createDesktop", (count, format!("Desktop {}", count + 1)).to_variant());
             }
-            MenuAction::RemoveDesktop => {
+            Action::RemoveDesktop => {
                 // Plasma's pager removes the last desktop.
                 if let Some(id) = self.desktops.borrow().ids.last().cloned() {
                     if self.desktops.borrow().ids.len() > 1 {
@@ -356,12 +432,177 @@ impl PanelBar {
                     }
                 }
             }
+            Action::MuteAll { sources, mute } => menus::mute_all(sources, mute),
+            Action::Wifi(on) => {
+                if let Some(sys) = self.system.as_ref() {
+                    menus::set_network_radio(sys, "WirelessEnabled", on);
+                }
+            }
+            Action::Wwan(on) => {
+                if let Some(sys) = self.system.as_ref() {
+                    menus::set_network_radio(sys, "WwanEnabled", on);
+                }
+            }
+            Action::LoginPage => {
+                if let Some(sys) = self.system.as_ref() {
+                    menus::open_login_page(sys);
+                }
+            }
+            Action::Bluetooth(on) => {
+                if let Some(sys) = self.system.as_ref() {
+                    menus::set_bluetooth(sys, on);
+                }
+            }
+            Action::PairDevice => menus::spawn(&["bluedevil-wizard"]),
+            // The menu process is a different Wayland client, so the copy has to happen here.
+            Action::Copy(text) => menus::copy_text(&text),
+            Action::ClearNotifications => self.call_notify("ClearAll", None),
+            Action::Dnd(on) => self.set_dnd(on),
         }
+    }
+
+    /// `SetDnd(on, 0)`: on = until switched off (Plasma's middle click), off = Plasma's switch-off.
+    fn set_dnd(&self, on: bool) {
+        self.call_notify("SetDnd", Some((on, 0i64).to_variant()));
     }
 
     fn call_vdm(&self, method: &str, args: glib::Variant) {
         let Some(conn) = self.connection.as_ref() else { return };
         conn.call(Some(KWIN), VDM_PATH, VDM_IFACE, method, Some(&args), None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE, |_| {});
+    }
+
+    /// The notification service's counts (None while it is not on the bus).
+    pub fn notify_state(&self) -> Option<NotifyState> {
+        self.notify.get()
+    }
+
+    /// Watches the notification service's name: when it appears, reads its counts and follows their
+    /// PropertiesChanged; when it goes, the bell is plain again.
+    fn watch_notify(self: &Rc<Self>) {
+        let Some(conn) = self.connection.clone() else { return };
+        let (appeared, vanished) = (Rc::downgrade(self), Rc::downgrade(self));
+        let id = gio::bus_watch_name_on_connection(
+            &conn,
+            NOTIFY_NAME,
+            gio::BusNameWatcherFlags::NONE,
+            move |conn, _name, owner| {
+                if let Some(bar) = appeared.upgrade() {
+                    bar.notify_appeared(&conn, owner);
+                }
+            },
+            move |_conn, _name| {
+                let Some(bar) = vanished.upgrade() else { return };
+                bar.notify_subs.borrow_mut().clear();
+                if bar.notify.replace(None).is_some() {
+                    (bar.on_change)();
+                }
+            },
+        );
+        *self.notify_unwatch.borrow_mut() = Some(Box::new(move || gio::bus_unwatch_name(id)));
+    }
+
+    fn notify_appeared(self: &Rc<Self>, conn: &gio::DBusConnection, owner: &str) {
+        let weak = Rc::downgrade(self);
+        let sub = conn.subscribe_to_signal(
+            Some(owner),
+            Some("org.freedesktop.DBus.Properties"),
+            Some("PropertiesChanged"),
+            Some(NOTIFY_PATH),
+            Some(NOTIFY_IFACE),
+            gio::DBusSignalFlags::NONE,
+            move |s| {
+                let Some(bar) = weak.upgrade() else { return };
+                let changed = glib::VariantDict::new(Some(&s.parameters.child_value(1)));
+                let mut state = bar.notify.get().unwrap_or_default();
+                if let Some(n) = changed.lookup_value("UnreadCount", None).and_then(|v| v.get::<u32>()) {
+                    state.unread = n;
+                }
+                if let Some(n) = changed.lookup_value("ExpiredCount", None).and_then(|v| v.get::<u32>()) {
+                    state.expired = n;
+                }
+                if let Some(b) = changed.lookup_value("Dnd", None).and_then(|v| v.get::<bool>()) {
+                    state.dnd = b;
+                }
+                if let Some(n) = changed.lookup_value("JobCount", None).and_then(|v| v.get::<u32>()) {
+                    state.jobs = n;
+                }
+                if let Some(n) = changed.lookup_value("JobPercent", None).and_then(|v| v.get::<u32>()) {
+                    state.job_percent = n;
+                }
+                bar.notify.set(Some(state));
+                (bar.on_change)();
+            },
+        );
+        *self.notify_subs.borrow_mut() = vec![sub];
+        let weak = Rc::downgrade(self);
+        conn.call(
+            Some(owner),
+            NOTIFY_PATH,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            Some(&(NOTIFY_IFACE,).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            2000,
+            gio::Cancellable::NONE,
+            move |result| {
+                let Some(bar) = weak.upgrade() else { return };
+                // An older service without these properties still counts as present (counts 0).
+                let props = result.ok().map(|r| glib::VariantDict::new(Some(&r.child_value(0))));
+                let get = |name: &str| props.as_ref().and_then(|p| p.lookup_value(name, None)).and_then(|v| v.get::<u32>()).unwrap_or(0);
+                let dnd = props.as_ref().and_then(|p| p.lookup_value("Dnd", None)).and_then(|v| v.get::<bool>()).unwrap_or(false);
+                bar.notify.set(Some(NotifyState {
+                    unread: get("UnreadCount"),
+                    expired: get("ExpiredCount"),
+                    dnd,
+                    jobs: get("JobCount"),
+                    job_percent: get("JobPercent"),
+                }));
+                (bar.on_change)();
+            },
+        );
+    }
+
+    /// A fire-and-forget call to the notification service (only while it is on the bus).
+    fn call_notify(&self, method: &str, args: Option<glib::Variant>) {
+        let (Some(conn), Some(_)) = (self.connection.as_ref(), self.notify.get()) else { return };
+        conn.call(
+            Some(NOTIFY_NAME),
+            NOTIFY_PATH,
+            NOTIFY_IFACE,
+            method,
+            args.as_ref(),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            3000,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
+    /// Left click on the bell: `ToggleHistoryWithToken(output, token)` (the history panel is the service's, S4; the
+    /// click's activation token lets it take the keyboard focus, S5). A service without that method (older than S5)
+    /// gets the plain `ToggleHistory(output)` instead.
+    fn toggle_notification_history(&self, output: &str, token: &str) {
+        let (Some(conn), Some(_)) = (self.connection.as_ref(), self.notify.get()) else { return };
+        let (conn2, output2) = (conn.clone(), output.to_string());
+        conn.call(
+            Some(NOTIFY_NAME),
+            NOTIFY_PATH,
+            NOTIFY_IFACE,
+            "ToggleHistoryWithToken",
+            Some(&(output, token).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            3000,
+            gio::Cancellable::NONE,
+            move |reply| {
+                let unknown = reply.as_ref().err().and_then(gio::DBusError::remote_error).is_some_and(|e| e == "org.freedesktop.DBus.Error.UnknownMethod");
+                if unknown {
+                    conn2.call(Some(NOTIFY_NAME), NOTIFY_PATH, NOTIFY_IFACE, "ToggleHistory", Some(&(output2,).to_variant()), None, gio::DBusCallFlags::NO_AUTO_START, 3000, gio::Cancellable::NONE, |_| {});
+                }
+            },
+        );
     }
 
     /// Reads the battery tooltip's data from UPower and power-profiles-daemon, then calls `done` (on the main loop).
@@ -411,26 +652,6 @@ impl PanelBar {
                     }));
             }));
     }
-
-    /// `name` from KDE's icon theme (System Settings > Icons; YAMIS-Citadel here, inherited themes included, the same
-    /// lookup Plasma's tray does), rendered at `px` device pixels. Cached.
-    fn icon(&self, name: &str, px: i32) -> Option<Pixbuf> {
-        let key = (name.to_string(), px);
-        if let Some(hit) = self.icons.borrow().get(&key) {
-            return hit.clone();
-        }
-        let theme = &self.icon_theme;
-        let loaded = (|| {
-            if !theme.has_icon(name) {
-                return None;
-            }
-            let paintable = theme.lookup_icon(name, &[], px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
-            let path = paintable.file()?.path()?;
-            Pixbuf::from_file_at_size(path, px, px).ok()
-        })();
-        self.icons.borrow_mut().insert(key, loaded.clone());
-        loaded
-    }
 }
 
 
@@ -460,44 +681,131 @@ fn builtin_tray_icons(audio: &normandy_common::audio::Audio) -> Vec<(String, Opt
     ]
 }
 
-/// What a right-click menu entry does.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MenuAction {
-    /// Open a System Settings page on its own (`kcmshell6 <module>`), as Plasma's "Configure..." entries do.
-    Settings(&'static str),
-    /// The pager's "Add Virtual Desktop" / "Remove Virtual Desktop" (KWin's createDesktop / removeDesktop).
-    AddDesktop,
-    RemoveDesktop,
+/// Which applet's right-click menu (menus.rs) a click lands on. `tray_icon` is the clicked tray item's icon name.
+/// None for the launcher button, the pin and title buttons, and the tray's "show hidden icons" arrow (no menu).
+pub fn applet_for(hit: Hit, tray_icon: Option<&str>) -> Option<Applet> {
+    match hit {
+        Hit::Desktop(_) => Some(Applet::Pager),
+        Hit::Clock => Some(Applet::Clock),
+        Hit::Bell => Some(Applet::Notifications),
+        Hit::Tray(_) => tray_icon.and_then(Applet::from_tray_icon),
+        Hit::Launcher | Hit::Pin | Hit::TitleButton => None,
+    }
 }
 
-/// The right-click menu for what was clicked: Plasma's entries for the same applet, pointing at the same System Settings
-/// pages (those stay with KWin and System Settings, not plasmashell). `tray_icon` is the clicked tray item's icon name.
-pub fn menu_for(hit: Hit, tray_icon: Option<&str>) -> Vec<(&'static str, MenuAction)> {
-    use MenuAction::*;
-    match hit {
-        Hit::Desktop(_) => vec![
-            ("Add Virtual Desktop", AddDesktop),
-            ("Remove Virtual Desktop", RemoveDesktop),
-            ("Configure Virtual Desktops...", Settings("kcm_kwin_virtualdesktops")),
-        ],
-        Hit::Clock => vec![
-            ("Adjust Date and Time...", Settings("kcm_clock")),
-            ("Set Time Format...", Settings("kcm_regionandlang")),
-        ],
-        Hit::Bell => vec![("Configure Notifications...", Settings("kcm_notifications"))],
-        Hit::Tray(_) => match tray_icon.unwrap_or("") {
-            n if n.starts_with("audio-volume") => vec![("Configure Audio Devices...", Settings("kcm_pulseaudio"))],
-            n if n.contains("bluetooth") => vec![("Configure Bluetooth...", Settings("kcm_bluetooth"))],
-            n if n.starts_with("brightness") => vec![
-                ("Configure Night Light...", Settings("kcm_nightlight")),
-                ("Configure Display...", Settings("kcm_kscreen")),
-            ],
-            n if n.starts_with("network") => vec![("Configure Network Connections...", Settings("kcm_networkmanagement"))],
-            n if n.starts_with("battery") => vec![("Configure Energy Saving...", Settings("kcm_powerdevilprofilesconfig"))],
-            _ => Vec::new(),
-        },
-        Hit::Launcher | Hit::Pin | Hit::TitleButton => Vec::new(),
+/// The bar's layer-shell window as the compositor places it, for `menu_client` (it turns a click position in the bar
+/// into the output point the menu service wants). None until the window is on a monitor.
+fn layer_surface(area: &DrawingArea) -> Option<menu_client::LayerSurface> {
+    let window = area.root()?.downcast::<gtk::Window>().ok()?;
+    // The monitor the bar was created for; without one, the compositor put it on the first output.
+    let monitor = window.monitor().or_else(|| {
+        let monitors = gdk::Display::default()?.monitors();
+        monitors.item(0)?.downcast::<gdk::Monitor>().ok()
+    })?;
+    let geometry = monitor.geometry();
+    Some(menu_client::LayerSurface {
+        anchor_left: window.is_anchor(Edge::Left),
+        anchor_right: window.is_anchor(Edge::Right),
+        anchor_top: window.is_anchor(Edge::Top),
+        anchor_bottom: window.is_anchor(Edge::Bottom),
+        margin_left: window.margin(Edge::Left),
+        margin_right: window.margin(Edge::Right),
+        margin_top: window.margin(Edge::Top),
+        margin_bottom: window.margin(Edge::Bottom),
+        output_name: monitor.connector().map(|c| c.to_string()).unwrap_or_default(),
+        output_size: (geometry.width() as f64, geometry.height() as f64),
+    })
+}
+
+/// The arguments of the launcher's `ToggleFrom(x, y, output)`: the point on the output (output-logical px, as the menu
+/// service gets them) where the start button meets the bar's top edge, i.e. (button centre, bar top), and the output's
+/// connector. The launcher unfolds from the line at that y. (The bar's top edge, not the button rect's own top at y = 6.)
+pub fn launcher_toggle_args(surface: &menu_client::LayerSurface, bar_size: (f64, f64), launcher: Rect) -> (i32, i32, String) {
+    let (x, y) = surface.to_output(bar_size, (launcher.cx(), 0.0));
+    (x, y, surface.output_name.clone())
+}
+
+/// Left click on the start button: asks the running launcher (io.github.terminus_star.NormandyLauncher) to toggle, unfolding from the
+/// button. Asynchronous and fire-and-forget; if the launcher is not on the bus this is logged once.
+fn toggle_launcher(area: &DrawingArea, launcher: Rect) {
+    thread_local! {
+        static WARNED: Cell<bool> = const { Cell::new(false) };
     }
+    let Some(surface) = layer_surface(area) else { return };
+    let Some(root) = area.root() else { return };
+    let size = (root.width() as f64, root.height() as f64);
+    let (x, y, output) = launcher_toggle_args(&surface, size, launcher);
+    let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
+    connection.call(
+        Some("io.github.terminus_star.NormandyLauncher"),
+        "/io/github/terminus_star/NormandyLauncher/Control",
+        "io.github.terminus_star.NormandyLauncher.Control",
+        "ToggleFrom",
+        Some(&(x, y, output.as_str()).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        3000,
+        gio::Cancellable::NONE,
+        |reply| {
+            if let Err(e) = reply {
+                if !WARNED.with(|w| w.replace(true)) {
+                    eprintln!("normandy-panel: the launcher is not available ({e}); the start button does nothing until it runs");
+                }
+            }
+        },
+    );
+}
+
+/// Opens the right-click menu of `applet` at the point (`x`, `y`) of `area`. The one code path of a real right click
+/// and of the test trigger (lib.rs `OpenMenu`). The menu's state (muted devices, radios...) is read first, so the
+/// menu appears a few milliseconds after the click. `request_id` is a `menu_client::reserve_id()` when the caller
+/// needs to know the id beforehand.
+pub fn open_menu(bar: &Rc<PanelBar>, area: &DrawingArea, applet: Applet, x: f64, y: f64, request_id: Option<String>) {
+    let (bar, area) = (Rc::clone(bar), area.clone());
+    glib::spawn_future_local(async move {
+        let state = menus::BarState {
+            desktops: bar.desktops.borrow().ids.len(),
+            use_24h: bar.settings.borrow().use_24h,
+            notifications_expired: bar.notify.get().map(|s| s.expired),
+            notifications_dnd: bar.notify.get().map(|s| s.dnd),
+        };
+        let items = menus::items_for(applet, bar.system.as_ref(), &state).await;
+        let Some(surface) = layer_surface(&area) else { return };
+        let on_choice = {
+            let bar = Rc::clone(&bar);
+            move |id: &str| {
+                if let Some(action) = Action::parse(id) {
+                    bar.run_menu_action(action);
+                }
+            }
+        };
+        match request_id.or_else(menu_client::reserve_id) {
+            Some(id) => menu_client::popup_as(id, &area, &surface, x, y, &items, on_choice),
+            None => eprintln!("normandy-panel: no session bus, no menu"),
+        }
+    });
+}
+
+/// TEST ONLY (lib.rs registers it when NORMANDY_PANEL_TEST_MENUS is set): opens the menu of the applet called `name`
+/// (menus::Applet::ALL) by the same `open_menu` a right click calls, at the middle of that applet's slot, and returns
+/// the request id so the caller can close the menu again with the service's Close.
+pub fn open_test_menu(bar: &Rc<PanelBar>, area: &DrawingArea, audio: &normandy_common::audio::Audio, name: &str) -> Result<String, String> {
+    let applet = Applet::from_name(name).ok_or_else(|| format!("unknown applet {name:?}"))?;
+    let (l, tray) = {
+        let d = bar.desktops.borrow();
+        let tray = builtin_tray_icons(audio);
+        (layout(area.width() as f64, d.ids.len(), d.rows, tray.len()), tray)
+    };
+    let slot = match applet {
+        Applet::Pager => l.desktops.first().copied(),
+        Applet::Clock => Some(l.clock),
+        Applet::Notifications => Some(l.bell),
+        _ => tray.iter().position(|(icon, _)| Applet::from_tray_icon(icon) == Some(applet)).and_then(|i| l.tray.get(i).copied()),
+    }
+    .ok_or_else(|| format!("no {name} slot in the bar"))?;
+    let id = menu_client::reserve_id().ok_or("no session bus")?;
+    open_menu(bar, area, applet, slot.cx(), slot.cy(), Some(id.clone()));
+    Ok(id)
 }
 
 /// What the battery tooltip needs: UPower's DisplayDevice (the combined laptop battery), whether the machine runs on
@@ -682,8 +990,8 @@ pub fn create_window(
         tip_area.set_draw_func(move |area, cr, _w, _h| {
             if let Some(t) = tip.borrow().as_ref() {
                 let scale = area.scale_factor().max(1) as f64;
-                let icon = bar.icon(&t.icon, (TIP_ICON * scale).round() as i32);
-                draw_tip(cr, t, icon.as_ref(), scale);
+                let icon = bar.icons.get(&t.icon, (TIP_ICON * scale).round() as i32);
+                draw_tip(cr, t, icon.as_ref(), scale, &bar.palette);
             }
         });
     }
@@ -719,6 +1027,10 @@ pub fn create_window(
             hover.set(hit);
             area.queue_draw();
             hide_tip();
+            // No tooltip while a right-click menu has the pointer.
+            if menu_client::is_open() {
+                return;
+            }
             // Only the battery has a tooltip so far.
             let battery = builtin_tray_icons(&audio).iter().position(|(name, _)| name.starts_with("battery"));
             let (Some(Hit::Tray(i)), Some(b)) = (hit, battery) else { return };
@@ -737,8 +1049,9 @@ pub fn create_window(
                 bar.fetch_battery(move |info| {
                     let (main, sub) = battery_tooltip_text(&info);
                     let icon = builtin_tray_icons_battery_name(&info);
-                    let (font, pt) = (for_font.font(), for_font.settings.borrow().font_pt);
-                    let t = build_tip(&icon, &main, &sub, &font, pt);
+                    let pt = for_font.settings.borrow().font_pt;
+                    let family = for_font.font();
+                    let t = build_tip(&icon, &main, &sub, &family, pt);
                     let left = (slot_cx - t.w / 2.0).clamp(4.0, (bar_width - t.w - 4.0).max(4.0));
                     tip_area.set_content_width(t.w as i32);
                     tip_area.set_content_height(t.h as i32);
@@ -764,116 +1077,50 @@ pub fn create_window(
     }
     area.add_controller(motion);
 
-    // The right-click menu: its own small layer window above the clicked item. It takes the keyboard while open
-    // (Escape closes it) and closes when it loses focus (a click anywhere else), or after an entry is picked.
-    let menu: Rc<RefCell<Vec<(&'static str, MenuAction)>>> = Rc::new(RefCell::new(Vec::new()));
-    let menu_hover: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
-    let menu_window = ApplicationWindow::builder().application(app).title("Normandy Panel Menu").decorated(false).build();
-    menu_window.add_css_class("normandy");
-    menu_window.init_layer_shell();
-    menu_window.set_monitor(monitor);
-    menu_window.set_namespace(Some("normandy-panel-menu"));
-    menu_window.set_layer(Layer::Overlay);
-    menu_window.set_keyboard_mode(KeyboardMode::OnDemand);
-    menu_window.set_anchor(Edge::Bottom, true);
-    menu_window.set_anchor(Edge::Left, true);
-    menu_window.set_exclusive_zone(-1);
-    menu_window.set_margin(Edge::Bottom, HEIGHT + 4);
-    let menu_area = DrawingArea::new();
-    menu_area.add_css_class("normandy-area");
-    {
-        let (menu, menu_hover, bar) = (Rc::clone(&menu), Rc::clone(&menu_hover), Rc::clone(&bar));
-        menu_area.set_draw_func(move |_area, cr, w, h| {
-            draw_menu(cr, w as f64, h as f64, &menu.borrow(), menu_hover.get(), &bar);
-        });
-    }
-    {
-        let motion = gtk::EventControllerMotion::new();
-        let (menu, menu_hover) = (Rc::clone(&menu), Rc::clone(&menu_hover));
-        motion.connect_motion(move |controller, _x, y| {
-            let row = menu_row_at(y, menu.borrow().len());
-            if row != menu_hover.get() {
-                menu_hover.set(row);
-                if let Some(w) = controller.widget() {
-                    w.queue_draw();
-                }
-            }
-        });
-        menu_area.add_controller(motion);
-    }
-    {
-        let pick = gtk::GestureClick::new();
-        let (menu, bar, menu_window) = (Rc::clone(&menu), Rc::clone(&bar), menu_window.clone());
-        pick.connect_released(move |_gesture, _n, _x, y| {
-            let chosen = menu_row_at(y, menu.borrow().len()).map(|i| menu.borrow()[i].1);
-            menu_window.set_visible(false);
-            if let Some(action) = chosen {
-                bar.run_menu_action(action);
-            }
-        });
-        menu_area.add_controller(pick);
-    }
-    {
-        let keys = gtk::EventControllerKey::new();
-        let to_close = menu_window.clone();
-        keys.connect_key_pressed(move |_c, key, _code, _mods| {
-            if key == gdk::Key::Escape {
-                to_close.set_visible(false);
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
-        });
-        menu_window.add_controller(keys);
-    }
-    menu_window.connect_is_active_notify(|w| {
-        if !w.is_active() {
-            w.set_visible(false);
-        }
-    });
-    menu_window.set_child(Some(&menu_area));
-    window.connect_destroy({
-        let menu_window = menu_window.clone();
-        move |_| menu_window.destroy()
-    });
-
+    // The right-click menu is drawn by the Qt menu service (normandy-menu), see `open_menu`.
     let click = gtk::GestureClick::new();
     click.set_button(0);
+    // S5: the bell's activation token, asked on the press (KWin checks the press serial) and used on the release.
+    let bell_token: Rc<RefCell<Option<String>>> = Rc::default();
+    {
+        let (bar, bell_token, current_layout) = (Rc::clone(&bar), Rc::clone(&bell_token), current_layout.clone());
+        click.connect_pressed(move |gesture, _n, x, y| {
+            let Some(area) = gesture.widget().and_then(|w| w.downcast::<DrawingArea>().ok()) else { return };
+            let on_bell = gesture.current_button() == 1 && hit_at(&current_layout(&area), x, y) == Some(Hit::Bell);
+            *bell_token.borrow_mut() = (on_bell && bar.notify_state().is_some()).then(|| click_token(&area));
+        });
+    }
     {
         let (bar, audio, hide_tip) = (Rc::clone(&bar), Rc::clone(&audio), hide_tip.clone());
         click.connect_released(move |gesture, _n, x, y| {
             let Some(area) = gesture.widget().and_then(|w| w.downcast::<DrawingArea>().ok()) else { return };
             let l = current_layout(&area);
             let hit = hit_at(&l, x, y);
+            let token = bell_token.borrow_mut().take().unwrap_or_default();
             match (gesture.current_button(), hit) {
                 (1, Some(Hit::Desktop(i))) => bar.switch_desktop(i),
+                (1, Some(Hit::Launcher)) => toggle_launcher(&area, l.launcher),
+                // Only while the notification service runs; without it a left click does nothing, as before.
+                (1, Some(Hit::Bell)) => {
+                    let output = layer_surface(&area).map(|s| s.output_name).unwrap_or_default();
+                    bar.toggle_notification_history(&output, &token);
+                }
+                // S5, Plasma's bell: a middle click toggles do-not-disturb (on = until switched off).
+                (2, Some(Hit::Bell)) => {
+                    if let Some(s) = bar.notify_state() {
+                        bar.set_dnd(!s.dnd);
+                    }
+                }
                 (3, Some(hit)) => {
                     let tray = builtin_tray_icons(&audio);
                     let tray_icon = match hit {
                         Hit::Tray(i) => tray.get(i).map(|(name, _)| name.as_str()),
                         _ => None,
                     };
-                    let entries = menu_for(hit, tray_icon);
-                    if entries.is_empty() {
-                        return;
-                    }
+                    let Some(applet) = applet_for(hit, tray_icon) else { return };
                     hide_tip();
-                    let (w, h) = menu_size(&entries, &bar.font(), bar.settings.borrow().font_pt);
-                    let anchor_cx = match hit {
-                        Hit::Desktop(i) => l.desktops[i].cx(),
-                        Hit::Tray(i) => l.tray[i].cx(),
-                        Hit::Clock => l.clock.cx(),
-                        Hit::Bell => l.bell.cx(),
-                        _ => x,
-                    };
-                    let left = (anchor_cx - w / 2.0).clamp(4.0, (area.width() as f64 - w - 4.0).max(4.0));
-                    *menu.borrow_mut() = entries;
-                    menu_hover.set(None);
-                    menu_area.set_content_width(w as i32);
-                    menu_area.set_content_height(h as i32);
-                    menu_window.set_default_size(w as i32, h as i32);
-                    menu_window.set_margin(Edge::Left, left.round() as i32);
-                    menu_area.queue_draw();
-                    menu_window.set_visible(true);
+                    // The Qt menu service draws it (menu/); the same function the test trigger calls.
+                    open_menu(&bar, &area, applet, x, y, None);
                 }
                 _ => {}
             }
@@ -895,23 +1142,24 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
     let tray = builtin_tray_icons(audio);
     let l = layout(width, desktops.ids.len(), desktops.rows, tray.len());
     let px = |logical: f64| (logical * scale).round() as i32;
+    let pal = &bar.palette;
 
     if !transparent {
-        draw_glass_floor(cr, width, HEIGHT as f64);
+        draw_glass_floor(cr, width, HEIGHT as f64, pal);
     }
 
     for &x in &l.separators {
-        draw::set_source(cr, MENU_ORANGE, 0.9);
+        draw::set_source(cr, pal.accent, 0.9);
         cr.set_line_width(3.0);
         cr.move_to(x, 10.0);
         cr.line_to(x, HEIGHT as f64 - 11.0);
         let _ = cr.stroke();
     }
 
-    // Hover: the login menu's selection band behind whatever the pointer is over.
+    // Hover: the game's orange selection bar behind whatever the pointer is over (the pager's cells draw their own below).
     let hovered_rect = match hover {
         Some(Hit::Launcher) => Some(l.launcher),
-        Some(Hit::Desktop(i)) => l.desktops.get(i).copied(),
+        Some(Hit::Desktop(_)) => None,
         Some(Hit::Pin) => Some(l.pin),
         Some(Hit::TitleButton) => Some(l.title_button),
         Some(Hit::Tray(i)) => l.tray.get(i).copied(),
@@ -920,11 +1168,11 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
         None => None,
     };
     if let Some(r) = hovered_rect {
-        draw_highlight(cr, r);
+        draw_highlight(cr, r, Look::Hover, pal);
     }
 
     let icon = |name: &str, r: Rect, size: f64| {
-        if let Some(pixbuf) = bar.icon(name, px(size)) {
+        if let Some(pixbuf) = bar.icons.get(name, px(size)) {
             blit(cr, &pixbuf, Rect { x: r.cx() - size / 2.0, y: r.cy() - size / 2.0, w: size, h: size }, 1.0, scale);
         }
     };
@@ -932,55 +1180,73 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
     // The pin applet (org.kde.olib.pinpanel, CompactRepresentation.qml) shows window-pin-symbolic while unpinned.
     // These breeze symbolic icons carry wide built-in padding, so their boxes are sized to give Plasma's measured glyph
     // sizes (pin 22, title button 13, bell 22 px), not the applets' nominal icon sizes.
-    if let Some(pixbuf) = bar.icon("window-pin-symbolic", px(30.0)) {
-        draw_tinted(cr, &pixbuf, l.pin, 30.0, THEME_INK, scale);
+    if let Some(pixbuf) = bar.icons.get("window-pin-symbolic", px(30.0)) {
+        draw_tinted(cr, &pixbuf, l.pin, 30.0, pal.icon_ink, scale);
     }
     // Breeze's symbolic icons (this one comes from breeze-dark, which YAMIS-Citadel inherits) are drawn in a dark
     // default colour that Plasma recolours; draw its shape filled with the menu's light text colour instead.
-    if let Some(pixbuf) = bar.icon("window-maximize-symbolic", px(26.0)) {
-        draw_tinted(cr, &pixbuf, l.title_button, 26.0, THEME_INK, scale);
+    if let Some(pixbuf) = bar.icons.get("window-maximize-symbolic", px(26.0)) {
+        draw_tinted(cr, &pixbuf, l.title_button, 26.0, pal.icon_ink, scale);
     }
-    icon("notification-inactive-symbolic", l.bell, 36.0);
+    icon(bell_icon(bar.notify_state()), l.bell, 36.0);
     for ((name, _), r) in tray.iter().zip(&l.tray) {
         icon(name, *r, TRAY_ICON);
     }
     // The battery's percentage in a small outlined pill over the lower half of the icon, like Plasma's.
     for ((_, label), r) in tray.iter().zip(&l.tray) {
         if let Some(label) = label {
-            let w = draw::measure_text_width(cr, label, font, 8.5);
-            let (x, y, h) = (r.cx() - w / 2.0, r.cy() + 1.0, 11.0);
-            rounded_rect(cr, x, y, w, h, 5.0);
-            cr.set_source_rgba(0.02, 0.05, 0.10, 0.75);
-            let _ = cr.fill_preserve();
-            draw::set_source(cr, MENU_BLUE, 0.9);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
-            draw_text(cr, label, r.cx(), y + 1.0, 8.5, Align::Center, font, CLOCK_WHITE, 1.0);
+            draw_pill(cr, label, r, font, pal);
         }
     }
+    // The bell's unread count in the same pill, only while the notification service runs (KDE's count, research
+    // 4.12 in docs/research-kde-notifications.md).
+    // S6: while jobs run, a thin ring around the bell: the faint track, the part done from the top, clockwise.
+    if let Some(done) = bell_ring(bar.notify_state()) {
+        let (cx, cy, r) = (l.bell.cx(), l.bell.cy(), l.bell.w / 2.0 - 1.0);
+        let _ = cr.save();
+        cr.set_line_width(2.0);
+        cr.new_sub_path();
+        cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+        draw::set_source(cr, pal.pill_track, 0.6);
+        let _ = cr.stroke();
+        if done > 0.0 {
+            let top = -std::f64::consts::FRAC_PI_2;
+            cr.new_sub_path();
+            cr.arc(cx, cy, r, top, top + done * std::f64::consts::TAU);
+            draw::set_source(cr, pal.clock_text, 1.0);
+            let _ = cr.stroke();
+        }
+        let _ = cr.restore();
+    }
+    if let Some(badge) = bell_badge(bar.notify_state()) {
+        draw_pill(cr, &badge, &l.bell, font, pal);
+    }
 
-    // Pager: the current desktop on the orange band with orange text, the others in the menu's blue.
+    // Pager, by the game's selection rule: hover is the orange bar, the current desktop the pale cyan one (hover wins over
+    // it, as on the launcher's tabs), the others the idle category tab.
     let current = desktops.current_index();
     for (i, r) in l.desktops.iter().enumerate() {
-        let selected = Some(i) == current;
-        if selected {
-            draw_highlight(cr, *r);
+        let look = if hover == Some(Hit::Desktop(i)) {
+            Some(Look::Hover)
+        } else if Some(i) == current {
+            Some(Look::Selected)
+        } else {
+            None
+        };
+        match look {
+            Some(look) => draw_highlight(cr, *r, look, pal),
+            None => draw_idle_cell(cr, *r, pal),
         }
-        // Each cell's thin outline, as Plasma's pager draws it (in the login menu's blue); the highlighted cell keeps the
-        // highlight's own orange edge instead.
-        if !selected {
-        draw::set_source(cr, MENU_BLUE, 0.7);
-        cr.set_line_width(1.0);
-        cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
-        let _ = cr.stroke();
-        }
-        // light text on the highlight, as in Kvantum's menus ([MenuItem] text.focus.color)
-        let color = if selected { THEME_INK } else { MENU_BLUE };
+        let color = match look {
+            Some(Look::Hover) => pal.pager_hover_text,
+            Some(Look::Selected) => pal.selected_text,
+            None => pal.pager_text,
+        };
         draw_text(cr, &(i + 1).to_string(), r.cx(), r.y + (r.h - 11.0) / 2.0, 11.0, Align::Center, font, color, 1.0);
     }
 
     // The clock's frame, Plasma's shape (top corners cut, open at the screen edge) in the login menu's blue.
-    draw_clock_frame(cr, l.clock);
+    draw_clock_frame(cr, l.clock, pal);
 
     // Clock: white time over the blue-grey date, like the login screen's clock.
     if let Ok(now) = glib::DateTime::now_local() {
@@ -988,281 +1254,8 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
         let time_format = if use_24h { "%H:%M" } else { "%l:%M %p" };
         let time = now.format(time_format).map(|s| s.trim().to_string()).unwrap_or_default();
         let date = now.format("%d/%m/%y").map(|s| s.to_string()).unwrap_or_default();
-        // Plasma's clock text is centred 5 px right of its frame's centre (measured).
-        let cx = l.clock.cx() + 5.0;
-        draw_text(cr, &time, cx, 7.0, 17.5, Align::Center, font, CLOCK_WHITE, 1.0);
-        draw_text(cr, &date, cx, 25.0, 14.0, Align::Center, font, DATE_BLUE_GREY, 1.0);
+        draw_clock_text(cr, l.clock, &time, &date, font, pal);
     }
-}
-
-/// The login screen's glass floor (GlassFloor.qml) flattened to a strip: dark navy, a blue glow growing toward the
-/// bottom, and the metallic rim along the top edge, brightest in the middle.
-fn draw_glass_floor(cr: &Context, w: f64, h: f64) {
-    cr.rectangle(0.0, 0.0, w, h);
-    cr.set_source_rgba(2.0 / 255.0, 8.0 / 255.0, 28.0 / 255.0, 0.78);
-    let _ = cr.fill();
-
-    let glow = LinearGradient::new(0.0, 0.0, 0.0, h);
-    glow.add_color_stop_rgba(0.0, 80.0 / 255.0, 140.0 / 255.0, 225.0 / 255.0, 0.10);
-    glow.add_color_stop_rgba(0.55, 70.0 / 255.0, 145.0 / 255.0, 235.0 / 255.0, 0.26);
-    glow.add_color_stop_rgba(1.0, 60.0 / 255.0, 150.0 / 255.0, 255.0 / 255.0, 0.42);
-    cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.set_source(&glow);
-    let _ = cr.fill();
-
-    let rim = LinearGradient::new(0.0, 0.0, w, 0.0);
-    rim.add_color_stop_rgba(0.0, 150.0 / 255.0, 185.0 / 255.0, 230.0 / 255.0, 0.20);
-    rim.add_color_stop_rgba(0.5, 190.0 / 255.0, 215.0 / 255.0, 245.0 / 255.0, 0.55);
-    rim.add_color_stop_rgba(1.0, 150.0 / 255.0, 185.0 / 255.0, 230.0 / 255.0, 0.25);
-    cr.set_line_width(2.0);
-    cr.move_to(0.0, 1.0);
-    cr.line_to(w, 1.0);
-    let _ = cr.set_source(&rim);
-    let _ = cr.stroke();
-}
-
-// The right-click menu, in the login screen's style: dark glass with the metallic rim, rows in the menu's blue, the
-// hovered row in orange on the highlight band.
-const MENU_ROW: f64 = 26.0;
-/// Kvantum's [Menu] frame is 14 px on every side; the rows sit inside it (less the cut, which only touches corners).
-const MENU_PAD: f64 = 8.0;
-/// The size of the cut corners (Kvantum's tooltip corner pieces, 14 px).
-const MENU_CUT: f64 = 14.0;
-/// Points to logical pixels (Qt's 96-dpi convention: 1 pt = 4/3 px).
-fn pt_px(pt: f64) -> f64 {
-    pt * 4.0 / 3.0
-}
-
-fn menu_size(entries: &[(&'static str, MenuAction)], font: &str, pt: f64) -> (f64, f64) {
-    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).expect("1x1 surface");
-    let cr = Context::new(&surface).expect("context");
-    let text_w = entries.iter().map(|(label, _)| draw::measure_text_width(&cr, label, font, pt_px(pt))).fold(0.0, f64::max);
-    ((text_w + 2.0 * MENU_PAD + 24.0).ceil(), (entries.len() as f64 * MENU_ROW + 2.0 * MENU_PAD).ceil())
-}
-
-fn draw_menu(cr: &Context, w: f64, h: f64, entries: &[(&'static str, MenuAction)], hovered: Option<usize>, bar: &PanelBar) {
-    let (font, size) = (bar.font(), pt_px(bar.settings.borrow().font_pt));
-    // The shape of the theme's Qt menus (active Kvantum theme MassEffectCitadel-KvFlat: [Menu] draws its "tooltip"
-    // frame): top-left and bottom-right corners cut by a 14-px diagonal with nothing beyond it, and a 1-px #1F5C7C
-    // border. Filled with the login screen's glass instead of Kvantum's navy, as you asked.
-    let cut = MENU_CUT;
-    let path = |cr: &Context| {
-        cr.new_path();
-        cr.move_to(cut, 0.5);
-        cr.line_to(w - 0.5, 0.5);
-        cr.line_to(w - 0.5, h - cut);
-        cr.line_to(w - cut, h - 0.5);
-        cr.line_to(0.5, h - 0.5);
-        cr.line_to(0.5, cut);
-        cr.close_path();
-    };
-    path(cr);
-    cr.set_source_rgba(2.0 / 255.0, 8.0 / 255.0, 28.0 / 255.0, 0.92);
-    let _ = cr.fill();
-    let glow = LinearGradient::new(0.0, 0.0, 0.0, h);
-    glow.add_color_stop_rgba(0.0, 80.0 / 255.0, 140.0 / 255.0, 225.0 / 255.0, 0.10);
-    glow.add_color_stop_rgba(1.0, 60.0 / 255.0, 150.0 / 255.0, 255.0 / 255.0, 0.30);
-    path(cr);
-    let _ = cr.set_source(&glow);
-    let _ = cr.fill();
-    path(cr);
-    cr.set_source_rgb(0x1F as f64 / 255.0, 0x5C as f64 / 255.0, 0x7C as f64 / 255.0);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-    for (i, (label, _)) in entries.iter().enumerate() {
-        let row = Rect { x: 6.0, y: MENU_PAD + i as f64 * MENU_ROW, w: w - 12.0, h: MENU_ROW };
-        let selected = hovered == Some(i);
-        if selected {
-            draw_highlight(cr, row);
-        }
-        // light text on the highlight, as in Kvantum's menus ([MenuItem] text.focus.color)
-        let color = if selected { THEME_INK } else { MENU_BLUE };
-        draw_text(cr, label, MENU_PAD + 10.0, row.y + (MENU_ROW - size) / 2.0, size, Align::Left, &font, color, 1.0);
-    }
-}
-
-fn menu_row_at(y: f64, count: usize) -> Option<usize> {
-    let i = ((y - MENU_PAD) / MENU_ROW).floor();
-    (i >= 0.0 && (i as usize) < count).then_some(i as usize)
-}
-
-// Plasma's default tooltip (libplasma 6.8 DefaultToolTip.qml) at the user's font (kdeglobals: Slider 10 pt):
-// largeSpacing 8 around, a 32-px (iconSizes.medium) icon, gridUnit (~18) between icon and text, text at most
-// 20 gridUnits wide; the main line a level-3 heading (1.15 x 10 pt, normal weight), the lines below at 0.75 opacity.
-const TIP_PAD: f64 = 8.0;
-const TIP_ICON: f64 = 32.0;
-const TIP_GAP: f64 = 18.0;
-const TIP_TEXT_MAX: f64 = 360.0;
-const TIP_HEADING_LINE: f64 = 21.0;
-const TIP_BODY_LINE: f64 = 18.0;
-/// Kirigami.Units.toolTipDelay, at normal animation speed.
-const TIP_DELAY_MS: f64 = 700.0;
-
-/// What a tooltip shows: icon name, main line, lines below (already wrapped), and its size.
-#[derive(Clone, Debug, Default)]
-struct Tip {
-    icon: String,
-    font: String,
-    heading_px: f64,
-    body_px: f64,
-    main: String,
-    lines: Vec<String>,
-    w: f64,
-    h: f64,
-}
-
-/// Wraps `text` (paragraphs separated by newlines) into lines no wider than `max` at `size` px.
-fn wrap_lines(cr: &Context, text: &str, font: &str, size: f64, max: f64) -> Vec<String> {
-    let mut out = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && draw::measure_text_width(cr, &candidate, font, size) > max {
-                out.push(std::mem::take(&mut line));
-                line = word.to_string();
-            } else {
-                line = candidate;
-            }
-        }
-        if !line.is_empty() {
-            out.push(line);
-        }
-    }
-    out
-}
-
-/// `font` / `pt`: KDE's UI font; the heading is a level-3 Kirigami heading (1.15 x the font's size).
-fn build_tip(icon: &str, main: &str, sub: &str, font: &str, pt: f64) -> Tip {
-    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).expect("1x1 surface");
-    let cr = Context::new(&surface).expect("context");
-    let (heading_px, body_px) = (pt_px(pt * 1.15), pt_px(pt));
-    let lines = wrap_lines(&cr, sub, font, body_px, TIP_TEXT_MAX);
-    let text_w = lines
-        .iter()
-        .map(|l| draw::measure_text_width(&cr, l, font, body_px))
-        .fold(draw::measure_text_width(&cr, main, font, heading_px), f64::max)
-        .min(TIP_TEXT_MAX);
-    let text_h = TIP_HEADING_LINE + lines.len() as f64 * TIP_BODY_LINE;
-    Tip {
-        icon: icon.to_string(),
-        font: font.to_string(),
-        heading_px,
-        body_px,
-        main: main.to_string(),
-        lines,
-        w: (TIP_PAD * 2.0 + TIP_ICON + TIP_GAP + text_w).ceil(),
-        h: (TIP_PAD * 2.0 + text_h.max(TIP_ICON)).ceil(),
-    }
-}
-
-/// Plasma's tooltip frame in the user's Plasma style (theme/gen_plasma_style.py, widgets/tooltip): all four corners cut
-/// (chamfer 8, a visible cut of ~6.5), the taskbar's blue gradient at 90 %, a 2-px border at 85 %.
-fn draw_tip(cr: &Context, tip: &Tip, icon: Option<&Pixbuf>, scale: f64) {
-    let (w, h, cut) = (tip.w, tip.h, 6.5);
-    let (x0, y0, x1, y1) = (1.0, 1.0, w - 1.0, h - 1.0);
-    cr.new_path();
-    cr.move_to(x0 + cut, y0);
-    cr.line_to(x1 - cut, y0);
-    cr.line_to(x1, y0 + cut);
-    cr.line_to(x1, y1 - cut);
-    cr.line_to(x1 - cut, y1);
-    cr.line_to(x0 + cut, y1);
-    cr.line_to(x0, y1 - cut);
-    cr.line_to(x0, y0 + cut);
-    cr.close_path();
-    let fill = LinearGradient::new(0.0, 0.0, 0.0, h);
-    fill.add_color_stop_rgba(0.0, 4.0 / 255.0, 38.0 / 255.0, 89.0 / 255.0, 0.9);
-    fill.add_color_stop_rgba(1.0, 4.0 / 255.0, 67.0 / 255.0, 137.0 / 255.0, 0.9);
-    let _ = cr.set_source(&fill);
-    let _ = cr.fill_preserve();
-    cr.set_source_rgba(56.0 / 255.0, 140.0 / 255.0, 182.0 / 255.0, 0.85);
-    cr.set_line_width(2.0);
-    let _ = cr.stroke();
-
-    let text_h = TIP_HEADING_LINE + tip.lines.len() as f64 * TIP_BODY_LINE;
-    let content_h = text_h.max(TIP_ICON);
-    if let Some(pixbuf) = icon {
-        let r = Rect { x: TIP_PAD, y: TIP_PAD + (content_h - TIP_ICON) / 2.0, w: TIP_ICON, h: TIP_ICON };
-        blit(cr, pixbuf, r, 1.0, scale);
-    }
-    let x = TIP_PAD + TIP_ICON + TIP_GAP;
-    let mut y = TIP_PAD + (content_h - text_h) / 2.0;
-    draw_text(cr, &tip.main, x, y + 2.0, tip.heading_px, Align::Left, &tip.font, THEME_INK, 1.0);
-    y += TIP_HEADING_LINE;
-    for line in &tip.lines {
-        draw_text(cr, line, x, y + 2.0, tip.body_px, Align::Left, &tip.font, THEME_INK, 0.75);
-        y += TIP_BODY_LINE;
-    }
-}
-
-/// The clock's frame: measured on Plasma's panel (x width-158.5 to width-53.5, top corners cut by 5), a 2-px line in
-/// the login menu's blue over a faint dark fill, open along the bottom screen edge.
-fn draw_clock_frame(cr: &Context, r: Rect) {
-    let (x0, x1, top, bottom, cut) = (r.x - 2.25, r.x + r.w + 0.75, 1.5, HEIGHT as f64 + 1.0, 5.0);
-    cr.new_path();
-    cr.move_to(x0, bottom);
-    cr.line_to(x0, top + cut);
-    cr.line_to(x0 + cut, top);
-    cr.line_to(x1 - cut, top);
-    cr.line_to(x1, top + cut);
-    cr.line_to(x1, bottom);
-    cr.set_source_rgba(0.02, 0.06, 0.14, 0.35);
-    let _ = cr.fill_preserve();
-    draw::set_source(cr, MENU_BLUE, 0.9);
-    cr.set_line_width(2.0);
-    let _ = cr.stroke();
-}
-
-fn rounded_rect(cr: &Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
-    let r = radius.min(w / 2.0).min(h / 2.0);
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(x + r, y + h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    cr.arc(x + r, y + r, r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
-    cr.close_path();
-}
-
-/// Draws `pixbuf` into `r` at full output resolution: resampled to `r` x `scale` device pixels (cached) and marked
-/// with that scale, so when GTK replays this frame at the output's scale the image keeps all its pixels. (The HUD's
-/// `draw_scaled_pixbuf` asks cairo for the scale, which is 1 inside a GTK4 draw function, so its images come out at
-/// half resolution on a scale-2 screen.)
-fn blit(cr: &Context, pixbuf: &Pixbuf, r: Rect, alpha: f64, scale: f64) {
-    let (pw, ph) = ((r.w * scale).round().max(1.0) as i32, (r.h * scale).round().max(1.0) as i32);
-    let Some(surface) = draw::scaled_surface(pixbuf, pw, ph) else { return };
-    surface.set_device_scale(scale, scale);
-    let _ = cr.save();
-    let _ = cr.set_source_surface(&surface, r.x, r.y);
-    let _ = cr.paint_with_alpha(alpha);
-    let _ = cr.restore();
-}
-
-/// Draws `pixbuf`'s shape (its alpha) centred in `r`, filled with `color`: how symbolic icons get recoloured.
-fn draw_tinted(cr: &Context, pixbuf: &Pixbuf, r: Rect, size: f64, color: Rgb, scale: f64) {
-    let px = (size * scale).round() as i32;
-    let Some(surface) = draw::scaled_surface(pixbuf, px, px) else {
-        return;
-    };
-    surface.set_device_scale(scale, scale);
-    draw::set_source(cr, color, 1.0);
-    let _ = cr.mask_surface(&surface, r.cx() - size / 2.0, r.cy() - size / 2.0);
-}
-
-/// The highlight of the theme's Qt menus, copied from the active Kvantum theme (MassEffectCitadel-KvFlat, [MenuItem]
-/// draws the "button" element; a highlighted item is its toggled state): a vertical gradient #744A2C -> #533D32, a
-/// 1-px #FF9241 border with slightly rounded corners, opaque. Colours checked against a screenshot of a Kvantum menu.
-fn draw_highlight(cr: &Context, r: Rect) {
-    let (x, y, w, h) = (r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
-    rounded_rect(cr, x, y, w, h, 2.0);
-    let fill = LinearGradient::new(0.0, r.y, 0.0, r.y + r.h);
-    fill.add_color_stop_rgb(0.0, 0x74 as f64 / 255.0, 0x4A as f64 / 255.0, 0x2C as f64 / 255.0);
-    fill.add_color_stop_rgb(1.0, 0x53 as f64 / 255.0, 0x3D as f64 / 255.0, 0x32 as f64 / 255.0);
-    let _ = cr.set_source(&fill);
-    let _ = cr.fill_preserve();
-    draw::set_source(cr, MENU_ORANGE, 1.0);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
 }
 
 #[cfg(test)]
@@ -1327,7 +1320,8 @@ mod tests {
     }
 
     /// Renders a sample battery tooltip at scale 2 (no icon: the icon theme needs a display) to
-    /// scratch/tooltip-preview.png.   cargo test --release tooltip_preview -- --ignored
+    /// scratch/panel-me1/tooltip-preview.png (the repository's scratch/, as me1_preview).
+    ///   cargo test --release -p normandy-panel tooltip_preview -- --ignored
     #[test]
     #[ignore]
     fn tooltip_preview() {
@@ -1348,32 +1342,152 @@ mod tests {
             let cr = Context::new(&surface).unwrap();
             cr.set_source_rgb(0.03, 0.04, 0.10); // a dark backdrop, so the 90 % fill reads as on screen
             let _ = cr.paint();
-            draw_tip(&cr, &tip, None, 2.0);
+            // the defaults, never theme.conf: the preview must not depend on the user's file
+            draw_tip(&cr, &tip, None, 2.0, &Palette::default());
         }
         let (w, h) = ((tip.w * 2.0) as i32, (tip.h * 2.0) as i32);
         let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, w, h).expect("surface to pixbuf");
-        pixbuf.savev(concat!(env!("CARGO_MANIFEST_DIR"), "/scratch/tooltip-preview.png"), "png", &[]).unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scratch/panel-me1");
+        std::fs::create_dir_all(&dir).unwrap();
+        pixbuf.savev(dir.join("tooltip-preview.png"), "png", &[]).unwrap();
     }
 
     #[test]
-    fn right_click_menus_point_at_the_same_settings_pages_as_plasma() {
-        let settings = |hit, icon| -> Vec<&'static str> {
-            menu_for(hit, icon)
-                .into_iter()
-                .filter_map(|(_, a)| if let MenuAction::Settings(m) = a { Some(m) } else { None })
-                .collect()
+    fn the_bells_pill_shows_the_unread_count_only_with_the_service() {
+        assert_eq!(bell_badge(None), None, "no service: the bell as it always was");
+        assert_eq!(bell_badge(Some(NotifyState { unread: 0, expired: 3, dnd: false, ..Default::default() })), None, "nothing unread: no pill");
+        assert_eq!(bell_badge(Some(NotifyState { unread: 7, expired: 7, dnd: false, ..Default::default() })).as_deref(), Some("7"));
+        assert_eq!(bell_badge(Some(NotifyState { unread: 99, expired: 0, dnd: false, ..Default::default() })).as_deref(), Some("99"));
+        assert_eq!(bell_badge(Some(NotifyState { unread: 100, expired: 0, dnd: false, ..Default::default() })).as_deref(), Some("99+"), "KDE caps at 99");
+    }
+
+    // S5: Plasma's DND bell: notifications-disabled-symbolic and no count (its DND state comes before "unread")
+    #[test]
+    fn the_bell_looks_disabled_in_do_not_disturb() {
+        assert_eq!(bell_icon(None), "notification-inactive-symbolic", "no service: the plain bell");
+        assert_eq!(bell_icon(Some(NotifyState { unread: 3, expired: 3, dnd: false, ..Default::default() })), "notification-inactive-symbolic");
+        let dnd = Some(NotifyState { unread: 3, expired: 3, dnd: true, ..Default::default() });
+        assert_eq!(bell_icon(dnd), "notifications-disabled-symbolic");
+        assert_eq!(bell_badge(dnd), None, "no pill while do-not-disturb is on");
+    }
+
+    // S6: Plasma's "active process" bell (CompactRepresentation.qml): a ring of the jobs' average percentage and the
+    // jobs' count in the pill, before the DND and unread states
+    #[test]
+    fn the_bell_shows_running_jobs_as_a_ring_and_a_count() {
+        assert_eq!(bell_ring(None), None);
+        assert_eq!(bell_ring(Some(NotifyState { unread: 4, ..Default::default() })), None, "no jobs: no ring");
+        let jobs = Some(NotifyState { unread: 4, dnd: true, jobs: 2, job_percent: 40, ..Default::default() });
+        assert_eq!(bell_ring(jobs), Some(0.4));
+        assert_eq!(bell_badge(jobs).as_deref(), Some("2"), "the jobs' count, even in do-not-disturb");
+        assert_eq!(bell_ring(Some(NotifyState { jobs: 1, job_percent: 250, ..Default::default() })), Some(1.0), "capped");
+        assert_eq!(bell_ring(Some(NotifyState { jobs: 1, job_percent: 0, ..Default::default() })), Some(0.0), "a ring with nothing done yet");
+    }
+
+    #[test]
+    fn right_clicks_open_the_menu_of_the_applet_under_the_pointer() {
+        // the tray as builtin_tray_icons lists it: volume, Bluetooth, brightness, network, battery, expander arrow
+        let tray = ["audio-volume-high-symbolic", "network-bluetooth-symbolic", "brightness-high-symbolic", "network-wired-activated-symbolic", "battery-080-symbolic", "arrow-up"];
+        let expected = [Some(Applet::Volume), Some(Applet::Bluetooth), Some(Applet::Brightness), Some(Applet::Network), Some(Applet::Battery), None];
+        for (i, (icon, want)) in tray.iter().zip(expected).enumerate() {
+            assert_eq!(applet_for(Hit::Tray(i), Some(icon)), want, "{icon}");
+        }
+        assert_eq!(applet_for(Hit::Desktop(2), None), Some(Applet::Pager));
+        assert_eq!(applet_for(Hit::Clock, None), Some(Applet::Clock));
+        assert_eq!(applet_for(Hit::Bell, None), Some(Applet::Notifications));
+        for hit in [Hit::Launcher, Hit::Pin, Hit::TitleButton] {
+            assert_eq!(applet_for(hit, None), None, "{hit:?} has no menu");
+        }
+        // and the point a right click gives is what the menu service gets: the bar anchored bottom + left + right on a
+        // 1280x800 output, a click on the bell
+        let l = layout(1280.0, 6, 2, tray.len());
+        let Some(Hit::Bell) = hit_at(&l, 1250.0, 20.0) else { panic!("the bell is under the pointer") };
+        let surface = menu_client::LayerSurface {
+            anchor_left: true,
+            anchor_right: true,
+            anchor_top: false,
+            anchor_bottom: true,
+            margin_left: 0,
+            margin_right: 0,
+            margin_top: 0,
+            margin_bottom: 0,
+            output_name: "eDP-1".into(),
+            output_size: (1280.0, 800.0),
         };
-        assert_eq!(settings(Hit::Desktop(2), None), vec!["kcm_kwin_virtualdesktops"]);
-        assert_eq!(menu_for(Hit::Desktop(0), None)[0].1, MenuAction::AddDesktop);
-        assert_eq!(settings(Hit::Tray(0), Some("audio-volume-muted-symbolic")), vec!["kcm_pulseaudio"]);
-        assert_eq!(settings(Hit::Tray(1), Some("network-bluetooth-symbolic")), vec!["kcm_bluetooth"]);
-        assert_eq!(settings(Hit::Tray(2), Some("brightness-high-symbolic")), vec!["kcm_nightlight", "kcm_kscreen"]);
-        assert_eq!(settings(Hit::Tray(3), Some("network-wired-activated-symbolic")), vec!["kcm_networkmanagement"]);
-        assert_eq!(settings(Hit::Tray(4), Some("battery-080-symbolic")), vec!["kcm_powerdevilprofilesconfig"]);
-        assert!(menu_for(Hit::Tray(5), Some("arrow-up")).is_empty(), "the expander has no menu");
-        assert_eq!(settings(Hit::Clock, None), vec!["kcm_clock", "kcm_regionandlang"]);
-        assert_eq!(settings(Hit::Bell, None), vec!["kcm_notifications"]);
-        assert_eq!((menu_row_at(MENU_PAD + 1.0, 3), menu_row_at(MENU_PAD + 2.5 * MENU_ROW, 3), menu_row_at(0.0, 3)), (Some(0), Some(2), None));
+        assert_eq!(surface.to_output((1280.0, HEIGHT as f64), (1250.0, 20.0)), (1250, 780));
+    }
+
+    #[test]
+    fn a_left_click_on_the_start_button_toggles_the_launcher_from_the_bar_top_at_its_centre() {
+        let surface = menu_client::LayerSurface {
+            anchor_left: true,
+            anchor_right: true,
+            anchor_top: false,
+            anchor_bottom: true,
+            margin_left: 0,
+            margin_right: 0,
+            margin_top: 0,
+            margin_bottom: 0,
+            output_name: "eDP-1".into(),
+            output_size: (1280.0, 800.0),
+        };
+        let l = layout(1280.0, 6, 2, 6);
+        assert_eq!(hit_at(&l, l.launcher.cx(), l.launcher.cy()), Some(Hit::Launcher));
+        // the owner's sample call: ShowFrom 24 760 eDP-1
+        assert_eq!(launcher_toggle_args(&surface, (1280.0, HEIGHT as f64), l.launcher), (24, 760, "eDP-1".to_string()));
+    }
+
+    /// Saves `draw` (run on a scale-2 surface of `w` x `h` logical px over `backdrop`) to scratch/panel-me1/<name>.png.
+    fn save_preview(name: &str, w: f64, h: f64, backdrop: (f64, f64, f64), draw: impl Fn(&Context)) {
+        let (pw, ph) = ((w * 2.0) as i32, (h * 2.0) as i32);
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, pw, ph).unwrap();
+        surface.set_device_scale(2.0, 2.0);
+        {
+            let cr = Context::new(&surface).unwrap();
+            cr.set_source_rgb(backdrop.0, backdrop.1, backdrop.2);
+            let _ = cr.paint();
+            draw(&cr);
+        }
+        let pixbuf = gdk::pixbuf_get_from_surface(&surface, 0, 0, pw, ph).expect("surface to pixbuf");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scratch/panel-me1");
+        std::fs::create_dir_all(&dir).unwrap();
+        pixbuf.savev(dir.join(format!("{name}.png")), "png", &[]).unwrap();
+    }
+
+    /// Renders the ME1 pieces off-screen at scale 2 to scratch/panel-me1/{highlight,tip,clock}.png.
+    ///   cargo test --release -p normandy-panel me1_preview -- --ignored --test-threads=1
+    #[test]
+    #[ignore]
+    fn me1_preview() {
+        // the defaults, never theme.conf: the previews must not depend on the user's file
+        let pal = &Palette::default();
+        let glass = (2.0 / 255.0 * 0.78 + 0.1 * 0.22, 8.0 / 255.0 * 0.78 + 0.1 * 0.22, 28.0 / 255.0 * 0.78 + 0.12 * 0.22);
+        // the pager's three states, a 28-px launcher button hovered, and the 104 x 40 clock hovered
+        let cell = |x: f64| Rect { x, y: 12.0, w: 24.0, h: 15.0 };
+        save_preview("highlight", 330.0, 44.0, glass, |cr| {
+            let font = "Slider";
+            draw_idle_cell(cr, cell(10.0), pal);
+            draw_text(cr, "1", cell(10.0).cx(), 12.0 + 2.0, 11.0, Align::Center, font, pal.pager_text, 1.0);
+            draw_highlight(cr, cell(40.0), Look::Selected, pal);
+            draw_text(cr, "2", cell(40.0).cx(), 12.0 + 2.0, 11.0, Align::Center, font, pal.selected_text, 1.0);
+            draw_highlight(cr, cell(70.0), Look::Hover, pal);
+            draw_text(cr, "3", cell(70.0).cx(), 12.0 + 2.0, 11.0, Align::Center, font, pal.pager_hover_text, 1.0);
+            draw_highlight(cr, Rect { x: 110.0, y: 8.0, w: 28.0, h: 28.0 }, Look::Hover, pal);
+            draw_highlight(cr, Rect { x: 150.0, y: 8.0, w: 28.0, h: 28.0 }, Look::Selected, pal);
+            draw_highlight(cr, Rect { x: 200.0, y: 2.0, w: 104.0, h: 40.0 }, Look::Hover, pal);
+        });
+        // the battery tooltip (no icon: the icon theme needs a display)
+        let info = BatteryInfo { present: true, percent: 82.0, state: UPOWER_DISCHARGING, time_to_empty: 3 * 3600 + 12 * 60, profile: Some("balanced".into()), ..Default::default() };
+        let (main, sub) = battery_tooltip_text(&info);
+        let tip = build_tip("battery-080-symbolic", &main, &sub, "Slider", 10.0);
+        save_preview("tip", tip.w, tip.h, (0.03, 0.04, 0.10), |cr| draw_tip(cr, &tip, None, 2.0, pal));
+        // the clock: its frame, the time over the date, both in the KDE font (Slider here)
+        let clock = Rect { x: 20.0, y: 0.0, w: 104.0, h: HEIGHT as f64 };
+        save_preview("clock", 150.0, HEIGHT as f64, glass, |cr| {
+            draw_clock_frame(cr, clock, pal);
+            // the same helper the bar's `draw` uses
+            draw_clock_text(cr, clock, "12:34 PM", "20/11/26", "Slider", pal);
+        });
     }
 
     #[test]
