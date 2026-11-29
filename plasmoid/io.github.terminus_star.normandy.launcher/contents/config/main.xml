@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The widget's settings (KConfigXT). The key is `icon` in group General, the same as Kickoff's: when the owner swaps
+     Kickoff for this widget with "Show Alternatives…", Plasma copies the old applet's config into the new one, so the
+     icon Kickoff had (systems-alliance) carries over. -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+                          http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+
+  <group name="General">
+    <entry name="icon" type="String">
+      <label>The icon of the panel button.</label>
+      <default>systems-alliance</default>
+    </entry>
+  </group>
+</kcfg>

@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Seifelden Abdelmonem"
+            }
+        ],
+        "Category": "Application Launchers",
+        "Description": "Opens the Normandy launcher (normandy-launcher) from the panel and with the Meta key",
+        "Icon": "systems-alliance",
+        "Id": "io.github.terminus_star.normandy.launcher",
+        "License": "Apache-2.0",
+        "Name": "Normandy Launcher",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.launchermenu"
+    ]
+}
