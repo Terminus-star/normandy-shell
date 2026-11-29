@@ -157,12 +157,21 @@ pub enum Verb {
     Restart,
 }
 
+/// `normandy notify status|on|off`: the notification takeover tools (plan-notifications section 11, step S8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyVerb {
+    Status,
+    On,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
     Status,
     Mode(ModeArg),
     Component(Verb, Component),
+    Notify(NotifyVerb),
 }
 
 pub const USAGE: &str = "\
@@ -173,6 +182,8 @@ usage:
   normandy mode standalone|host|toggle     switch setup (toggle: to the one that is not running;
                                            nothing running -> standalone)
   normandy start|stop|restart <component>  component: hud, panel, tabbar (standalone) or host (all in one)
+  normandy notify status|on|off            notifications: who owns them, or switch to Normandy's server (on)
+                                           and back to Plasma's (off); see control/README.md
   normandy help                            this text
 
 With the systemd units installed (systemd/README.md) systemd does the work; otherwise the programs from the
@@ -203,6 +214,13 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             }
         }
         [verb @ ("start" | "stop" | "restart")] => Err(format!("{verb} needs a component: hud, panel, tabbar or host")),
+        ["notify", v] => match *v {
+            "status" => Ok(Command::Notify(NotifyVerb::Status)),
+            "on" => Ok(Command::Notify(NotifyVerb::On)),
+            "off" => Ok(Command::Notify(NotifyVerb::Off)),
+            other => Err(format!("unknown notify command '{other}' (status, on or off)")),
+        },
+        ["notify"] => Err("notify needs an argument: status, on or off".into()),
         [other, ..] => Err(format!("unknown command '{other}'")),
     }
 }
@@ -341,6 +359,221 @@ pub fn plan_component(verb: Verb, c: Component, st: &Observed, units: bool) -> V
             }
         }
     }
+}
+
+/// The notification server's unit (installed, deliberately not enabled; systemd/README.md).
+pub const NOTIFY_UNIT: &str = "normandy-notify.service";
+/// Plasma's shell unit: it registers the notification names once, at start (plan-notifications 8.1 F2).
+pub const PLASMA_UNIT: &str = "plasma-plasmashell.service";
+pub const FDO_NAME: &str = "org.freedesktop.Notifications";
+
+/// What `--takeover` takes over (plan-notifications 8.1/8.3, S6): our server must own all three when `on` is done.
+pub const TAKEN_NAMES: [&str; 3] = [FDO_NAME, "org.kde.JobViewServer", "org.kde.kuiserver"];
+
+/// The names `notify status` reports: the four plasmashell owns today, plus the guard name of our server (S8).
+pub const REPORTED_NAMES: [&str; 5] = [
+    FDO_NAME,
+    "org.kde.JobViewServer",
+    "org.kde.kuiserver",
+    "org.freedesktop.impl.portal.desktop.plasmanotify",
+    "io.github.terminus_star.NormandyNotifyService",
+];
+
+/// The waits' poll interval, and their limits (plan-notifications section 11). plasmashell once needed 40 s to quit
+/// on this machine (its unit's TimeoutSec=40), hence the generous first one.
+pub const NOTIFY_POLL_MS: u64 = 100;
+pub const FREE_TIMEOUT_MS: u64 = 45_000;
+pub const TAKEN_TIMEOUT_MS: u64 = 10_000;
+pub const PLASMA_TIMEOUT_MS: u64 = 20_000;
+
+/// Why `notify on` refuses to start, in the order the brief checks them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyRefusal {
+    KioJob,
+    UnitNotInstalled,
+}
+
+impl NotifyRefusal {
+    pub fn message(self) -> String {
+        match self {
+            NotifyRefusal::KioJob => "a KIO job is running; wait for the file copy to finish (its progress card \
+                                      would be lost while the servers switch)"
+                .into(),
+            NotifyRefusal::UnitNotInstalled => {
+                format!("{NOTIFY_UNIT} is not installed; run the install command in systemd/README.md first")
+            }
+        }
+    }
+}
+
+/// One step of a `notify on` / `notify off` sequence, carried out in order by main.rs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyStep {
+    StopPlasmashell,
+    /// Poll until nobody owns `org.freedesktop.Notifications` (up to `FREE_TIMEOUT_MS`).
+    WaitNotificationsFree,
+    StartNotifier,
+    /// Poll until `normandy-notify` owns all of `TAKEN_NAMES` (up to `TAKEN_TIMEOUT_MS`).
+    WaitNotifierNames,
+    StopNotifier,
+    RestartPlasmashell,
+    /// Poll until plasmashell owns `org.freedesktop.Notifications` again (up to `PLASMA_TIMEOUT_MS`).
+    WaitPlasmaNotifications,
+}
+
+/// The actions for `notify on` (plan-notifications section 11): refuse first, then stop Plasma, let go of the name,
+/// start ours, and wait for it. Starting plasmashell again is NOT a step here: it must happen even when a step above
+/// fails, so `run_notify_steps` runs it through `finish_with_restart`.
+pub fn plan_notify_on(kio_busy: Option<bool>, unit_installed: bool) -> Result<Vec<NotifyStep>, NotifyRefusal> {
+    if kio_busy == Some(true) {
+        return Err(NotifyRefusal::KioJob);
+    }
+    if !unit_installed {
+        return Err(NotifyRefusal::UnitNotInstalled);
+    }
+    Ok(vec![
+        NotifyStep::StopPlasmashell,
+        NotifyStep::WaitNotificationsFree,
+        NotifyStep::StartNotifier,
+        NotifyStep::WaitNotifierNames,
+    ])
+}
+
+/// The actions for `notify off`: stop ours, then restart plasmashell (it only registers its names at start).
+pub fn plan_notify_off() -> Vec<NotifyStep> {
+    vec![NotifyStep::StopNotifier, NotifyStep::RestartPlasmashell, NotifyStep::WaitPlasmaNotifications]
+}
+
+/// The always-restart rule: run the `restart` step whatever the rest of the sequence did, and report both failures.
+/// main.rs wraps the steps in this, so plasmashell comes back even when the takeover half failed.
+pub fn finish_with_restart(
+    steps: Result<(), String>,
+    restart: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let restarted = restart();
+    match (steps, restarted) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(format!("{e} (plasmashell was started again anyway)")),
+        (Ok(()), Err(e)) => Err(format!("could not start plasmashell after the switch: {e}")),
+        (Err(e), Err(r)) => Err(format!("{e}; and plasmashell could not be started again: {r}")),
+    }
+}
+
+/// Runs a `notify on` / `notify off` sequence, with the restart in the right place even on failure (pure, so the rule
+/// is testable without touching a unit). Steps before `RestartPlasmashell` (all of them when the sequence has none)
+/// run first; the restart then always runs; the steps after it run only when everything before succeeded.
+pub fn run_notify_steps(
+    steps: &[NotifyStep],
+    mut run: impl FnMut(NotifyStep) -> Result<(), String>,
+    mut restart: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let split = steps.iter().position(|s| *s == NotifyStep::RestartPlasmashell).unwrap_or(steps.len());
+    let mut outcome = Ok(());
+    for step in &steps[..split] {
+        if let Err(e) = run(*step) {
+            outcome = Err(e);
+            break;
+        }
+    }
+    let outcome = finish_with_restart(outcome, &mut restart);
+    if outcome.is_err() {
+        return outcome;
+    }
+    for step in &steps[split..] {
+        if *step != NotifyStep::RestartPlasmashell {
+            run(*step)?;
+        }
+    }
+    Ok(())
+}
+
+/// A polling loop's decision, kept pure so the boundaries are testable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Poll {
+    Done,
+    Wait,
+    TimedOut,
+}
+
+/// `done` is checked first: a condition that comes true exactly at the limit counts as done, not as a timeout.
+pub fn poll_verdict(done: bool, elapsed_ms: u64, timeout_ms: u64) -> Poll {
+    if done {
+        Poll::Done
+    } else if elapsed_ms >= timeout_ms {
+        Poll::TimedOut
+    } else {
+        Poll::Wait
+    }
+}
+
+/// True when every name is held by the expected process. An empty list is not "all owned".
+pub fn all_owned(checks: &[bool]) -> bool {
+    !checks.is_empty() && checks.iter().all(|owned| *owned)
+}
+
+/// `systemctl --user show -p LoadState,ActiveState,UnitFileState <unit>`: (installed state, active state, file state).
+pub fn parse_unit_states(out: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let mut load = None;
+    let mut active = None;
+    let mut file_state = None;
+    for l in out.lines() {
+        if let Some(v) = l.strip_prefix("LoadState=") {
+            load = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("ActiveState=") {
+            active = Some(v.trim().to_string());
+        } else if let Some(v) = l.strip_prefix("UnitFileState=") {
+            file_state = Some(v.trim().to_string());
+        }
+    }
+    (load, active, file_state)
+}
+
+/// The `notify status` unit line: installed / active / enabled, as the brief asks.
+pub fn describe_unit(load: Option<&str>, active: Option<&str>, file_state: Option<&str>) -> String {
+    let installed = match load {
+        Some("not-found") => "no",
+        Some(_) => "yes",
+        None => "?",
+    };
+    let active = match active {
+        Some("active") => "yes",
+        Some(_) => "no",
+        None => "?",
+    };
+    let enabled = match file_state {
+        None => "?".to_string(),
+        Some("enabled") | Some("enabled-runtime") => "yes".to_string(),
+        Some("") => "no".to_string(),
+        Some(other) => format!("no ({other})"),
+    };
+    format!("installed {installed}, active {active}, enabled {enabled}")
+}
+
+/// A name's owner for `notify status`.
+pub fn describe_owner(pid: Option<u32>, process: &str) -> String {
+    match pid {
+        Some(pid) => format!("pid {pid} ({process})"),
+        None => "no owner".into(),
+    }
+}
+
+/// `ListQueuedOwners` prints the current owner first, so a lone `:1.9` is normal, not a second owner.
+pub fn describe_queued(owners: &[String]) -> String {
+    if owners.is_empty() {
+        "queued owners: none".into()
+    } else {
+        format!("queued owners: {}", owners.join(", "))
+    }
+}
+
+/// `gdbus call ... GetConnectionUnixProcessID ...` prints `(uint32 2809,)`.
+pub fn parse_gdbus_u32(out: &str) -> Option<u32> {
+    out.trim().strip_prefix("(uint32 ")?.strip_suffix(",)")?.trim().parse().ok()
+}
+
+/// `gdbus call ... ListQueuedOwners ...` prints `([':1.9', ':1.10'],)`; `(@as [],)` is empty.
+pub fn parse_gdbus_strings(out: &str) -> Vec<String> {
+    out.split('\'').skip(1).step_by(2).map(str::to_string).collect()
 }
 
 /// Private memory in kB from /proc/<pid>/smaps_rollup: Private_Clean + Private_Dirty.
@@ -608,5 +841,177 @@ mod tests {
         assert_eq!(parse_busctl_bool("u 3"), None);
         assert_eq!(parse_unit_show("ActiveState=active\nNRestarts=2\n"), (Some("active".into()), Some(2)));
         assert_eq!(parse_unit_show("ActiveState=inactive\n"), (Some("inactive".into()), None));
+    }
+
+    #[test]
+    fn parses_notify_commands() {
+        assert_eq!(parse_args(&args("notify status")), Ok(Command::Notify(NotifyVerb::Status)));
+        assert_eq!(parse_args(&args("notify on")), Ok(Command::Notify(NotifyVerb::On)));
+        assert_eq!(parse_args(&args("notify off")), Ok(Command::Notify(NotifyVerb::Off)));
+        assert!(parse_args(&args("notify")).is_err());
+        assert!(parse_args(&args("notify sideways")).is_err());
+        assert!(parse_args(&args("notify on extra")).is_err());
+    }
+
+    #[test]
+    fn notify_on_refuses_in_the_briefs_order() {
+        // A KIO job is checked first, even when the unit is also missing.
+        assert_eq!(plan_notify_on(Some(true), true), Err(NotifyRefusal::KioJob));
+        assert_eq!(plan_notify_on(Some(true), false), Err(NotifyRefusal::KioJob));
+        assert_eq!(plan_notify_on(Some(false), false), Err(NotifyRefusal::UnitNotInstalled));
+        // "Cannot tell" (None) is not a refusal: main.rs prints a warning instead.
+        assert_eq!(plan_notify_on(None, false), Err(NotifyRefusal::UnitNotInstalled));
+        assert!(plan_notify_on(None, true).is_ok());
+    }
+
+    #[test]
+    fn notify_sequences_are_in_order() {
+        assert_eq!(
+            plan_notify_on(Some(false), true),
+            Ok(vec![
+                NotifyStep::StopPlasmashell,
+                NotifyStep::WaitNotificationsFree,
+                NotifyStep::StartNotifier,
+                NotifyStep::WaitNotifierNames,
+            ])
+        );
+        assert_eq!(
+            plan_notify_off(),
+            vec![NotifyStep::StopNotifier, NotifyStep::RestartPlasmashell, NotifyStep::WaitPlasmaNotifications]
+        );
+    }
+
+    #[test]
+    fn plasmashell_restarts_even_after_a_failed_step() {
+        use std::cell::Cell;
+        let ran = Cell::new(0);
+        let result = finish_with_restart(Err("the notifier did not start".into()), || {
+            ran.set(ran.get() + 1);
+            Ok(())
+        });
+        assert_eq!(ran.get(), 1, "the restart must run after a failure");
+        let message = result.unwrap_err();
+        assert!(message.contains("did not start") && message.contains("started again anyway"), "{message}");
+
+        let ran = Cell::new(0);
+        assert_eq!(
+            finish_with_restart(Ok(()), || {
+                ran.set(ran.get() + 1);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(ran.get(), 1);
+
+        let both = finish_with_restart(Err("first".into()), || Err("second".into())).unwrap_err();
+        assert!(both.contains("first") && both.contains("second"), "{both}");
+        let only_restart = finish_with_restart(Ok(()), || Err("second".into())).unwrap_err();
+        assert!(only_restart.contains("could not start plasmashell"), "{only_restart}");
+    }
+
+    #[test]
+    fn notify_sequences_restart_at_the_right_moment() {
+        use std::cell::RefCell;
+        let log = RefCell::new(Vec::<String>::new());
+        let mut run = |step: NotifyStep| {
+            log.borrow_mut().push(format!("{step:?}"));
+            Ok(())
+        };
+        let mut restart = || {
+            log.borrow_mut().push("restart".into());
+            Ok(())
+        };
+
+        // `on`: ours takes the names before plasmashell comes back (otherwise it would take them first, F2).
+        let on = plan_notify_on(Some(false), true).unwrap();
+        assert_eq!(run_notify_steps(&on, &mut run, &mut restart), Ok(()));
+        assert_eq!(
+            *log.borrow(),
+            vec!["StopPlasmashell", "WaitNotificationsFree", "StartNotifier", "WaitNotifierNames", "restart"]
+        );
+
+        // `off`: ours stops, plasmashell restarts, and only then the wait starts.
+        log.borrow_mut().clear();
+        assert_eq!(run_notify_steps(&plan_notify_off(), &mut run, &mut restart), Ok(()));
+        assert_eq!(*log.borrow(), vec!["StopNotifier", "restart", "WaitPlasmaNotifications"]);
+
+        // A failed `on` step still restarts plasmashell, and the steps after it are skipped.
+        log.borrow_mut().clear();
+        let plan = plan_notify_on(Some(false), true).unwrap();
+        let result = run_notify_steps(
+            &plan,
+            |step| {
+                log.borrow_mut().push(format!("{step:?}"));
+                if step == NotifyStep::WaitNotificationsFree {
+                    Err("the name never came free".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut restart,
+        );
+        assert!(result.unwrap_err().contains("never came free"));
+        assert_eq!(*log.borrow(), vec!["StopPlasmashell", "WaitNotificationsFree", "restart"]);
+
+        // A failed `off` stop still restarts plasma, and the wait after it is skipped (the restart decides).
+        log.borrow_mut().clear();
+        let result = run_notify_steps(
+            &plan_notify_off(),
+            |step| {
+                log.borrow_mut().push(format!("{step:?}"));
+                if step == NotifyStep::StopNotifier {
+                    Err("could not stop".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &mut restart,
+        );
+        assert!(result.unwrap_err().contains("could not stop"));
+        assert_eq!(*log.borrow(), vec!["StopNotifier", "restart"]);
+    }
+
+    #[test]
+    fn polling_boundaries() {
+        assert_eq!(poll_verdict(true, 0, 45_000), Poll::Done);
+        assert_eq!(poll_verdict(true, 45_000, 45_000), Poll::Done, "done at the limit is done");
+        assert_eq!(poll_verdict(false, 0, 45_000), Poll::Wait);
+        assert_eq!(poll_verdict(false, 44_999, 45_000), Poll::Wait);
+        assert_eq!(poll_verdict(false, 45_000, 45_000), Poll::TimedOut);
+        assert_eq!(poll_verdict(false, 90_000, 45_000), Poll::TimedOut);
+    }
+
+    #[test]
+    fn all_owned_needs_every_name() {
+        assert!(all_owned(&[true, true, true]));
+        assert!(!all_owned(&[true, false, true]));
+        assert!(!all_owned(&[]));
+    }
+
+    #[test]
+    fn parses_gdbus_output() {
+        assert_eq!(parse_gdbus_u32("(uint32 2809,)"), Some(2809));
+        assert_eq!(parse_gdbus_u32("(uint32 0,)\n"), Some(0));
+        assert_eq!(parse_gdbus_u32("()"), None);
+        assert_eq!(parse_gdbus_u32("error"), None);
+        assert_eq!(parse_gdbus_strings("([':1.9'],)"), vec![":1.9".to_string()]);
+        assert_eq!(parse_gdbus_strings("([':1.9', ':1.10'],)"), vec![":1.9".to_string(), ":1.10".to_string()]);
+        assert_eq!(parse_gdbus_strings("(@as [],)"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn describes_the_service_unit_and_name_owners() {
+        let (load, active, file) = parse_unit_states("LoadState=not-found\nActiveState=inactive\nUnitFileState=\n");
+        assert_eq!(describe_unit(load.as_deref(), active.as_deref(), file.as_deref()), "installed no, active no, enabled no");
+        let (load, active, file) = parse_unit_states("LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n");
+        assert_eq!(
+            describe_unit(load.as_deref(), active.as_deref(), file.as_deref()),
+            "installed yes, active yes, enabled no (disabled)"
+        );
+        assert_eq!(describe_unit(None, None, None), "installed ?, active ?, enabled ?");
+        assert_eq!(describe_owner(Some(2809), "plasmashell"), "pid 2809 (plasmashell)");
+        assert_eq!(describe_owner(None, "plasmashell"), "no owner");
+        assert_eq!(describe_queued(&[]), "queued owners: none");
+        assert_eq!(describe_queued(&[":1.9".to_string()]), "queued owners: :1.9");
     }
 }

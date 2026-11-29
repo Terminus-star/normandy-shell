@@ -7,8 +7,11 @@
 mod logic;
 
 use logic::{
-    parse_args, parse_busctl_bool, parse_busctl_pid, parse_private_kb, parse_unit_show, plan_component, plan_mode,
-    Action, Command, Component, Observed, ALL, USAGE,
+    all_owned, describe_owner, describe_queued, describe_unit, parse_args, parse_busctl_bool, parse_busctl_pid,
+    parse_gdbus_strings, parse_gdbus_u32, parse_private_kb, parse_unit_show, parse_unit_states, plan_component,
+    plan_mode, plan_notify_off, plan_notify_on, poll_verdict, run_notify_steps, Action, Command, Component, NotifyStep,
+    NotifyVerb, Observed, Poll, ALL, FDO_NAME, FREE_TIMEOUT_MS, NOTIFY_POLL_MS, NOTIFY_UNIT, PLASMA_TIMEOUT_MS,
+    PLASMA_UNIT, REPORTED_NAMES, TAKEN_NAMES, TAKEN_TIMEOUT_MS, USAGE,
 };
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -63,6 +66,14 @@ fn run(cmd: Command) -> Result<(), String> {
             let plan = plan_component(verb, c, &scan(), units_installed());
             execute(&plan)
         }
+        Command::Notify(verb) => match verb {
+            NotifyVerb::Status => {
+                notify_status();
+                Ok(())
+            }
+            NotifyVerb::On => notify_on(),
+            NotifyVerb::Off => notify_off(),
+        },
     }
 }
 
@@ -277,4 +288,252 @@ fn spawn(list: &[Component]) -> Result<(), String> {
         let names: Vec<&str> = pending.iter().map(|c| c.name()).collect();
         Err(format!("{} did not take its D-Bus name within {} s", names.join(", "), WAIT.as_secs()))
     }
+}
+
+// ---------------------------------------------------------------- notifications
+
+/// A bus name's owner as the session bus reports it. `Unknown` means we could not ask (gdbus did not run), which is
+/// different from "nobody owns it": the waits must not mistake one for the other.
+enum Owner {
+    Pid(u32),
+    NoOwner,
+    Unknown,
+}
+
+/// One read-only call on `org.freedesktop.DBus`, through gio's command-line tool (no crate added to this small
+/// binary; the rest of the file already shells out to busctl and systemctl).
+fn gdbus_method(method: &str, name: &str) -> Option<(bool, String)> {
+    let full = format!("org.freedesktop.DBus.{method}");
+    capture(
+        "gdbus",
+        &[
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            &full,
+            name,
+        ],
+    )
+}
+
+fn dbus_owner(name: &str) -> Owner {
+    match gdbus_method("GetConnectionUnixProcessID", name) {
+        Some((true, out)) => parse_gdbus_u32(&out).map_or(Owner::NoOwner, Owner::Pid),
+        // NameHasNoOwner (or any refusal): nobody we can name.
+        Some((false, _)) => Owner::NoOwner,
+        None => Owner::Unknown,
+    }
+}
+
+/// `ListQueuedOwners` on `org.freedesktop.Notifications`: the current owner comes first, so one entry is normal.
+fn queued_owners(name: &str) -> Vec<String> {
+    match gdbus_method("ListQueuedOwners", name) {
+        Some((true, out)) => parse_gdbus_strings(&out),
+        _ => Vec::new(),
+    }
+}
+
+/// `normandy notify status`: read-only. The unit's state plus, for each name, its owner's PID and process name;
+/// for `org.freedesktop.Notifications` also the queue.
+fn notify_status() {
+    let (load, active, file_state) = match capture(
+        "systemctl",
+        &["--user", "show", "-p", "LoadState,ActiveState,UnitFileState", NOTIFY_UNIT],
+    ) {
+        Some((true, out)) => parse_unit_states(&out),
+        _ => (None, None, None),
+    };
+    println!("{NOTIFY_UNIT}: {}", describe_unit(load.as_deref(), active.as_deref(), file_state.as_deref()));
+    for name in REPORTED_NAMES {
+        let owner = match dbus_owner(name) {
+            Owner::Pid(pid) => describe_owner(Some(pid), &proc_name(pid)),
+            Owner::NoOwner => describe_owner(None, ""),
+            Owner::Unknown => "unknown (gdbus failed)".into(),
+        };
+        let mut line = format!("{name}: {owner}");
+        if name == FDO_NAME {
+            line += &format!("; {}", describe_queued(&queued_owners(name)));
+        }
+        println!("{line}");
+    }
+}
+
+fn notify_unit_installed() -> bool {
+    match capture("systemctl", &["--user", "show", "-p", "LoadState", NOTIFY_UNIT]) {
+        Some((true, out)) => matches!(parse_unit_states(&out).0.as_deref(), Some(load) if load != "not-found"),
+        _ => false,
+    }
+}
+
+fn systemctl(verb: &str, unit: &str) -> Result<(), String> {
+    println!("systemctl --user {verb} {unit}");
+    let status = std::process::Command::new("systemctl")
+        .args(["--user", verb, unit])
+        .status()
+        .map_err(|e| format!("cannot run systemctl: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl --user {verb} {unit} failed ({status})"))
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// The executable's name, ignoring the " (deleted)" suffix a rebuild leaves in /proc.
+fn pid_is_our_notifier(pid: u32) -> bool {
+    let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else { return false };
+    let path = exe.to_string_lossy();
+    let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+    path.rsplit('/').next() == Some("normandy-notify")
+}
+
+/// Polls (100 ms) until nobody owns `org.freedesktop.Notifications`, up to 45 s (plasmashell once took 40 s to quit).
+fn wait_notifications_free() -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let owner = dbus_owner(FDO_NAME);
+        if matches!(owner, Owner::Unknown) {
+            return Err("cannot ask the session bus (gdbus failed)".into());
+        }
+        match poll_verdict(matches!(owner, Owner::NoOwner), elapsed_ms(start), FREE_TIMEOUT_MS) {
+            Poll::Done => return Ok(()),
+            Poll::Wait => std::thread::sleep(Duration::from_millis(NOTIFY_POLL_MS)),
+            Poll::TimedOut => {
+                return Err(format!(
+                    "{FDO_NAME} is still owned after {} s; plasmashell did not let go",
+                    FREE_TIMEOUT_MS / 1000
+                ))
+            }
+        }
+    }
+}
+
+/// Polls (100 ms) until `normandy-notify` holds all three takeover names, up to 10 s.
+fn wait_notifier_names() -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let mut mine = Vec::new();
+        let mut detail = Vec::new();
+        for name in TAKEN_NAMES {
+            match dbus_owner(name) {
+                Owner::Pid(pid) if pid_is_our_notifier(pid) => mine.push(true),
+                Owner::Pid(pid) => {
+                    mine.push(false);
+                    detail.push(format!("{name} held by pid {pid} ({})", proc_name(pid)));
+                }
+                Owner::NoOwner => {
+                    mine.push(false);
+                    detail.push(format!("{name} free"));
+                }
+                Owner::Unknown => return Err("cannot ask the session bus (gdbus failed)".into()),
+            }
+        }
+        match poll_verdict(all_owned(&mine), elapsed_ms(start), TAKEN_TIMEOUT_MS) {
+            Poll::Done => return Ok(()),
+            Poll::Wait => std::thread::sleep(Duration::from_millis(NOTIFY_POLL_MS)),
+            Poll::TimedOut => {
+                return Err(format!(
+                    "normandy-notify did not take all its names within {} s: {}",
+                    TAKEN_TIMEOUT_MS / 1000,
+                    detail.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// Polls (100 ms) until plasmashell holds `org.freedesktop.Notifications` again, up to 20 s.
+fn wait_plasma_notifications() -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let owner = dbus_owner(FDO_NAME);
+        if matches!(owner, Owner::Unknown) {
+            return Err("cannot ask the session bus (gdbus failed)".into());
+        }
+        let plasmas = matches!(owner, Owner::Pid(pid) if proc_name(pid) == "plasmashell");
+        match poll_verdict(plasmas, elapsed_ms(start), PLASMA_TIMEOUT_MS) {
+            Poll::Done => return Ok(()),
+            Poll::Wait => std::thread::sleep(Duration::from_millis(NOTIFY_POLL_MS)),
+            Poll::TimedOut => {
+                return Err(format!(
+                    "plasmashell did not take {FDO_NAME} back within {} s",
+                    PLASMA_TIMEOUT_MS / 1000
+                ))
+            }
+        }
+    }
+}
+
+fn stop_our_notifier() -> Result<(), String> {
+    if notify_unit_installed() {
+        systemctl("stop", NOTIFY_UNIT)
+    } else {
+        println!("{NOTIFY_UNIT} is not installed; nothing to stop");
+        Ok(())
+    }
+}
+
+fn run_notify_step(step: NotifyStep) -> Result<(), String> {
+    match step {
+        NotifyStep::StopPlasmashell => systemctl("stop", PLASMA_UNIT),
+        NotifyStep::WaitNotificationsFree => wait_notifications_free(),
+        NotifyStep::StartNotifier => systemctl("start", NOTIFY_UNIT),
+        NotifyStep::WaitNotifierNames => wait_notifier_names(),
+        NotifyStep::StopNotifier => stop_our_notifier(),
+        NotifyStep::WaitPlasmaNotifications => wait_plasma_notifications(),
+        NotifyStep::RestartPlasmashell => unreachable!("run_notify_steps handles the restart itself"),
+    }
+}
+
+/// `normandy notify on` (plan-notifications section 11): Plasma out, ours in, Plasma back. The restart is part of
+/// `run_notify_steps`, so it happens even when an earlier step fails.
+fn notify_on() -> Result<(), String> {
+    // There is no D-Bus method that lists the job views: JobViewServer only offers requestView, kuiserver's jobUrls
+    // is a signal (only jobs with a destination URL appear) and registeredJobContacts is empty in KDE itself.
+    // So we cannot refuse on a running copy; say so instead of pretending the check happened.
+    let plan = plan_notify_on(None, notify_unit_installed()).map_err(|refusal| refusal.message())?;
+    println!(
+        "warning: cannot tell whether a KIO job is running (JobViewServer has no method that lists its views); \
+         check for a running file copy before switching"
+    );
+    let result = run_notify_steps(&plan, run_notify_step, restart_plasma_after_on);
+    notify_status();
+    result
+}
+
+/// Whether `normandy-notify` holds every takeover name right now (one look, no waiting).
+fn notifier_owns_all() -> bool {
+    TAKEN_NAMES.iter().all(|name| matches!(dbus_owner(name), Owner::Pid(pid) if pid_is_our_notifier(pid)))
+}
+
+/// The restart at the end of `notify on`. All or nothing: unless ours holds all three names, it is stopped first, so
+/// plasmashell gets every name back instead of a split server (Plasma's popups with our jobs, or the other way round).
+fn restart_plasma_after_on() -> Result<(), String> {
+    let mut stop_error = None;
+    if !notifier_owns_all() {
+        println!("normandy-notify does not hold all its names; stopping it so plasmashell takes them all back");
+        stop_error = stop_our_notifier().err();
+    }
+    // plasmashell starts in every case, even when stopping ours failed
+    let started = systemctl("start", PLASMA_UNIT);
+    match (stop_error, started) {
+        (None, started) => started,
+        (Some(e), Ok(())) => Err(format!("could not stop normandy-notify ({e}); plasmashell was started")),
+        (Some(e), Err(s)) => Err(format!("could not stop normandy-notify ({e}); and {s}")),
+    }
+}
+
+/// `normandy notify off`: ours stops, plasmashell restarts (it only registers its names at start), then wait.
+fn notify_off() -> Result<(), String> {
+    let plan = plan_notify_off();
+    let result = run_notify_steps(&plan, run_notify_step, || systemctl("restart", PLASMA_UNIT));
+    notify_status();
+    result
 }
