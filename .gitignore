@@ -28,3 +28,22 @@ rustc-ice-*.txt
 
 # normandy-menu (C++/cmake) out-of-source build
 menu/build
+
+# Never published: private scratch and reference data, screenshots and logs of this machine,
+# downloads and clones, and files kept only locally.
+/scratch/
+/references/
+/shots/
+/tab-indicator/shots/
+__pycache__/
+/0
+/CraftAnything/
+/SYNC-WORKTREES.sh
+/packaging/kwi-normandy-git/*.tar.gz
+/packaging/kwi-normandy-git/kwi/
+/docs/safe-to-delete.md
+# The Slider font may not be redistributed (README: "The Slider font is not included").
+/assets/Slider.TTF
+/tab-indicator/assets/Slider.TTF
+# The SDDM login theme is published separately, after its images are reviewed.
+/SDDM/
