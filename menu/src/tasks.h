@@ -14,6 +14,8 @@
 
 #include <memory>
 
+class QScreen;
+
 namespace TaskManager
 {
 class ActivityInfo;
@@ -29,9 +31,14 @@ public:
     ~TasksService() override;
 
 public slots:
-    // options: screen (s connector), filterByScreen / filterByVirtualDesktop / filterByActivity (b),
-    // groupMode (s "none"|"applications" or i), sortMode (s or i), launchers (as). Re-opening an id replaces the view.
+    // options (README "OpenView options"): screen (s connector), filterByScreen / filterByVirtualDesktop /
+    // filterByActivity / filterMinimized (b), groupMode (s "none"|"applications" or i), sortMode (s or i),
+    // groupingAppIdBlacklist / groupingLauncherUrlBlacklist (as), filterByRegion (s or i), region (ai x,y,w,h in the
+    // screen's coordinates), launchers (as). Re-opening an id replaces the view (a new model).
     void OpenView(const QString &viewId, const QVariantMap &options);
+    // Changes only the options present in the map, on the existing model (cheap: for a region that follows the
+    // panel, or a new launcher list). Unknown view: ignored.
+    void UpdateView(const QString &viewId, const QVariantMap &options);
     void CloseView(const QString &viewId);
     QList<QVariantMap> GetTasks(const QString &viewId);
 
@@ -40,6 +47,8 @@ public slots:
     void Close(const QString &viewId, const QString &id);
     void ToggleMinimized(const QString &viewId, const QString &id);
     void ToggleMaximized(const QString &viewId, const QString &id);
+    void ToggleKeepAbove(const QString &viewId, const QString &id);
+    void RequestMove(const QString &viewId, const QString &id);
     void MoveToVirtualDesktop(const QString &viewId, const QString &id, const QString &desktop);
     void RequestPin(const QString &viewId, const QString &id, bool pin);
     void ActivateNext(const QString &viewId);
@@ -53,6 +62,10 @@ private:
     struct View;
     View *view(const QString &viewId);
     void activateRelative(const QString &viewId, int step);
+    void applyOptions(View *v, const QVariantMap &options);
+    void applyGeometry(View *v); // screen + region rect from the output's current geometry
+    void screensChanged(); // output added / removed / moved: every view's geometry again
+    void watchScreen(QScreen *screen);
 
     QHash<QString, std::shared_ptr<View>> m_views;
     std::unique_ptr<TaskManager::ActivityInfo> m_activities;

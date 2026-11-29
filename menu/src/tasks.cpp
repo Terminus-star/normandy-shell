@@ -19,6 +19,7 @@
 
 #include <abstracttasksmodel.h>
 #include <activityinfo.h>
+#include <regionfiltermode.h>
 #include <tasksmodel.h>
 
 #include <cstdio>
@@ -64,6 +65,32 @@ TasksModel::SortMode parseSortMode(const QVariant &v)
     if (s == QLatin1String("window-position") || s == QLatin1String("6"))
         return TasksModel::SortWindowPositionHorizontal;
     return TasksModel::SortManual; // Plasma's default (sortingStrategy 1)
+}
+
+RegionFilterMode::Mode parseRegionMode(const QVariant &v)
+{
+    const QString s = v.toString().toLower();
+    if (s == QLatin1String("inside") || s == QLatin1String("1"))
+        return RegionFilterMode::Inside;
+    if (s == QLatin1String("intersect") || s == QLatin1String("2"))
+        return RegionFilterMode::Intersect;
+    if (s == QLatin1String("outside") || s == QLatin1String("3"))
+        return RegionFilterMode::Outside;
+    return RegionFilterMode::Disabled;
+}
+
+// "region" (ai: x, y, width, height). Anything else (wrong length, empty, non-positive size) = no region.
+QRect toRect(const QVariant &v)
+{
+    QList<int> n;
+    if (v.canConvert<QDBusArgument>())
+        n = qdbus_cast<QList<int>>(v.value<QDBusArgument>());
+    else
+        for (const QVariant &x : v.toList())
+            n << x.toInt();
+    if (n.size() != 4 || n[2] <= 0 || n[3] <= 0)
+        return QRect();
+    return QRect(n[0], n[1], n[2], n[3]);
 }
 
 QScreen *screenByName(const QString &name)
@@ -124,9 +151,15 @@ std::vector<Row> collectRows(TasksModel *model)
 struct TasksService::View {
     QString id;
     QString screen;
+    QRect region; // as the client sent it: in the screen's coordinates (global when no screen is named); null = none
     TasksModel *model = nullptr; // owns the timer (its child)
     QTimer *timer = nullptr;
     ~View() { delete model; }
+    void poke()
+    {
+        if (timer && !timer->isActive())
+            timer->start();
+    }
 };
 
 TasksService::TasksService(QObject *parent)
@@ -137,6 +170,85 @@ TasksService::TasksService(QObject *parent)
     const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
     m_iconDir = runtime + QStringLiteral("/normandy-tasks-icons");
     QDir().mkpath(m_iconDir);
+
+    // Output hot-plug: a view's screen geometry (filterByScreen) and region are global coordinates, so they are
+    // recomputed whenever an output appears, goes or moves. Removal is handled one event-loop turn later, when the
+    // screen is surely out of QGuiApplication::screens().
+    for (QScreen *s : QGuiApplication::screens())
+        watchScreen(s);
+    connect(qApp, &QGuiApplication::screenAdded, this, [this](QScreen *s) {
+        watchScreen(s);
+        screensChanged();
+    });
+    connect(qApp, &QGuiApplication::screenRemoved, this, [this] { QTimer::singleShot(0, this, &TasksService::screensChanged); });
+}
+
+void TasksService::watchScreen(QScreen *screen)
+{
+    connect(screen, &QScreen::geometryChanged, this, &TasksService::screensChanged);
+}
+
+void TasksService::screensChanged()
+{
+    for (const auto &v : std::as_const(m_views)) {
+        applyGeometry(v.get());
+        v->poke(); // the rows' "screen" key may have changed without any model signal
+    }
+}
+
+void TasksService::applyGeometry(View *v)
+{
+    TasksModel *m = v->model;
+    QScreen *s = v->screen.isEmpty() ? nullptr : screenByName(v->screen);
+    if (!v->screen.isEmpty() && !s)
+        std::fprintf(stderr, "[tasks] view %s: output %s is not present; screen and region filters are off\n", qPrintable(v->id), qPrintable(v->screen));
+    // An invalid QRect switches libtaskmanager's screen / region filtering off.
+    m->setScreenGeometry(s ? s->geometry() : QRect());
+    if (v->region.isNull() || (!v->screen.isEmpty() && !s))
+        m->setRegionGeometry(QRect());
+    else
+        m->setRegionGeometry(s ? v->region.translated(s->geometry().topLeft()) : v->region);
+}
+
+// Applies the options present in the map; absent keys keep their current value.
+void TasksService::applyOptions(View *v, const QVariantMap &o)
+{
+    TasksModel *m = v->model;
+    auto has = [&](const char *key) { return o.contains(QLatin1String(key)); };
+    auto get = [&](const char *key) { return o.value(QLatin1String(key)); };
+    if (has("sortMode"))
+        m->setSortMode(parseSortMode(get("sortMode")));
+    if (has("groupMode"))
+        m->setGroupMode(parseGroupMode(get("groupMode")));
+    if (has("groupingAppIdBlacklist"))
+        m->setGroupingAppIdBlacklist(toStringList(get("groupingAppIdBlacklist")));
+    if (has("groupingLauncherUrlBlacklist"))
+        m->setGroupingLauncherUrlBlacklist(toStringList(get("groupingLauncherUrlBlacklist")));
+    if (has("filterByVirtualDesktop"))
+        m->setFilterByCurrentVirtualDesktop(get("filterByVirtualDesktop").toBool());
+    if (has("filterByActivity"))
+        m->setFilterByActivity(get("filterByActivity").toBool());
+    if (has("filterByScreen"))
+        m->setFilterByScreen(get("filterByScreen").toBool());
+    if (has("filterMinimized"))
+        m->setFilterMinimized(get("filterMinimized").toBool());
+    if (has("filterByRegion"))
+        m->setFilterByRegion(parseRegionMode(get("filterByRegion")));
+    bool geometry = false;
+    if (has("screen")) {
+        v->screen = get("screen").toString();
+        geometry = true;
+    }
+    if (has("region")) {
+        v->region = toRect(get("region"));
+        geometry = true;
+    }
+    if (geometry)
+        applyGeometry(v);
+    // The launcher list goes last, as Plasma does it ("after the above churn is done"), so the initial list is not
+    // reported back as a change.
+    if (has("launchers"))
+        m->setLauncherList(toStringList(get("launchers")));
 }
 
 TasksService::~TasksService() = default;
@@ -153,7 +265,6 @@ void TasksService::OpenView(const QString &viewId, const QVariantMap &o)
 
     auto v = std::make_shared<View>();
     v->id = viewId;
-    v->screen = o.value(QStringLiteral("screen")).toString();
     auto *m = new TasksModel;
     v->model = m;
     v->timer = new QTimer(m);
@@ -166,26 +277,35 @@ void TasksService::OpenView(const QString &viewId, const QVariantMap &o)
     //   groupMode = Applications (groupingStrategy 1), groupInline = false (group popups),
     //   groupingWindowTasksThreshold = -1 (iconsOnly: never "only group when full"),
     //   filterByCurrentVirtualDesktop = showOnlyCurrentDesktop (default true), filterByActivity (default true),
-    //   filterByScreen = showOnlyCurrentScreen (default false), filterNotMinimized = false.
+    //   filterByScreen = showOnlyCurrentScreen (default false), filterNotMinimized = false,
+    //   groupingAppIdBlacklist / groupingLauncherUrlBlacklist (default empty), filterMinimized false, no region.
     m->setHideActivatedLaunchers(true);
     m->setLaunchInPlace(true);
     m->setSeparateLaunchers(true);
     m->setGroupInline(false);
     m->setGroupingWindowTasksThreshold(-1);
-    m->setSortMode(parseSortMode(o.value(QStringLiteral("sortMode"))));
-    m->setGroupMode(parseGroupMode(o.value(QStringLiteral("groupMode"))));
-    m->setFilterByCurrentVirtualDesktop(o.value(QStringLiteral("filterByVirtualDesktop"), true).toBool());
-    m->setFilterByActivity(o.value(QStringLiteral("filterByActivity"), true).toBool());
-    m->setFilterByScreen(o.value(QStringLiteral("filterByScreen"), false).toBool());
-    if (QScreen *s = screenByName(v->screen))
-        m->setScreenGeometry(s->geometry());
     m->setActivity(m_activities->currentActivity());
     connect(m_activities.get(), &TaskManager::ActivityInfo::currentActivityChanged, m, [this, m] {
         m->setActivity(m_activities->currentActivity());
     });
-    // Only hook up the launcher list last, as Plasma does ("after the above churn is done"), so the initial list
-    // is not reported back as a change.
-    m->setLauncherList(toStringList(o.value(QStringLiteral("launchers"))));
+    // Defaults for every key, overridden by what the client sent; applyOptions sets the launcher list last.
+    QVariantMap all{
+        {QStringLiteral("screen"), QString()},
+        {QStringLiteral("region"), QVariantList()},
+        {QStringLiteral("sortMode"), QStringLiteral("manual")},
+        {QStringLiteral("groupMode"), QStringLiteral("applications")},
+        {QStringLiteral("groupingAppIdBlacklist"), QStringList()},
+        {QStringLiteral("groupingLauncherUrlBlacklist"), QStringList()},
+        {QStringLiteral("filterByVirtualDesktop"), true},
+        {QStringLiteral("filterByActivity"), true},
+        {QStringLiteral("filterByScreen"), false},
+        {QStringLiteral("filterMinimized"), false},
+        {QStringLiteral("filterByRegion"), QStringLiteral("disabled")},
+        {QStringLiteral("launchers"), QStringList()},
+    };
+    for (auto it = o.constBegin(); it != o.constEnd(); ++it)
+        all.insert(it.key(), it.value());
+    applyOptions(v.get(), all);
 
     // One coalescing timer per view: any model change starts it if it is not running, TasksChanged goes out when it
     // fires. Result: at most one signal per 50 ms, and always one after the last change.
@@ -206,6 +326,15 @@ void TasksService::OpenView(const QString &viewId, const QVariantMap &o)
     m_views.insert(viewId, v);
     std::fprintf(stderr, "[tasks] OpenView %s screen=%s launchers=%lld\n", qPrintable(viewId), qPrintable(v->screen),
                  static_cast<long long>(m->launcherList().size()));
+}
+
+void TasksService::UpdateView(const QString &viewId, const QVariantMap &o)
+{
+    View *v = view(viewId);
+    if (!v)
+        return;
+    applyOptions(v, o);
+    v->poke(); // a filter change may not touch any row the client has, but the client still wants a fresh list
 }
 
 void TasksService::CloseView(const QString &viewId)
@@ -230,6 +359,7 @@ QList<QVariantMap> TasksService::GetTasks(const QString &viewId)
         t[QStringLiteral("parent")] = row.parent;
         t[QStringLiteral("app_id")] = d(AbstractTasksModel::AppId).toString();
         t[QStringLiteral("app_name")] = d(AbstractTasksModel::AppName).toString();
+        t[QStringLiteral("generic_name")] = d(AbstractTasksModel::GenericName).toString();
         t[QStringLiteral("title")] = d(Qt::DisplayRole).toString();
         t[QStringLiteral("launcher_url")] = d(AbstractTasksModel::LauncherUrlWithoutIcon).toUrl().toString();
         t[QStringLiteral("is_launcher")] = d(AbstractTasksModel::IsLauncher).toBool();
@@ -240,6 +370,9 @@ QList<QVariantMap> TasksService::GetTasks(const QString &viewId)
         t[QStringLiteral("child_count")] = d(AbstractTasksModel::ChildCount).toInt();
         t[QStringLiteral("is_active")] = d(AbstractTasksModel::IsActive).toBool();
         t[QStringLiteral("is_minimized")] = d(AbstractTasksModel::IsMinimized).toBool();
+        t[QStringLiteral("is_maximized")] = d(AbstractTasksModel::IsMaximized).toBool();
+        t[QStringLiteral("is_fullscreen")] = d(AbstractTasksModel::IsFullScreen).toBool();
+        t[QStringLiteral("is_keep_above")] = d(AbstractTasksModel::IsKeepAbove).toBool();
         t[QStringLiteral("demands_attention")] = d(AbstractTasksModel::IsDemandingAttention).toBool();
         t[QStringLiteral("is_on_all_desktops")] = d(AbstractTasksModel::IsOnAllVirtualDesktops).toBool();
         // Launchers report a placeholder desktop "0": only rows that have a window carry real desktop ids.
@@ -353,6 +486,18 @@ void TasksService::ToggleMinimized(const QString &viewId, const QString &id)
 void TasksService::ToggleMaximized(const QString &viewId, const QString &id)
 {
     WITH_ROW(viewId, id, model->requestToggleMaximized(idx));
+}
+
+void TasksService::ToggleKeepAbove(const QString &viewId, const QString &id)
+{
+    WITH_ROW(viewId, id, model->requestToggleKeepAbove(idx));
+}
+
+// KWin starts an interactive move of the window (it follows the pointer until a click), as the title-bar menu's
+// "Move" does. It is not a move to coordinates.
+void TasksService::RequestMove(const QString &viewId, const QString &id)
+{
+    WITH_ROW(viewId, id, model->requestMove(idx));
 }
 
 // desktop: a virtual desktop id as listed in a row's "desktops"; empty string = all desktops (empty list for Plasma).

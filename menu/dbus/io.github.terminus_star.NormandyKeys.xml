@@ -1,0 +1,26 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  The modifier-key watcher of normandy-menu (menu/).
+  Bus name: io.github.terminus_star.NormandyMenu (session bus; the same name as the menu, no new name is owned).
+  Object: /io/github/terminus_star/NormandyKeys. Interface: io.github.terminus_star.NormandyKeys.
+  Licence: Apache-2.0.
+
+  Read-only: the helper only listens. Nothing here sets, latches or locks a key.
+  Key names are the fixed lower-case strings "alt", "control", "shift", "meta" and "altgr";
+  KModifierKeyInfo on Wayland reads them from KWin's org_kde_kwin_keystate version 5.
+-->
+<node>
+  <interface name="io.github.terminus_star.NormandyKeys">
+    <!-- The five keys held down right now, in the order alt, control, shift, meta, altgr. -->
+    <method name="GetPressed">
+      <arg type="as" name="pressed" direction="out"/>
+    </method>
+
+    <!-- Sent whenever one of those keys is pressed (true) or released (false). -->
+    <signal name="ModifierChanged">
+      <arg type="s" name="key"/>
+      <arg type="b" name="pressed"/>
+    </signal>
+  </interface>
+</node>

@@ -8,6 +8,8 @@
 //   * everything (window, QMenu, style polish) is created at start; Popup only fills the menu and maps the window.
 #include <LayerShellQt/Window>
 
+#include <KModifierKeyInfo>
+
 #include <QAction>
 #include <QApplication>
 #include <QDBusConnection>
@@ -21,11 +23,13 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScreen>
+#include <QStringList>
 #include <QStyle>
 #include <QTimer>
 #include <QWidget>
 #include <QWindow>
 
+#include "modifier_names.h"
 #include "tasks.h"
 
 #include <cstdio>
@@ -37,6 +41,11 @@ class Overlay : public QWidget
 public:
     Overlay() : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint)
     {
+        // The attribute gives the window its alpha buffer when the native window is created (MenuService does that
+        // right after this constructor and then clears the attribute). It must not be set when the widget is polished:
+        // with "blur windows with hard-coded translucency" (hspec blur_translucent) Kvantum's polish(QWidget*) registers
+        // such a window with its BlurHelper, which asks the compositor (ext_background_effect_v1 set_blur_region with
+        // a region covering everything) to blur the whole output behind the full-screen overlay.
         setAttribute(Qt::WA_TranslucentBackground);
         setAttribute(Qt::WA_NoSystemBackground);
     }
@@ -60,6 +69,9 @@ public:
     MenuService()
     {
         m_overlay.createWinId(); // native window now, so LayerShellQt::Window::get() works
+        // The platform window now exists with its alpha buffer. Drop the widget attribute again (see Overlay::Overlay):
+        // Kvantum blurs every window that has Qt::WA_TranslucentBackground when it is polished (at the first show).
+        m_overlay.setAttribute(Qt::WA_TranslucentBackground, false);
         m_lsw = LayerShellQt::Window::get(m_overlay.windowHandle());
         m_lsw->setLayer(LayerShellQt::Window::LayerOverlay);
         m_lsw->setAnchors(LayerShellQt::Window::Anchors(LayerShellQt::Window::AnchorTop | LayerShellQt::Window::AnchorBottom
@@ -304,6 +316,44 @@ private:
     static constexpr int kFocusTimeoutMs = 300;
 };
 
+// The Alt watcher: publishes the modifier keys the keyboard currently holds on the existing io.github.terminus_star.NormandyMenu
+// bus name (object /io/github/terminus_star/NormandyKeys, interface io.github.terminus_star.NormandyKeys, menu/dbus/). Read-only: it only
+// listens; it never sets or latches a key. Any other front end can use it, not just the tab bar.
+class KeysService : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "io.github.terminus_star.NormandyKeys")
+public:
+    explicit KeysService(QObject *parent = nullptr)
+        : QObject(parent)
+    {
+        connect(&m_info, &KModifierKeyInfo::keyPressed, this, [this](Qt::Key key, bool pressed) {
+            const QString name = modifierName(key);
+            if (!name.isEmpty())
+                emit ModifierChanged(name, pressed);
+        });
+    }
+
+public slots:
+    // The five modifiers currently held, in the documented order (alt, control, shift, meta, altgr).
+    QStringList GetPressed() const
+    {
+        static constexpr Qt::Key keys[] = {Qt::Key_Alt, Qt::Key_Control, Qt::Key_Shift, Qt::Key_Meta, Qt::Key_AltGr};
+        QStringList pressed;
+        for (Qt::Key key : keys) {
+            if (m_info.isKeyPressed(key))
+                pressed.append(modifierName(key));
+        }
+        return pressed;
+    }
+
+signals:
+    void ModifierChanged(const QString &key, bool pressed);
+
+private:
+    KModifierKeyInfo m_info;
+};
+
 int main(int argc, char **argv)
 {
     QApplication app(argc, argv);
@@ -323,6 +373,13 @@ int main(int argc, char **argv)
     bus.registerObject(QStringLiteral("/io/github/terminus_star/NormandyMenu"), &service,
                        QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals);
     std::fprintf(stderr, "[menu] ready on io.github.terminus_star.NormandyMenu\n");
+
+    // The modifier-key watcher rides on the same bus name, on its own object/interface. It starts before the task
+    // service so a tab bar asking for Alt never waits for libtaskmanager.
+    KeysService keys;
+    bus.registerObject(QStringLiteral("/io/github/terminus_star/NormandyKeys"), &keys,
+                       QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals);
+    std::fprintf(stderr, "[keys] ready on io.github.terminus_star.NormandyKeys (alt watcher)\n");
 
     // Task manager model (Plasma's libtaskmanager) on its own name and object, same process. Created after the menu
     // is ready so menu popups never wait for it.
