@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Normandy Launcher (testing)
+GenericName=Start menu
+Comment=Show or hide the Normandy launcher (launcher/ in the normandy-shell project)
+Exec=~/Projects/normandy-shell/launcher/normandy-launcher-toggle.sh
+Icon=systems-alliance
+Terminal=false
+Categories=Utility;
+StartupNotify=false

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Normandy Launcher (file search)
+GenericName=File search
+Comment=Show or hide the Normandy launcher's files-only pop-up (Alt+Space; the output is the compositor's, as for a plain Meta+Space)
+Exec=gdbus call --session --dest io.github.terminus_star.NormandyLauncher --object-path /io/github/terminus_star/NormandyLauncher/Control --method io.github.terminus_star.NormandyLauncher.Control.ToggleFileSearch "" ""
+Icon=system-search
+Terminal=false
+Categories=Utility;
+NoDisplay=true
+StartupNotify=false

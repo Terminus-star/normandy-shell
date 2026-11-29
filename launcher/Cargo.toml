@@ -1,0 +1,36 @@
+[package]
+name = "normandy-launcher"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The launcher is a library (src/lib.rs, the LauncherModule) with a thin program on top (src/main.rs), like the panel.
+[lib]
+name = "normandy_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "normandy-launcher"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_8"] }
+glib = "0.22"
+gdk-pixbuf = "0.22"
+gtk4-layer-shell = "0.8"
+normandy-common = { path = "../common" }
+# KWin blur-behind (backing = blur): the GTK window's wl_surface / wl_display (gdk4-wayland, MIT) and the
+# org_kde_kwin_blur protocol (wayland-client + wayland-protocols-plasma, MIT, Smithay).
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+# ext_background_effect_v1 (the standard blur protocol, staging; KWin 6.8): preferred over org_kde_kwin_blur.
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# The blur surface is a raw layer-shell surface made outside GDK (GDK owns the ext_background_effect slot of every GTK
+# window): zwlr_layer_shell_v1 (wayland-protocols-wlr 0.3.12, MIT, Smithay; the owner approved this one new crate).
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Read-only look into KDE's activity database (the Plasma favourites = the pinned apps). The system's libsqlite3 is
+# linked (no "bundled" feature), so no C source is compiled here.
+rusqlite = "0.37"
+# malloc_trim(0) only (idle = trim: hand the freed heap back to the OS once hidden). Same version as common/ and the HUD.
+libc = "0.2"
