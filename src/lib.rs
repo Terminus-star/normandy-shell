@@ -15,7 +15,9 @@ mod style_me1;
 use chrono::{Datelike, Local, Timelike};
 use normandy_common::anim;
 use normandy_common::audio;
+use normandy_common::clock::{self, ClockFace, ClockSubscription, ClockTick};
 use normandy_common::draw::*;
+use normandy_common::hud_art::{self, background_path};
 use normandy_common::kwin_report::fullscreen_outputs_of;
 use gdk_pixbuf::Pixbuf;
 use gtk::cairo::Context;
@@ -61,10 +63,9 @@ const CPU_PANEL_H: i32 = 230;
 // further.
 const MAX_DRIVES: usize = 4;
 
-// Deliberate display order for this machine's drives, most-used first. This is a
-// personal preference, not something derivable generically — a fresh machine with
-// different drives just falls back to encounter order (see refresh_storage).
-const DRIVE_ORDER: &[&str] = &["root", "OS", "PortableSSD", "Transcend"];
+// The display order of the drives is a personal preference, so it lives in popup.conf, not in code:
+// `drive_order = root, OS, PortableSSD, Transcend` (labels, comma separated, most-used first; see
+// `parse_drive_order`). Without that line the drives keep their encounter order (see refresh_storage).
 
 // Storage panel's icon row geometry — shared between drawing and click hit-testing
 // (drive_button_at, logo_icon_hit) so hit-testing can't drift out of sync with what's
@@ -269,6 +270,67 @@ impl HudStyle {
     }
 }
 
+/// Reads the `clock_seconds = on|off` line of popup.conf, parsed like `style =` (`#` starts a comment, case does not
+/// matter, the last valid line wins). No such line, or any other value, means on: the seconds figure and the blinking
+/// colon are shown, as the clock always did. Off draws hours:minutes with a steady colon, redrawn once a minute.
+pub fn parse_clock_seconds(text: &str) -> bool {
+    let mut on = true;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key.trim().to_ascii_lowercase() != "clock_seconds" {
+            continue;
+        }
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" => on = true,
+            "off" => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+/// The `clock_seconds` setting from `~/.config/normandy-shell/popup.conf` (on when the file or line is missing). Read
+/// when the HUD starts and again whenever the media pop-up starts (`Hud::popup_start`, where popup.conf is re-read).
+fn load_clock_seconds() -> bool {
+    fs::read_to_string(config_dir().join("popup.conf")).map(|text| parse_clock_seconds(&text)).unwrap_or(true)
+}
+
+/// Reads the `drive_order = label, label, ...` line of popup.conf (`#` starts a comment, the key's case does not matter,
+/// the last line wins; spaces around labels are dropped, empty items are skipped, a repeated label keeps its first
+/// place). Example for the owner's machine: `drive_order = root, OS, PortableSSD, Transcend`. No such line, or an empty
+/// one, gives an empty list: the drives then keep their encounter order. Labels that match no drive are simply never
+/// used (see `drive_rank`).
+pub fn parse_drive_order(text: &str) -> Vec<String> {
+    let mut order = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if key.trim().to_ascii_lowercase() != "drive_order" {
+            continue;
+        }
+        order.clear();
+        for label in value.split(',').map(str::trim).filter(|l| !l.is_empty()) {
+            if !order.iter().any(|l| l == label) {
+                order.push(label.to_string());
+            }
+        }
+    }
+    order
+}
+
+/// The sort key of the drive `label`: its place in `order`, or after all of them (the stable sort then keeps the
+/// encounter order among the unlisted ones).
+pub fn drive_rank(order: &[String], label: &str) -> usize {
+    order.iter().position(|l| l == label).unwrap_or(usize::MAX)
+}
+
+/// The `drive_order` list from `~/.config/normandy-shell/popup.conf` (empty when the file or line is missing). Read
+/// once, when the HUD starts.
+fn load_drive_order() -> Vec<String> {
+    fs::read_to_string(config_dir().join("popup.conf")).map(|text| parse_drive_order(&text)).unwrap_or_default()
+}
+
 /// The five panel backgrounds of one style.
 #[derive(Clone)]
 struct Backgrounds {
@@ -283,6 +345,8 @@ struct Backgrounds {
 struct Assets {
     // The current style; switched live by clicking the CPU logo (`set_style`), so every panel reads it at draw time.
     style: Cell<HudStyle>,
+    // Whether the clock bar shows seconds (popup.conf `clock_seconds`, see `parse_clock_seconds`); read at draw time.
+    clock_seconds: Cell<bool>,
     // Both background sets stay loaded, so a switch needs no file access: classic = the repo's PNGs; me1 = private
     // hi-res game renders where installed, else the same PNGs.
     bg_classic: Backgrounds,
@@ -316,7 +380,9 @@ struct Assets {
 
 impl Assets {
     fn load() -> Self {
-        Self::load_with(HudStyle::load())
+        let assets = Self::load_with(HudStyle::load());
+        assets.clock_seconds.set(load_clock_seconds());
+        assets
     }
 
     fn load_with(style: HudStyle) -> Self {
@@ -324,12 +390,10 @@ impl Assets {
         // A panel background: for style me1, a private higher-resolution render of the game's art in
         // `$XDG_DATA_HOME/normandy-shell/me1-art/<name>` wins when present (it is never shipped in the repo); otherwise,
         // and always for classic, the repo's PNG. draw_scaled_pixbuf resamples to device pixels, so a 2-4x image needs
-        // no other change and stays sharp on a scaled output.
+        // no other change and stays sharp on a scaled output. (The choice is `hud_art::background_path`, shared with
+        // the notification cards.)
         let backgrounds = |me1: bool| {
-            let load = |name: &str| {
-                let private = glib::user_data_dir().join("normandy-shell/me1-art").join(name);
-                load_pixbuf(if me1 && private.is_file() { private } else { dir.join(name) })
-            };
+            let load = |name: &str| load_pixbuf(background_path(dir, name, me1));
             Backgrounds {
                 clock: load("clock-background.png"),
                 cpu: load("cpu-background.png"),
@@ -340,6 +404,7 @@ impl Assets {
         };
         Self {
             style: Cell::new(style),
+            clock_seconds: Cell::new(true),
             bg_classic: backgrounds(false),
             bg_me1: backgrounds(true),
             areas: RefCell::new(Vec::new()),
@@ -366,6 +431,10 @@ impl Assets {
 
     fn style(&self) -> HudStyle {
         self.style.get()
+    }
+
+    fn clock_seconds(&self) -> bool {
+        self.clock_seconds.get()
     }
 
     fn bg(&self) -> &Backgrounds {
@@ -646,6 +715,8 @@ struct Stats {
     /// arrived in one second — the same trap refresh_cpu (via last_cpu.len()) and
     /// refresh_storage (via last_disk.get()) already avoid for their own counters.
     has_net_baseline: bool,
+    /// Drive labels in the user's display order (popup.conf `drive_order`); empty: encounter order.
+    drive_order: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -661,6 +732,7 @@ impl Stats {
         let mut stats = Self::default();
         stats.cpu_vendor = read_cpu_vendor();
         stats.logo_presets = load_logo_presets();
+        stats.drive_order = load_drive_order();
         stats.refresh();
         stats
     }
@@ -813,10 +885,11 @@ impl Stats {
             });
         }
 
-        // A fixed, deliberate display order rather than whatever order /proc/mounts
-        // happens to list things in — anything not in the list keeps its relative
-        // encounter order, appended after the ones that are.
-        drives.sort_by_key(|d| DRIVE_ORDER.iter().position(|&l| l == d.label).unwrap_or(usize::MAX));
+        // The user's display order (popup.conf `drive_order`) rather than whatever order
+        // /proc/mounts happens to list things in — anything not in the list keeps its
+        // relative encounter order (the sort is stable), appended after the ones that are.
+        let order = &self.drive_order;
+        drives.sort_by_key(|d| drive_rank(order, &d.label));
 
         self.last_disk = diskstats;
         self.drives = drives;
@@ -1645,7 +1718,7 @@ fn format_rate(bytes_per_sec: f64) -> String {
 /// to redraw them and to destroy them.
 struct MonitorSet {
     monitor: Option<gdk::Monitor>,
-    /// The four stats windows, redrawn by the 1-second timer.
+    /// The four stats windows in `PANEL_*` order, redrawn by the 1-second timer when what they show changed.
     areas: Vec<DrawingArea>,
     /// The media widget, kept apart because it is redrawn on player/volume events (and by
     /// the timer only while a track is playing), not unconditionally every second.
@@ -1682,8 +1755,14 @@ struct Hud {
     /// and sync_monitors can momentarily leave it with none (every monitor unplugged);
     /// the hold keeps the use-count above zero until `teardown` releases it.
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
-    /// The 1-second stats timer.
+    /// The 1-second stats timer (CPU, storage and network panels; the clock bar has its own tick, `clock_sub`).
     stats_timer: RefCell<Option<glib::SourceId>>,
+    /// The clock bar's place on the process's shared clock tick (normandy_common::clock): called at the next second
+    /// with popup.conf's clock_seconds on, at the next minute with it off. Dropped (unsubscribed) by `teardown`.
+    clock_sub: RefCell<Option<ClockSubscription>>,
+    /// The drawn key (`panel_keys`) of each stats panel as of its last timer redraw, so the timer only redraws a
+    /// panel whose picture changed. Shared by every monitor: they all draw the same `Stats`.
+    drawn_keys: RefCell<[String; PANEL_COUNT]>,
     /// The handler on GDK's monitor list (items-changed).
     monitors_handler: RefCell<Option<glib::SignalHandlerId>>,
     /// Watches kdeglobals so KDE's animation speed (normandy_common::anim) follows System Settings while the HUD runs.
@@ -1779,6 +1858,8 @@ impl HudModule {
                 id.remove();
             }
         }
+        // the clock tick (dropping the subscription unsubscribes; the last one stops the shared timer)
+        hud.clock_sub.borrow_mut().take();
         // the monitors watcher
         if let (Some(id), Some(display)) = (hud.monitors_handler.borrow_mut().take(), gdk::Display::default()) {
             display.monitors().disconnect(id);
@@ -1811,6 +1892,166 @@ impl HudModule {
         // the app hold (last: with no windows left, GApplication may now quit if nothing else holds it)
         hud.hold.borrow_mut().take();
     }
+}
+
+// ---- drawn keys: what each stats panel shows, so the 1-second timer only redraws a panel whose picture changed ----
+//
+// A key holds every value its draw function reads that can change between ticks, in the form it reaches the screen:
+// text exactly as formatted there (so 12.31 % and 12.34 % are the same "12.3"), and bar / ring fills rounded to a
+// quarter pixel of their length (`quarter_px`). Equal keys mean an identical picture. Both styles (classic, ME1) show
+// the same values in the same precision, so one key serves both; a style switch redraws everything itself
+// (`Assets::set_style`), as do clicks on the storage panel.
+
+/// Index of each stats panel in `MonitorSet::areas` and in a key array (the order `build_set` creates them in).
+const PANEL_CLOCK: usize = 0;
+const PANEL_CPU: usize = 1;
+const PANEL_STORAGE: usize = 2;
+const PANEL_NETWORK: usize = 3;
+const PANEL_COUNT: usize = 4;
+
+/// The bar / ring lengths the fills are rounded against: about the widest of them (bars are 121-125 px inside, the
+/// largest core ring is ~69 px round).
+const BAR_KEY_PX: f64 = 125.0;
+const RING_KEY_PX: f64 = 70.0;
+
+/// A 0..1 fill as quarter pixels of a `length_px` long bar: what can visibly change when the fill does.
+fn quarter_px(fraction: f64, length_px: f64) -> i64 {
+    (fraction.clamp(0.0, 1.0) * length_px * 4.0).round() as i64
+}
+
+/// The keys of all four stats panels, in `PANEL_*` order. `clock_seconds` is the popup.conf setting: with it on, the
+/// clock's key (and with it the full-width bar) changes every second; off, once a minute.
+fn panel_keys(stats: &Stats, now: &(impl Datelike + Timelike), clock_seconds: bool) -> [String; PANEL_COUNT] {
+    let mut keys: [String; PANEL_COUNT] = Default::default();
+    keys[PANEL_CLOCK] = clock_key(now, clock_seconds);
+    keys[PANEL_CPU] = cpu_key(stats);
+    keys[PANEL_STORAGE] = storage_key(stats);
+    keys[PANEL_NETWORK] = network_key(stats);
+    keys
+}
+
+/// Stores `now` as the last drawn keys and says which panels differ from before (those need a redraw).
+fn changed_panels(last: &mut [String; PANEL_COUNT], now: [String; PANEL_COUNT]) -> [bool; PANEL_COUNT] {
+    let mut changed = [false; PANEL_COUNT];
+    for (i, key) in now.into_iter().enumerate() {
+        if last[i] != key {
+            changed[i] = true;
+            last[i] = key;
+        }
+    }
+    changed
+}
+
+/// What the clock bar shows (draw_clock_bar, both styles): weekday, date, 12 h time and AM/PM, plus the seconds (which
+/// also decide the blinking colon) when popup.conf's clock_seconds is on. Always 12 h.
+fn hud_clock_face(shows_seconds: bool) -> ClockFace {
+    ClockFace { shows_seconds, use_24h: false, date_format: "%A %b %d %Y".into() }
+}
+
+/// The clock bar's key, the shared clock tick's (`clock::face_key`) for the HUD's face. The tick itself reads glib's
+/// time; this chrono form is what `panel_keys` and the tests use.
+fn clock_key(now: &(impl Datelike + Timelike), shows_seconds: bool) -> String {
+    let fields = clock::Fields {
+        year: now.year(),
+        month: now.month() as i32,
+        day: now.day() as i32,
+        hour: now.hour() as i32,
+        minute: now.minute() as i32,
+        second: now.second() as i32,
+    };
+    clock::face_key(&fields, &hud_clock_face(shows_seconds))
+}
+
+/// Everything `draw_cpu_panel` (both styles) shows that changes. (The vendor logo is read once at start.)
+fn cpu_key(stats: &Stats) -> String {
+    use std::fmt::Write;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut key = String::new();
+    let total_ram = if stats.vram_total > 0 {
+        format!("{}GB+{}GB", gib_label(stats.vram_total), gib_label(stats.mem_total))
+    } else {
+        format_bytes(stats.mem_total)
+    };
+    let power = stats.power_watts.map_or("N/A".to_string(), |w| format!("{w:.1} W"));
+    let _ = write!(key, "{total_ram}|{power}|{:.2}|{:?}|", stats.cpu_ghz, stats.gpu_ghz.map(|g| format!("{g:.2}")));
+    // the core rings: how many are lit, and each one's arc
+    let cores = stats.cpu_count.max(1).min(4);
+    for i in 0..cores {
+        let pct = stats.core_percent.get(i).copied().unwrap_or(stats.cpu_percent) / 100.0;
+        let _ = write!(key, "{},", quarter_px(pct, RING_KEY_PX));
+    }
+    // usage and temperature rows: the figures and both halves of each bar
+    let gpu_percent = stats.gpu_percent.unwrap_or(0.0);
+    let _ = write!(
+        key,
+        "|{:.1} {:.1} {} {}|{:.1} {:.1} {} {}",
+        stats.cpu_percent,
+        gpu_percent,
+        quarter_px(stats.cpu_percent / 100.0, BAR_KEY_PX),
+        quarter_px(gpu_percent / 100.0, BAR_KEY_PX),
+        stats.cpu_temp_c.unwrap_or(0.0),
+        stats.gpu_temp_c.unwrap_or(0.0),
+        quarter_px(temp_bar_fill(stats.cpu_temp_c), BAR_KEY_PX),
+        quarter_px(temp_bar_fill(stats.gpu_temp_c), BAR_KEY_PX),
+    );
+    // the memory row: used/total, the three counters and the bar's VRAM / RAM / GTT chunks
+    let gtt = stats.gtt_used.unwrap_or(0);
+    let combined_total = (stats.vram_used + stats.mem_total).max(1) as f64;
+    let ram_used_frac = stats.mem_used as f64 / combined_total;
+    let _ = write!(
+        key,
+        "|{}/{} {:.1} {:.1} {:.1} {} {} {:?}",
+        gib_label(stats.vram_used + stats.mem_used),
+        gib_label(stats.vram_total + stats.mem_total),
+        (stats.vram_used + gtt) as f64 / GIB,
+        stats.mem_used.saturating_sub(gtt) as f64 / GIB,
+        stats.mem_total.saturating_sub(stats.mem_used) as f64 / GIB,
+        quarter_px(stats.vram_used as f64 / combined_total, BAR_KEY_PX),
+        quarter_px(ram_used_frac, BAR_KEY_PX),
+        stats.gtt_used.map(|g| quarter_px((g as f64 / combined_total).min(ram_used_frac), BAR_KEY_PX)),
+    );
+    key
+}
+
+/// Everything `draw_storage_panel` (both styles) shows: the selected drive's figures, its logo, and the drive buttons.
+fn storage_key(stats: &Stats) -> String {
+    let Some(first) = stats.drives.first() else { return "no drives".to_string() };
+    let selected = stats.selected_drive.min(stats.drives.len() - 1);
+    let drive = stats.drives.get(selected).unwrap_or(first);
+    let logo = stats.logo_presets.get(&drive.label).copied().unwrap_or(0).min(3);
+    let (row_label, row_value, row_fill) = match (drive.temp_c, drive.health) {
+        (Some(c), _) => ("Temperature".to_string(), format!("{c:.0} C"), (c / 100.0).clamp(0.0, 1.0)),
+        (None, Some(health)) => health_row(&health, drive.total),
+        (None, None) => ("Temperature".to_string(), "N/A".to_string(), 0.0),
+    };
+    let combined_bps = drive.read_bps + drive.write_bps;
+    format!(
+        "{selected}/{} {} {logo}|{} {} {}|{row_label} {row_value} {}|{:.0}% {}|{} {}",
+        stats.drives.len(),
+        drive.label,
+        format_bytes(drive.total),
+        format_bytes(drive.used),
+        format_bytes(drive.free),
+        quarter_px(row_fill, BAR_KEY_PX),
+        drive.used_percent,
+        quarter_px(drive.used_percent / 100.0, BAR_KEY_PX),
+        format_rate(combined_bps),
+        quarter_px(combined_bps / (200.0 * 1024.0 * 1024.0), BAR_KEY_PX),
+    )
+}
+
+/// Everything `draw_network_panel` (both styles) shows: the two rates and both whole graph histories. The whole
+/// history, not just its newest sample, because every tick scrolls the line and the graph scales to its own peak.
+fn network_key(stats: &Stats) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for history in [&stats.upload_history, &stats.download_history] {
+        history.len().hash(&mut hasher);
+        for value in history {
+            value.to_bits().hash(&mut hasher);
+        }
+    }
+    format!("{} {} {:x}", format_rate(stats.upload_bps), format_rate(stats.download_bps), hasher.finish())
 }
 
 fn build_hud(app: &Application) -> Rc<Hud> {
@@ -1848,6 +2089,8 @@ fn build_hud(app: &Application) -> Rc<Hud> {
             epoch: Instant::now(),
             hold: RefCell::new(Some(app.hold())),
             stats_timer: RefCell::new(None),
+            clock_sub: RefCell::new(None),
+            drawn_keys: RefCell::new(Default::default()),
             monitors_handler: RefCell::new(None),
             anim_monitors: RefCell::new(anim::watch()),
             report_object: RefCell::new(None),
@@ -1906,8 +2149,14 @@ fn build_hud(app: &Application) -> Rc<Hud> {
     let stats_timer = glib::timeout_add_seconds_local(1, move || {
         let Some(timer_hud) = timer_hud.upgrade() else { return glib::ControlFlow::Break };
         timer_hud.stats.borrow_mut().refresh();
+        // Redraw a panel only when its drawn key changed: an unchanged picture is not repainted. Hover, clicks, style
+        // switches and resizes redraw by themselves. The clock bar is not this timer's: the shared clock tick
+        // (`clock_sub` below) redraws it at the wall-clock second or minute, so its slot is ignored here.
+        let keys = panel_keys(&timer_hud.stats.borrow(), &Local::now(), timer_hud.assets.clock_seconds());
+        let mut changed = changed_panels(&mut timer_hud.drawn_keys.borrow_mut(), keys);
+        changed[PANEL_CLOCK] = false;
         for set in timer_hud.sets.borrow().iter() {
-            for area in &set.areas {
+            for (area, _) in set.areas.iter().zip(changed).filter(|(_, changed)| *changed) {
                 area.queue_draw();
             }
         }
@@ -1919,6 +2168,16 @@ fn build_hud(app: &Application) -> Rc<Hud> {
         glib::ControlFlow::Continue
     });
     *hud.stats_timer.borrow_mut() = Some(stats_timer);
+
+    // The clock bar: called by the process's one clock tick only when its text changes (each second with clock_seconds
+    // on, each minute with it off), armed for the wall-clock boundary, so it never drifts against the time shown.
+    let clock_hud = Rc::downgrade(&hud);
+    let sub = ClockTick::shared().subscribe(hud_clock_face(hud.assets.clock_seconds()), move || {
+        if let Some(hud) = clock_hud.upgrade() {
+            hud.redraw_clock_bars();
+        }
+    });
+    *hud.clock_sub.borrow_mut() = Some(sub);
     hud
 }
 
@@ -2077,6 +2336,14 @@ impl Hud {
         // the speed and the hold come from ~/.config/normandy-shell/popup.conf, read afresh each time; the slides
         // then follow KDE's global animation speed (0 = no slide at all, the widget just appears and goes)
         let tuning = popup::Tuning::load().scaled(anim::factor());
+        // popup.conf's clock_seconds is re-read here too; the clock tick is told at once (it re-arms for seconds or
+        // minutes) and the clock bar redraws if that changes what it shows.
+        let clock_seconds = load_clock_seconds();
+        self.assets.clock_seconds.set(clock_seconds);
+        let clock_changed = self.clock_sub.borrow().as_ref().is_some_and(|sub| sub.set_face(hud_clock_face(clock_seconds)));
+        if clock_changed {
+            self.redraw_clock_bars();
+        }
         self.popup.borrow_mut().start(style, MEDIA_WINDOW_W as f64, tuning);
         // show the first frame (off to the right, invisible, over the windows) before the timer's first tick
         let frame = self.popup.borrow().frame();
@@ -2186,6 +2453,17 @@ impl Hud {
         if let Ok(sets) = self.sets.try_borrow() {
             for set in sets.iter() {
                 set.media_area.queue_draw();
+            }
+        }
+    }
+
+    /// Redraws every monitor's clock bar (called by the clock tick when the shown time changes).
+    fn redraw_clock_bars(&self) {
+        if let Ok(sets) = self.sets.try_borrow() {
+            for set in sets.iter() {
+                if let Some(area) = set.areas.get(PANEL_CLOCK) {
+                    area.queue_draw();
+                }
             }
         }
     }
@@ -3116,17 +3394,12 @@ fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Media>,
     // Volume: the long thin line across the top plus eight short stepped ones that fill in
     // turn over the last stretch (this used to show playback progress; the two swapped). All
     // fill from the right, like the skin. "n%" sits at the top right where the line widens;
-    // clicking it toggles mute.
-    const STEP_MAX: [f64; 8] = [15.0, 14.3333, 13.6667, 13.0, 12.3333, 11.6667, 11.0, 10.3333];
+    // clicking it toggles mute. (The line is `hud_art::draw_top_line`, shared with the notification cards.)
     let volume = audio.volume();
     let level = volume.map_or(0.0, |v| if v.muted { 0.0 } else { v.level.clamp(0.0, 1.0) });
     let _ = cr.save();
     set_source(cr, COLOR_FONT, 150.0 / 255.0);
-    fill_from_right(cr, -1.0, 4.0, 301.0, 2.0, level);
-    for (i, max) in STEP_MAX.iter().enumerate() {
-        let step = (level * 100.0).min(*max) / max;
-        fill_from_right(cr, 255.0 + 2.0 * i as f64, 6.0 + i as f64, 45.0 - 2.0 * i as f64, 1.0, step);
-    }
+    hud_art::draw_top_line(cr, level, hud_art::Anchor::Right);
     let _ = cr.restore();
     let volume_label = match volume {
         Some(v) if v.muted => "Mute".to_string(),
@@ -3454,13 +3727,6 @@ fn draw_ring(cr: &Context, cx: f64, cy: f64, inner: f64, outer: f64, alpha: f64)
     let _ = cr.restore();
 }
 
-/// Fills the right-hand `fraction` of the rectangle with the current source.
-fn fill_from_right(cr: &Context, x: f64, y: f64, w: f64, h: f64, fraction: f64) {
-    let filled = w * fraction.clamp(0.0, 1.0);
-    cr.rectangle(x + w - filled, y, filled, h);
-    let _ = cr.fill();
-}
-
 fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats: &Stats) {
     if assets.style() == HudStyle::Me1 {
         return style_me1::draw_clock_bar(cr, width, height, assets, _stats);
@@ -3493,7 +3759,9 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     let minute = format!("{:02}", now.minute());
     let second = format!("{:02}", now.second());
     let am_pm = if now.hour12().0 { "PM" } else { "AM" };
-    let colon = if now.second() % 2 == 0 { ":" } else { "" };
+    // With clock_seconds off the colon stays put (a blink every second would need a redraw every second).
+    let show_seconds = assets.clock_seconds();
+    let colon = if !show_seconds || now.second() % 2 == 0 { ":" } else { "" };
 
     let w = width as f64;
     let font = "Slider";
@@ -3534,8 +3802,14 @@ fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats
     // enough to clear the bar's slanted right edge with room to spare at this
     // height, per a direct scan of the background art's own alpha boundary) so it
     // reads a bit more tucked in rather than crowding that corner.
-    draw_text(cr, &second, time_x + 85.0, 19.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
-    draw_text(cr, am_pm, time_x + 85.0, 31.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    // Without seconds, AM/PM alone moves to the middle of that same 17..42 span (9 px of ink: (25 - 9) / 2 = 8 below
+    // its top), so the slot reads as one centred label rather than a stack with its top line missing.
+    if show_seconds {
+        draw_text(cr, &second, time_x + 85.0, 19.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+        draw_text(cr, am_pm, time_x + 85.0, 31.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    } else {
+        draw_text(cr, am_pm, time_x + 85.0, 25.0, font_size / 2.1, Align::Center, font, COLOR_FONT, 1.0);
+    }
 }
 
 /// Where the CPU vendor logo sits in the CPU panel (both styles); clicking it switches the style.
@@ -4261,7 +4535,12 @@ mod preview {
 
     /// Draws with `draw` on a wallpaper-coloured backdrop at `scale`x and saves scratch/hud-me1/<name>.png.
     fn save_panel(name: &str, w: i32, h: i32, scale: i32, draw: impl Fn(&Context)) {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scratch/hud-me1");
+        save_panel_in("scratch/hud-me1", name, w, h, scale, draw);
+    }
+
+    /// `save_panel` into another folder under the project (`sub`, relative to it).
+    fn save_panel_in(sub: &str, name: &str, w: i32, h: i32, scale: i32, draw: impl Fn(&Context)) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(sub);
         fs::create_dir_all(&dir).unwrap();
         let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w * scale, h * scale).unwrap();
         surface.set_device_scale(scale as f64, scale as f64);
@@ -4329,6 +4608,29 @@ mod preview {
             }
         }
         audio.shutdown();
+    }
+
+    /// The clock bar in both styles with popup.conf's clock_seconds on (today's look) and off, to
+    /// scratch/hud-clock/{classic,me1}-seconds-{on,off}.png (2x, the current time; drawn on an even second so the
+    /// blinking colon is visible in the "on" pictures too):
+    /// `cargo test --release -p normandy-hud render_clock_seconds -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_clock_seconds() {
+        load_bundled_font();
+        while Local::now().second() % 2 != 0 || Local::now().timestamp_subsec_millis() > 500 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stats = Stats::default();
+        for (style, name) in STYLES {
+            let assets = Assets::load_with(style);
+            for (on, label) in [(true, "on"), (false, "off")] {
+                assets.clock_seconds.set(on);
+                save_panel_in("scratch/hud-clock", &format!("{name}-seconds-{label}"), 1280, BAR_HEIGHT, 2, |cr| {
+                    draw_clock_bar(cr, 1280, BAR_HEIGHT, &assets, &stats)
+                });
+            }
+        }
     }
 
     /// Side by side: the game's HUD crops (left) and this style's pieces (right), to scratch/hud-me1/compare.png.
@@ -4764,5 +5066,141 @@ mod hud_style_tests {
     #[test]
     fn the_popup_parser_ignores_the_style_line() {
         assert_eq!(popup::Tuning::parse("style = me1\nhold = 5"), popup::Tuning::parse("hold = 5"));
+    }
+}
+
+#[cfg(test)]
+mod drawn_key_tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn at(h: u32, m: u32, s: u32, ms: u32) -> chrono::NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 11, 22).unwrap().and_hms_milli_opt(h, m, s, ms).unwrap()
+    }
+
+    fn keys(stats: &Stats) -> [String; PANEL_COUNT] {
+        panel_keys(stats, &at(10, 15, 0, 0), true)
+    }
+
+    #[test]
+    fn the_same_values_redraw_nothing() {
+        let stats = Stats::default();
+        let mut last = Default::default();
+        assert_eq!(changed_panels(&mut last, keys(&stats)), [true; PANEL_COUNT], "the first tick draws everything");
+        assert_eq!(changed_panels(&mut last, keys(&stats)), [false; PANEL_COUNT]);
+    }
+
+    #[test]
+    fn only_a_change_that_shows_on_screen_redraws() {
+        let mut stats = Stats { cpu_percent: 12.26, ..Default::default() };
+        let mut last = Default::default();
+        changed_panels(&mut last, keys(&stats));
+        // 12.28 still reads "12.3" and fills the same quarter pixel of bar and ring: no redraw
+        stats.cpu_percent = 12.28;
+        assert_eq!(changed_panels(&mut last, keys(&stats)), [false; PANEL_COUNT]);
+        // 12.36 reads "12.4": only the CPU panel redraws
+        stats.cpu_percent = 12.36;
+        let changed = changed_panels(&mut last, keys(&stats));
+        assert_eq!(changed, [false, true, false, false]);
+    }
+
+    #[test]
+    fn the_storage_panel_follows_the_rounded_percentage_and_the_selection() {
+        let drive = |used_percent| DriveStats { label: "root".into(), used_percent, ..Default::default() };
+        let mut stats = Stats { drives: vec![drive(41.2), drive(10.0)], ..Default::default() };
+        let before = storage_key(&stats);
+        stats.drives[0].used_percent = 41.24; // still "41%", and the bar moves less than a quarter pixel
+        assert_eq!(storage_key(&stats), before);
+        stats.drives[0].used_percent = 41.6; // "42%"
+        assert_ne!(storage_key(&stats), before);
+        let before = storage_key(&stats);
+        stats.selected_drive = 1;
+        assert_ne!(storage_key(&stats), before);
+    }
+
+    #[test]
+    fn the_network_graph_redraws_when_its_history_scrolls() {
+        let mut stats = Stats::default();
+        push_history(&mut stats.download_history, 0.0);
+        let before = network_key(&stats);
+        assert_eq!(network_key(&stats), before);
+        // the same rate again still scrolls the line one sample along
+        push_history(&mut stats.download_history, 0.0);
+        assert_ne!(network_key(&stats), before);
+    }
+
+    #[test]
+    fn without_seconds_the_clock_key_changes_only_at_the_minute() {
+        let start = clock_key(&at(10, 15, 0, 0), false);
+        assert_eq!(clock_key(&at(10, 15, 1, 0), false), start);
+        assert_eq!(clock_key(&at(10, 15, 59, 999), false), start);
+        assert_ne!(clock_key(&at(10, 16, 0, 0), false), start, "the next minute");
+        assert_ne!(clock_key(&at(22, 15, 0, 0), false), start, "the same 12 h time, PM");
+        let next_day = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap().and_hms_opt(10, 15, 0).unwrap();
+        assert_ne!(clock_key(&next_day, false), start, "the date");
+    }
+
+    #[test]
+    fn with_seconds_the_clock_key_changes_every_second_only() {
+        let start = clock_key(&at(10, 15, 0, 0), true);
+        assert_eq!(clock_key(&at(10, 15, 0, 999), true), start, "within the same second");
+        assert_ne!(clock_key(&at(10, 15, 1, 0), true), start);
+    }
+
+    #[test]
+    fn the_clock_panel_follows_the_clock_seconds_setting() {
+        let stats = Stats::default();
+        for (seconds_on, redraws_next_second) in [(true, true), (false, false)] {
+            let mut last = Default::default();
+            changed_panels(&mut last, panel_keys(&stats, &at(10, 15, 0, 0), seconds_on));
+            let changed = changed_panels(&mut last, panel_keys(&stats, &at(10, 15, 1, 0), seconds_on));
+            assert_eq!(changed[PANEL_CLOCK], redraws_next_second, "clock_seconds {seconds_on}: one second later");
+            let changed = changed_panels(&mut last, panel_keys(&stats, &at(10, 16, 0, 0), seconds_on));
+            assert!(changed[PANEL_CLOCK], "clock_seconds {seconds_on}: the next minute always redraws");
+        }
+        // switching the setting changes what is drawn, so the clock redraws at once
+        let mut last = Default::default();
+        changed_panels(&mut last, panel_keys(&stats, &at(10, 15, 0, 0), true));
+        assert!(changed_panels(&mut last, panel_keys(&stats, &at(10, 15, 0, 0), false))[PANEL_CLOCK]);
+    }
+
+    #[test]
+    fn clock_seconds_is_on_unless_the_file_says_off() {
+        assert!(parse_clock_seconds(""), "missing: on");
+        assert!(parse_clock_seconds("style = me1\nhold = 3"), "no such line: on");
+        assert!(!parse_clock_seconds("clock_seconds = off"));
+        assert!(!parse_clock_seconds("  Clock_Seconds=OFF # quieter"), "case and comments");
+        assert!(parse_clock_seconds("clock_seconds = on"));
+        assert!(parse_clock_seconds("clock_seconds = maybe"), "garbage: on");
+        assert!(!parse_clock_seconds("clock_seconds = off\nclock_seconds = nonsense"), "a bad line changes nothing");
+        assert!(parse_clock_seconds("clock_seconds = off\nclock_seconds = on"), "the last valid line wins");
+        assert!(parse_clock_seconds("# clock_seconds = off"), "commented out: on");
+    }
+
+    #[test]
+    fn drive_order_is_read_from_popup_conf() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(parse_drive_order("").is_empty(), "missing: encounter order");
+        assert!(parse_drive_order("style = me1").is_empty(), "no such line");
+        assert!(parse_drive_order("drive_order =").is_empty(), "empty value");
+        assert!(parse_drive_order("drive_order = , ,").is_empty(), "only separators");
+        assert_eq!(parse_drive_order("drive_order = root, OS ,  PortableSSD,Transcend"), s(&["root", "OS", "PortableSSD", "Transcend"]));
+        assert_eq!(parse_drive_order("  Drive_Order=a,b # mine"), s(&["a", "b"]), "key case and comments");
+        assert_eq!(parse_drive_order("# drive_order = a"), s(&[]), "commented out");
+        assert_eq!(parse_drive_order("drive_order = a, b\ndrive_order = c"), s(&["c"]), "the last line wins");
+        assert_eq!(parse_drive_order("drive_order = a, b, a"), s(&["a", "b"]), "a repeat is dropped");
+        assert_eq!(parse_drive_order("drive_order = My Disk, b"), s(&["My Disk", "b"]), "spaces inside a label stay");
+
+        // The order applied: listed labels first in that order, unknown names ignored, the unlisted keep their order.
+        let order = parse_drive_order("drive_order = c, gone, a");
+        let mut labels = vec!["x", "a", "y", "c", "b"];
+        labels.sort_by_key(|l| drive_rank(&order, l));
+        assert_eq!(labels, ["c", "a", "x", "y", "b"]);
+        let mut same = vec!["x", "a", "y"];
+        same.sort_by_key(|l| drive_rank(&[], l));
+        assert_eq!(same, ["x", "a", "y"], "no list: encounter order");
+        // the other parsers ignore the new line
+        assert_eq!(HudStyle::parse("clock_seconds = off\nstyle = me1"), HudStyle::Me1);
+        assert_eq!(popup::Tuning::parse("clock_seconds = off\nhold = 5"), popup::Tuning::parse("hold = 5"));
     }
 }

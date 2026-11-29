@@ -1,0 +1,12 @@
+# Lets the logged-in user read SMART data (the drive's temperature) from ONE USB drive, so the Normandy HUD's
+# storage panel can run `smartctl` on it without root: USB id @VENDOR@:@PRODUCT@.
+#
+# This is a TEMPLATE: scripts/make-usb-smart-rule.sh VENDOR PRODUCT fills the two placeholders and prints the rule.
+# Find your drive's ids with `lsusb` ("ID vvvv:pppp"; vendor first).
+#
+# "uaccess" is the standard desktop mechanism: systemd-logind adds an ACL for whoever is logged in at the
+# seat, only while they are, and only on this device node. Every other disk keeps its normal permissions
+# (unlike adding yourself to the "disk" group, which exposes all disks).
+#
+# Another USB drive needs its own copy of the last line (with its own ids).
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ENV{ID_VENDOR_ID}=="@VENDOR@", ENV{ID_MODEL_ID}=="@PRODUCT@", TAG+="uaccess"

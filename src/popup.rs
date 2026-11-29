@@ -14,7 +14,11 @@
 //! * `Kde`: KDE Plasma's notification slide. KWin's "Sliding notifications" effect moves a top-right popup in from
 //!   the right edge with a critically damped spring (no overshoot) while its opacity follows a second, stiffer
 //!   spring, and plays the same thing in reverse on the way out (src/plugins/slidingnotifications in KWin; the
-//!   spring constants 900 and 2000 and the slide distance rule are from its source, not measured here).
+//!   spring constants 900 and 2000 and the slide distance rule are from its source, not measured here). The maths
+//!   lives in `normandy_common::spring`, shared with the notification cards; this file only runs it, with factor 1
+//!   because `Tuning` and `Popup::at` already stretch the time.
+
+use normandy_common::spring;
 
 /// Frames per second of the games' menu movies, which the SDDM animation counts in.
 const FPS: f64 = 30.0;
@@ -28,13 +32,9 @@ const SDDM_OUT_FRAMES: f64 = 6.0;
 /// the windows (see `Phase::Return`), before the stretch of the slide-ins is applied.
 const RETURN_SECS: f64 = 0.2;
 
-/// KWin's slide spring: constant 900, mass 1, so omega = sqrt(900) = 30 rad/s (critical damping).
-const KDE_SLIDE_OMEGA: f64 = 30.0;
-/// KWin's fade spring: constant 2000, so omega = sqrt(2000) rad/s, stiffer so the fade settles first.
-const KDE_FADE_OMEGA: f64 = 44.721_359_549_995_79;
-/// An animation counts as finished when the slide is within this many pixels and the fade within this much.
-const KDE_EPS_PX: f64 = 0.5;
-const KDE_EPS_FADE: f64 = 0.01;
+/// The animation time `Popup::at` reports when the slides are switched off (stretch 0): far past every animation's
+/// end, so each one shows its end state and counts as done.
+const INSTANT_SECS: f64 = 1.0e6;
 
 /// How long the widget stays up after the last input, in seconds, before tuning.
 pub const HOLD_SECS: f64 = 1.0;
@@ -86,6 +86,14 @@ impl Tuning {
         t.slow_in = slow_in.or(both).unwrap_or(t.slow_in);
         t.slow_out = slow_out.or(both).unwrap_or(t.slow_out);
         t
+    }
+
+    /// These numbers under KDE's global animation speed (`factor`, see `normandy_common::anim`): both slides take
+    /// `factor` times as long, so 0 makes them instant (`Popup` then skips the motion entirely). The hold is how long
+    /// the widget stays readable, not an animation, so it is left as it is.
+    pub fn scaled(self, factor: f64) -> Tuning {
+        let factor = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
+        Tuning { slow_in: self.slow_in * factor, slow_out: self.slow_out * factor, hold: self.hold }
     }
 
     /// `~/.config/normandy-shell/popup.conf` (or `$XDG_CONFIG_HOME/...`), read at every pop-up so edits apply
@@ -223,12 +231,6 @@ fn sddm_out_progress(t: f64) -> f64 {
     sddm_in_progress(remaining * SDDM_IN_FRAMES / FPS)
 }
 
-/// A critically damped spring that starts at 1 and settles to 0: (1 + wt) e^(-wt). No overshoot.
-fn spring_remaining(omega: f64, t: f64) -> f64 {
-    let x = omega * t.max(0.0);
-    (1.0 + x) * (-x).exp()
-}
-
 impl Style {
     /// The slide-in, `t` seconds after it started, for a widget `width` pixels wide.
     fn in_frame(self, t: f64, width: f64) -> (f64, f64) {
@@ -237,7 +239,7 @@ impl Style {
             // the game's eased steps, opaque all the way. (The first version slid only 46.5 px, the menu rows'
             // distance, while fading in, so most of the widget appeared in the middle of the screen at once.)
             Style::Sddm => (width * (1.0 - sddm_in_progress(t)), 1.0),
-            Style::Kde => (width * spring_remaining(KDE_SLIDE_OMEGA, t), 1.0 - spring_remaining(KDE_FADE_OMEGA, t)),
+            Style::Kde => spring::entry(t, width, 1.0),
         }
     }
 
@@ -249,21 +251,21 @@ impl Style {
                 (SDDM_SLIDE_PX * (1.0 - p), p)
             }
             // the same springs, run the other way: it moves away and fades out
-            Style::Kde => (width * (1.0 - spring_remaining(KDE_SLIDE_OMEGA, t)), spring_remaining(KDE_FADE_OMEGA, t)),
+            Style::Kde => spring::exit(t, width, 1.0),
         }
     }
 
     fn in_done(self, t: f64, width: f64) -> bool {
         match self {
             Style::Sddm => t * FPS >= SDDM_IN_FRAMES,
-            Style::Kde => width * spring_remaining(KDE_SLIDE_OMEGA, t) < KDE_EPS_PX && spring_remaining(KDE_FADE_OMEGA, t) < KDE_EPS_FADE,
+            Style::Kde => spring::entry_done(t, width, 1.0),
         }
     }
 
     fn out_done(self, t: f64, width: f64) -> bool {
         match self {
             Style::Sddm => t * FPS >= SDDM_OUT_FRAMES,
-            Style::Kde => self.in_done(t, width),
+            Style::Kde => spring::exit_done(t, width, 1.0),
         }
     }
 }
@@ -309,9 +311,11 @@ impl Popup {
     /// The current phase's time in the animations' own (unstretched) seconds: the slide-out has its own stretch,
     /// both slide-ins (In and Back) share theirs.
     fn at(&self) -> f64 {
-        match self.phase {
-            Some(Phase::Out) => self.t / self.slow_out,
-            _ => self.t / self.slow_in,
+        let slow = if self.phase == Some(Phase::Out) { self.slow_out } else { self.slow_in };
+        if slow <= 0.0 {
+            INSTANT_SECS // animations off: the end of the animation, whatever the time
+        } else {
+            self.t / slow
         }
     }
 
@@ -324,8 +328,8 @@ impl Popup {
             None => {
                 self.style = style;
                 self.width = width;
-                self.slow_in = tuning.slow_in.max(0.01);
-                self.slow_out = tuning.slow_out.max(0.01);
+                self.slow_in = tuning.slow_in.max(0.0); // 0 = animations off (instant), see `Tuning::scaled`
+                self.slow_out = tuning.slow_out.max(0.0);
                 self.hold = tuning.hold;
                 self.phase = Some(Phase::In);
                 self.t = 0.0;
@@ -383,13 +387,15 @@ impl Popup {
                 if self.hold_left <= 0.0 {
                     self.phase = Some(Phase::Out);
                     self.t = 0.0;
+                    if self.slow_out <= 0.0 {
+                        self.finish_out(); // animations off: no slide-out to show
+                    }
                 }
             }
             Some(Phase::Out) => {
                 self.t += dt;
                 if self.style.out_done(self.at(), self.width) {
-                    self.phase = Some(Phase::Back);
-                    self.t = 0.0;
+                    self.finish_out();
                 }
             }
             Some(Phase::Back) => {
@@ -401,13 +407,20 @@ impl Popup {
             }
             Some(Phase::Return) => {
                 self.t += dt;
-                if self.t >= RETURN_SECS * self.slow_in {
+                if self.slow_in <= 0.0 || self.t >= RETURN_SECS * self.slow_in {
                     self.phase = Some(Phase::Hold);
                     self.t = 0.0;
                 }
             }
         }
         self.frame()
+    }
+
+    /// The slide-out is over (or skipped): slide back in under the windows, or, when that slide is off too, sit at rest
+    /// at once, so no frame of "gone" is ever shown in between.
+    fn finish_out(&mut self) {
+        self.t = 0.0;
+        self.phase = if self.slow_in <= 0.0 { None } else { Some(Phase::Back) };
     }
 
     /// What to show now, without advancing.
@@ -429,7 +442,7 @@ impl Popup {
             }
             Some(Phase::Return) => {
                 // an ease-out glide from where it was interrupted to rest, fully opaque, over the windows
-                let x = (self.t / (RETURN_SECS * self.slow_in)).clamp(0.0, 1.0);
+                let x = if self.slow_in <= 0.0 { 1.0 } else { (self.t / (RETURN_SECS * self.slow_in)).clamp(0.0, 1.0) };
                 let ease = 1.0 - (1.0 - x).powi(3);
                 let (from_offset, from_alpha) = self.ret_from;
                 Frame { offset: from_offset * (1.0 - ease), alpha: from_alpha + (1.0 - from_alpha) * ease, overlay: true, up: true }
@@ -441,6 +454,8 @@ impl Popup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // the spring's own names under the ones these tests used before it moved to common (S2b)
+    use normandy_common::spring::{spring_remaining, EPS_FADE as KDE_EPS_FADE, EPS_PX as KDE_EPS_PX, FADE_OMEGA as KDE_FADE_OMEGA, SLIDE_OMEGA as KDE_SLIDE_OMEGA};
 
     const W: f64 = 300.0;
 
@@ -848,6 +863,47 @@ mod tests {
             p.tick(1.0 / 60.0);
         }
         assert!(!p.frame().up, "gone after 3.5 s");
+    }
+
+    #[test]
+    fn kdes_animation_speed_scales_both_slides_but_not_the_hold() {
+        let base = Tuning { slow_in: 1.0, slow_out: 1.6, hold: 2.0 };
+        assert_eq!(base.scaled(1.0), base);
+        assert_eq!(base.scaled(0.5), Tuning { slow_in: 0.5, slow_out: 0.8, hold: 2.0 });
+        assert_eq!(base.scaled(2.0), Tuning { slow_in: 2.0, slow_out: 3.2, hold: 2.0 });
+        assert_eq!(base.scaled(0.0), Tuning { slow_in: 0.0, slow_out: 0.0, hold: 2.0 });
+        assert_eq!(base.scaled(-1.0).slow_in, 0.0, "a negative speed is off");
+        assert_eq!(base.scaled(f64::NAN), base, "an unreadable speed is the normal speed");
+        // and the slides really take that much longer or shorter
+        for style in [Style::Sddm, Style::Kde] {
+            let (in1, out1) = slide_seconds(style, Tuning::ORIGINAL);
+            let (in2, out2) = slide_seconds(style, Tuning::ORIGINAL.scaled(2.0));
+            let (inh, outh) = slide_seconds(style, Tuning::ORIGINAL.scaled(0.5));
+            assert!((in2 / in1 - 2.0).abs() < 0.03 && (out2 / out1 - 2.0).abs() < 0.03, "{style:?}: twice as slow");
+            assert!((inh / in1 - 0.5).abs() < 0.03 && (outh / out1 - 0.5).abs() < 0.03, "{style:?}: twice as fast");
+        }
+    }
+
+    #[test]
+    fn with_animations_off_the_popup_appears_and_vanishes_without_any_motion() {
+        for style in [Style::Sddm, Style::Kde] {
+            let mut p = Popup::new();
+            p.start(style, W, Tuning::ORIGINAL.scaled(0.0));
+            let first = p.frame();
+            assert_eq!((first.offset, first.alpha, first.overlay, first.up), (0.0, 1.0, true, true), "{style:?}: there at once");
+            let mut t = 0.0;
+            while p.is_active() && t < 10.0 {
+                t += 1.0 / 60.0;
+                let f = p.tick(1.0 / 60.0);
+                if f.up {
+                    assert!(f.offset == 0.0 && f.alpha == 1.0, "{style:?}: up means fully in, no slide at {t:.2} s");
+                } else {
+                    assert_eq!(f, Frame::REST, "{style:?}: gone means straight back at rest, no slide-out frame");
+                }
+            }
+            assert!(!p.is_active(), "{style:?}: it still ends");
+            assert!((t - HOLD_SECS).abs() < 0.05, "{style:?}: it stays readable for the hold, {t:.2} s");
+        }
     }
 
     #[test]

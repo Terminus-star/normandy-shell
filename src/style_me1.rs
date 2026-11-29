@@ -287,7 +287,9 @@ pub fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _s
     let minute = format!("{:02}", now.minute());
     let second = format!("{:02}", now.second());
     let am_pm = if now.hour12().0 { "PM" } else { "AM" };
-    let colon = if now.second() % 2 == 0 { ":" } else { "" };
+    // popup.conf clock_seconds off: no seconds figure and a steady colon (as in the classic bar)
+    let show_seconds = assets.clock_seconds();
+    let colon = if !show_seconds || now.second() % 2 == 0 { ":" } else { "" };
 
     // Same anchors as the classic bar, so the text sits on the same line above the panel that can cover the
     // bottom 40 px. The date row is body text, the time is the title colour.
@@ -301,8 +303,13 @@ pub fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _s
     text(cr, &hour_12, time_x, 17.0, size, Align::Right, TITLE);
     text(cr, colon, time_x + 2.0, 21.5, size, Align::Center, TITLE);
     text(cr, &minute, time_x + 5.0, 17.0, size, Align::Left, TITLE);
-    text(cr, &second, time_x + 85.0, 19.0, size / 2.1, Align::Center, LABEL);
-    text(cr, am_pm, time_x + 85.0, 31.0, size / 2.1, Align::Center, LABEL);
+    if show_seconds {
+        text(cr, &second, time_x + 85.0, 19.0, size / 2.1, Align::Center, LABEL);
+        text(cr, am_pm, time_x + 85.0, 31.0, size / 2.1, Align::Center, LABEL);
+    } else {
+        // AM/PM alone, centred in the span the two stacked lines share (the classic bar does the same)
+        text(cr, am_pm, time_x + 85.0, 25.0, size / 2.1, Align::Center, LABEL);
+    }
     // a hairline under the text row, the HUD's line colour
     hline(cr, w / 2.0 - w / 4.5, w / 2.0 + w / 6.82 + 100.0, 50.0, 0.55);
 }
@@ -924,16 +931,11 @@ pub fn draw_media_panel(cr: &Context, assets: &Assets, media: Option<&media::Med
     let _ = cr.restore();
 
     // System volume: the long line over the top plus the eight stepped ones, filling from the right.
-    const STEP_MAX: [f64; 8] = [15.0, 14.3333, 13.6667, 13.0, 12.3333, 11.6667, 11.0, 10.3333];
     let volume = audio.volume();
     let level = volume.map_or(0.0, |v| if v.muted { 0.0 } else { v.level.clamp(0.0, 1.0) });
     let _ = cr.save();
     set_source(cr, LINE, 0.9);
-    fill_from_right(cr, -1.0, 4.0, 301.0, 2.0, level);
-    for (i, max) in STEP_MAX.iter().enumerate() {
-        let step = (level * 100.0).min(*max) / max;
-        fill_from_right(cr, 255.0 + 2.0 * i as f64, 6.0 + i as f64, 45.0 - 2.0 * i as f64, 1.0, step);
-    }
+    hud_art::draw_top_line(cr, level, hud_art::Anchor::Right);
     let _ = cr.restore();
     let volume_label = match volume {
         Some(v) if v.muted => "Mute".to_string(),
