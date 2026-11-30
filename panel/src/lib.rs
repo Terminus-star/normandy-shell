@@ -7,18 +7,40 @@
 //! once it owns it; a second copy (the HUD's or the standalone program's) finds the name taken and stays off. The shared
 //! KWin script pushes its window report to that name, so whichever copy runs receives it.
 
+mod applet_actions;
 mod bar;
+mod clockcfg;
+mod config;
+mod defs;
+mod edge;
+mod hide;
 mod icons;
+mod layout;
 mod menus;
+mod overflow;
 mod paint;
+mod panel;
+mod shortcuts;
+mod state;
+mod strip;
+mod taskmenu;
+mod tasks_widget;
+mod titlebar;
+mod tray_widget;
+mod visibility;
+mod widgets;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib, Application, DrawingArea};
+use gtk::{gdk, gio, glib, Application, ApplicationWindow, DrawingArea};
 use normandy_common::clock::{ClockSubscription, ClockTick};
-use normandy_common::{audio, kwin_report};
+use normandy_common::{audio, kwin_report, screens};
+
+pub use config::set_shell_mode;
+pub use shortcuts::Shortcuts;
 
 /// The module's guard name, and where the shared KWin script (tab-indicator/kwin-script/watch.js) sends its report.
 pub const SERVICE: &str = "io.github.terminus_star.NormandyPanelService";
@@ -31,13 +53,17 @@ const WINDOWS_IFACE: &str = "io.github.terminus_star.NormandyPanel.Windows";
 pub const TEST_ENV: &str = "NORMANDY_PANEL_TEST_MENUS";
 const TEST_PATH: &str = "/io/github/terminus_star/NormandyPanel/Test";
 const TEST_IFACE: &str = "io.github.terminus_star.NormandyPanel.Test";
+/// The launcher's D-Bus name: it takes our panels' rectangles (`SetOwnPanels`) to let clicks through to them while it is open.
+const LAUNCHER_NAME: &str = "io.github.terminus_star.NormandyLauncher";
 
 /// What runs while the module holds its name.
 struct Running {
     bar: Rc<bar::PanelBar>,
     audio: Rc<audio::Audio>,
-    /// One bar per monitor (GDK's monitor list), rebuilt when monitors come and go.
+    /// The main bar on each monitor the plan (`panel::plan`) gives it, rebuilt when monitors come and go.
     bars: RefCell<Vec<(gdk::Monitor, DrawingArea)>>,
+    /// The other panels (`defs`, switched on in panels.conf): panel id, monitor, window. Empty by default.
+    extra: RefCell<Vec<(&'static str, gdk::Monitor, ApplicationWindow)>>,
     /// The bar's place on the shared clock tick; dropped (unsubscribed) by `teardown`.
     clock: RefCell<Option<ClockSubscription>>,
     monitors_handler: RefCell<Option<glib::SignalHandlerId>>,
@@ -45,6 +71,18 @@ struct Running {
     /// The test trigger's object, only registered when NORMANDY_PANEL_TEST_MENUS is set.
     test_object: RefCell<Option<gio::RegistrationId>>,
     connection: gio::DBusConnection,
+    /// The `SetOwnPanels` payload last built (`refresh_own_panels`), sent again when the launcher's name appears.
+    own_panels: RefCell<String>,
+    /// Every panel's rectangle (panel id, connector, global rect) as `sync_monitors` laid them out; hidden ones are left out of
+    /// the payload (a panel that slid away must not swallow clicks where it was).
+    own_list: RefCell<Vec<(&'static str, String, strip::Rect)>>,
+    /// (panel id, connector) of the panels slid out now (`hide.rs` reports each change).
+    hidden: RefCell<HashSet<(&'static str, String)>>,
+    /// The Pin widgets' state (`panel-state.conf`), read at start and shared by every panel window.
+    pins: Rc<RefCell<state::PinState>>,
+    /// Stops the launcher-name watch (`watch_launcher`). A closure, because gio's name-watch id type cannot be named: its
+    /// `gio::WatcherId` re-export is shadowed by the signal-watcher type of the same name.
+    launcher_watch: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Running {
@@ -52,6 +90,14 @@ impl Running {
         if let Ok(bars) = self.bars.try_borrow() {
             for (_, area) in bars.iter() {
                 area.queue_draw();
+            }
+        }
+        // the other panels show the same bell and settings (A6b)
+        if let Ok(extra) = self.extra.try_borrow() {
+            for (_, _, window) in extra.iter() {
+                if let Some(child) = window.child() {
+                    child.queue_draw();
+                }
             }
         }
     }
@@ -143,6 +189,9 @@ impl PanelModule {
                 window.set_visible(shown);
             }
         }
+        for (_, _, window) in r.extra.borrow().iter() {
+            window.set_visible(shown);
+        }
     }
 
     fn run(self: &Rc<Self>, connection: gio::DBusConnection) {
@@ -168,6 +217,12 @@ impl PanelModule {
                 bar,
                 audio,
                 bars: RefCell::new(Vec::new()),
+                extra: RefCell::new(Vec::new()),
+                own_panels: RefCell::new(String::new()),
+                own_list: RefCell::new(Vec::new()),
+                hidden: RefCell::new(HashSet::new()),
+                pins: Rc::new(RefCell::new(state::PinState::load(&hide::state_path()).unwrap_or_default())),
+                launcher_watch: RefCell::new(None),
                 clock: RefCell::new(None),
                 monitors_handler: RefCell::new(None),
                 report_object: RefCell::new(None),
@@ -180,6 +235,7 @@ impl PanelModule {
             register_test_object(&running);
         }
         sync_monitors(&self.app, &running);
+        watch_launcher(&running);
         if let Some(display) = gdk::Display::default() {
             let (app, r) = (self.app.clone(), Rc::downgrade(&running));
             let id = display.monitors().connect_items_changed(move |_model, _pos, _removed, _added| {
@@ -223,13 +279,24 @@ impl PanelModule {
                 window.destroy();
             }
         }
+        for (_, _, window) in r.extra.borrow_mut().drain(..) {
+            window.destroy();
+        }
+        // our panels are gone: the launcher must stop letting clicks through where they were
+        if let Some(unwatch) = r.launcher_watch.borrow_mut().take() {
+            unwatch();
+        }
+        r.own_list.borrow_mut().clear();
+        r.hidden.borrow_mut().clear();
+        refresh_own_panels(&r);
         r.audio.shutdown();
     }
 }
 
-/// One bar per monitor: builds bars for new monitors and destroys the bars of monitors that went away.
+/// Makes the windows match the plan (`panel::plan`: panels.conf over the presets, on Plasma's screen numbers): builds what is
+/// new and destroys what is no longer wanted (a monitor went away, or a panel's screens / enabled changed).
 fn sync_monitors(app: &Application, r: &Rc<Running>) {
-    let Ok(mut bars) = r.bars.try_borrow_mut() else {
+    let (Ok(mut bars), Ok(mut extra)) = (r.bars.try_borrow_mut(), r.extra.try_borrow_mut()) else {
         let (app, r) = (app.clone(), Rc::downgrade(r));
         glib::idle_add_local_once(move || {
             if let Some(r) = r.upgrade() {
@@ -242,19 +309,144 @@ fn sync_monitors(app: &Application, r: &Rc<Running>) {
     let model = display.monitors();
     let monitors: Vec<gdk::Monitor> =
         (0..model.n_items()).filter_map(|i| model.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok())).collect();
-    let (kept, gone): (Vec<_>, Vec<_>) = bars.drain(..).partition(|(m, _)| monitors.contains(m));
-    for (_, area) in gone {
+    let order = screens::plasma_order(&screens::gdk_connectors());
+    let wanted = panel::plan(&config::load(), &order);
+    r.bar.set_clock_covered(bar::clock_covered_outputs(&wanted));
+    let monitor_of = |connector: &str| monitors.iter().find(|m| m.connector().as_deref() == Some(connector)).cloned();
+    let wants = |id: &str, monitor: &gdk::Monitor| {
+        wanted.iter().any(|i| i.def.id == id && monitor_of(&i.connector).as_ref() == Some(monitor))
+    };
+
+    let (kept, gone): (Vec<_>, Vec<_>) = bars.drain(..).partition(|(m, _)| wants(defs::MAIN, m));
+    for (monitor, area) in gone {
+        r.hidden.borrow_mut().remove(&(defs::MAIN, monitor.connector().map(|c| c.to_string()).unwrap_or_default()));
         if let Some(window) = area.root().and_then(|w| w.downcast::<gtk::Window>().ok()) {
             window.destroy();
         }
     }
     *bars = kept;
-    for monitor in monitors {
-        if !bars.iter().any(|(m, _)| *m == monitor) {
-            let area = bar::create_window(app, Some(&monitor), Rc::clone(&r.bar), Rc::clone(&r.audio));
-            bars.push((monitor, area));
+    let (kept, gone): (Vec<_>, Vec<_>) = extra.drain(..).partition(|(id, m, _)| wants(id, m));
+    for (id, monitor, window) in gone {
+        r.hidden.borrow_mut().remove(&(id, monitor.connector().map(|c| c.to_string()).unwrap_or_default()));
+        window.destroy();
+    }
+    *extra = kept;
+
+    for inst in &wanted {
+        let Some(monitor) = monitor_of(&inst.connector) else { continue };
+        if inst.def.id == defs::MAIN {
+            if !bars.iter().any(|(m, _)| *m == monitor) {
+                let (weak, connector) = (Rc::downgrade(r), inst.connector.clone());
+                let live = bar::Live {
+                    def: Rc::new(inst.def.clone()),
+                    screen: inst.screen,
+                    pins: Rc::clone(&r.pins),
+                    on_hidden: Box::new(move |hidden| {
+                        if let Some(r) = weak.upgrade() {
+                            set_hidden(&r, defs::MAIN, &connector, hidden);
+                        }
+                    }),
+                };
+                let area = bar::create_window(app, Some(&monitor), Rc::clone(&r.bar), Rc::clone(&r.audio), live);
+                bars.push((monitor, area));
+            }
+        } else if !extra.iter().any(|(id, m, _)| *id == inst.def.id && *m == monitor) {
+            let (weak, id, connector) = (Rc::downgrade(r), inst.def.id, inst.connector.clone());
+            let (weak2, def, connector2) = (Rc::downgrade(r), inst.def.clone(), inst.connector.clone());
+            let g = monitor.geometry();
+            let geometry = (g.x() as f64, g.y() as f64, g.width() as f64, g.height() as f64);
+            let hooks = panel::Hooks {
+                on_hidden: Box::new(move |hidden| {
+                    if let Some(r) = weak.upgrade() {
+                        set_hidden(&r, id, &connector, hidden);
+                    }
+                }),
+                // the panel's length changed: the launcher's list of panel rectangles follows
+                on_content: Rc::new(move |content| {
+                    if let Some(r) = weak2.upgrade() {
+                        set_content(&r, &def, &connector2, geometry, content);
+                    }
+                }),
+            };
+            let window = panel::create_window(app, &monitor, inst, Rc::clone(&r.bar), Rc::clone(&r.pins), hooks);
+            extra.push((inst.def.id, monitor, window));
         }
     }
+
+    // The launcher lets clicks through to these panels while it is open (it cannot learn our layer-shell panels from KWin)
+    let own: Vec<(&'static str, String, strip::Rect)> = wanted
+        .iter()
+        .filter_map(|inst| {
+            let g = monitor_of(&inst.connector)?.geometry();
+            let monitor = (g.x() as f64, g.y() as f64, g.width() as f64, g.height() as f64);
+            Some((inst.def.id, inst.connector.clone(), panel::global_rect(&inst.def, monitor, panel::content_len(&inst.def, &r.bar, 0.0))))
+        })
+        .collect();
+    *r.own_list.borrow_mut() = own;
+    refresh_own_panels(r);
+}
+
+/// A panel's content length changed (a task came or went): its rectangle in the launcher's list follows.
+fn set_content(r: &Rc<Running>, def: &defs::PanelDef, connector: &str, monitor: (f64, f64, f64, f64), content: f64) {
+    let Ok(mut list) = r.own_list.try_borrow_mut() else { return };
+    if let Some(entry) = list.iter_mut().find(|(id, c, _)| *id == def.id && c == connector) {
+        entry.2 = panel::global_rect(def, monitor, content);
+    }
+    drop(list);
+    refresh_own_panels(r);
+}
+
+/// A panel slid out or in (`hide.rs`): the launcher's list follows.
+fn set_hidden(r: &Rc<Running>, id: &'static str, connector: &str, hidden: bool) {
+    let key = (id, connector.to_string());
+    let changed = if hidden { r.hidden.borrow_mut().insert(key) } else { r.hidden.borrow_mut().remove(&key) };
+    if changed {
+        refresh_own_panels(r);
+    }
+}
+
+/// Builds the `SetOwnPanels` payload from the panels that are not slid out, and sends it.
+fn refresh_own_panels(r: &Running) {
+    let hidden = r.hidden.borrow();
+    let shown: Vec<(String, strip::Rect)> =
+        r.own_list.borrow().iter().filter(|(id, c, _)| !hidden.contains(&(*id, c.clone()))).map(|(_, c, rect)| (c.clone(), *rect)).collect();
+    *r.own_panels.borrow_mut() = panel::own_panels_payload(&shown);
+    send_own_panels(r);
+}
+
+/// Sends our panels' rectangles to the launcher (`SetOwnPanels`), fire-and-forget: never starts the launcher (NO_AUTO_START), and a
+/// launcher that is not running simply gets them when its name appears (`watch_launcher`).
+fn send_own_panels(r: &Running) {
+    let payload = r.own_panels.borrow().clone();
+    r.connection.call(
+        Some(LAUNCHER_NAME),
+        "/io/github/terminus_star/NormandyLauncher/Control",
+        "io.github.terminus_star.NormandyLauncher.Control",
+        "SetOwnPanels",
+        Some(&(payload,).to_variant()),
+        None,
+        gio::DBusCallFlags::NO_AUTO_START,
+        -1,
+        gio::Cancellable::NONE,
+        |_| {},
+    );
+}
+
+/// Sends the panel list again whenever the launcher's name appears (it started after us, or restarted).
+fn watch_launcher(r: &Rc<Running>) {
+    let weak = Rc::downgrade(r);
+    let id = gio::bus_watch_name_on_connection(
+        &r.connection,
+        LAUNCHER_NAME,
+        gio::BusNameWatcherFlags::NONE,
+        move |_conn, _name, _owner| {
+            if let Some(r) = weak.upgrade() {
+                send_own_panels(&r);
+            }
+        },
+        |_conn, _name| {},
+    );
+    *r.launcher_watch.borrow_mut() = Some(Box::new(move || gio::bus_unwatch_name(id)));
 }
 
 /// Receives the shared KWin script's window report on the module's own name, so the bar knows which monitors have
@@ -290,7 +482,7 @@ fn register_report_object(r: &Rc<Running>) {
 /// The test trigger (see `TEST_ENV`). It calls `bar::open_test_menu`, which calls the right click's `bar::open_menu`.
 fn register_test_object(r: &Rc<Running>) {
     let xml = format!(
-        r#"<node><interface name="{TEST_IFACE}"><method name="OpenMenu"><arg type="s" name="applet" direction="in"/><arg type="s" name="request_id" direction="out"/></method></interface></node>"#
+        r#"<node><interface name="{TEST_IFACE}"><method name="OpenMenu"><arg type="s" name="applet" direction="in"/><arg type="s" name="request_id" direction="out"/></method><method name="OpenPopup"><arg type="s" name="applet_key" direction="in"/></method></interface></node>"#
     );
     let Ok(node) = gio::DBusNodeInfo::for_xml(&xml) else { return };
     let Some(interface) = node.lookup_interface(TEST_IFACE) else { return };
@@ -299,8 +491,8 @@ fn register_test_object(r: &Rc<Running>) {
         .connection
         .register_object(TEST_PATH, &interface)
         .method_call(move |_conn, _sender, _path, _iface, method, params, invocation| {
-            if method != "OpenMenu" {
-                invocation.return_error(gio::DBusError::UnknownMethod, "only OpenMenu is implemented");
+            if method != "OpenMenu" && method != "OpenPopup" {
+                invocation.return_error(gio::DBusError::UnknownMethod, "only OpenMenu and OpenPopup are implemented");
                 return;
             }
             let (applet,): (String,) = params.get().unwrap_or_default();
@@ -313,6 +505,14 @@ fn register_test_object(r: &Rc<Running>) {
                 invocation.return_error(gio::DBusError::Failed, "no bar yet");
                 return;
             };
+            // C3 test: the left click on a tray applet's icon (`OpenPopup("org.kde.plasma.battery")`), through the same code
+            if method == "OpenPopup" {
+                match bar::open_test_popup(&r.bar, &area, &r.audio, &applet) {
+                    Ok(()) => invocation.return_value(None),
+                    Err(e) => invocation.return_error(gio::DBusError::InvalidArgs, &e),
+                }
+                return;
+            }
             match bar::open_test_menu(&r.bar, &area, &r.audio, &applet) {
                 Ok(id) => invocation.return_value(Some(&(id,).to_variant())),
                 Err(e) => invocation.return_error(gio::DBusError::InvalidArgs, &e),

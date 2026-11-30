@@ -9,3 +9,9 @@ gtk = { package = "gtk4", version = "0.11" }
 glib = "0.22"
 gtk4-layer-shell = "0.8"
 normandy-common = { path = "../common" }
+# A5 (auto-hide / dodge): KWin's kde_screen_edge_manager_v1 + org_kde_kwin_slide on GTK's own Wayland connection, as
+# launcher/src/blur.rs does for blur (gdk4-wayland hands out the wl_display / wl_surface; all three MIT, the same versions
+# the launcher uses; owner OK 2026-11-29).
+gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }

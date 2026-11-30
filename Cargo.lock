@@ -771,10 +771,13 @@ dependencies = [
 name = "normandy-panel"
 version = "0.1.0"
 dependencies = [
+ "gdk4-wayland",
  "glib",
  "gtk4",
  "gtk4-layer-shell",
  "normandy-common",
+ "wayland-client",
+ "wayland-protocols-plasma",
 ]
 
 [[package]]

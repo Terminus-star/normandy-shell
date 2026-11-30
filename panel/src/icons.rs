@@ -48,4 +48,15 @@ impl IconCache {
         self.icons.borrow_mut().insert(key, loaded.clone());
         loaded
     }
+
+    /// An icon file (a window's own pixmap, `Task::icon_path`) rendered at `px` device pixels. Cached.
+    pub fn get_file(&self, path: &str, px: i32) -> Option<Pixbuf> {
+        let key = (format!("file:{path}"), px);
+        if let Some(hit) = self.icons.borrow().get(&key) {
+            return hit.clone();
+        }
+        let loaded = Pixbuf::from_file_at_size(path, px, px).ok();
+        self.icons.borrow_mut().insert(key, loaded.clone());
+        loaded
+    }
 }

@@ -266,8 +266,17 @@ pub(crate) enum Look {
 ///   hover:    hover_inner a0.502 -> hover_outer a0.573, outline hover_outline          (MainMenu 41 / PCOptions 129)
 ///   selected: selected_inner a0.502 -> selected_outer a0.573, outline selected_outline (the loot / codex "selected" card)
 pub(crate) fn draw_highlight(cr: &Context, r: Rect, look: Look, pal: &Palette) {
+    draw_highlight_cut(cr, r, look, pal, 0.5 * r.w.min(r.h));
+}
+
+/// The cut of our Plasma style's taskbar buttons (theme/gen_plasma_style.py: a 6-unit corner piece with a 2-unit line, so
+/// the visible cut is 6 - (sqrt 2 - 1) * 2), for the task strip, which follows Plasma's taskbar rather than the game's bar.
+pub(crate) const PLASMA_TASK_CUT: f64 = 6.0 - (std::f64::consts::SQRT_2 - 1.0) * 2.0;
+
+/// `draw_highlight` with the corner cut given in pixels.
+pub(crate) fn draw_highlight_cut(cr: &Context, r: Rect, look: Look, pal: &Palette, cut: f64) {
     let (x0, y0, x1, y1) = (r.x + 0.5, r.y + 0.5, r.x + r.w - 0.5, r.y + r.h - 0.5);
-    let cut = 0.5 * r.w.min(r.h);
+    let cut = cut.min(0.5 * r.w.min(r.h));
     cr.new_path();
     cr.move_to(x0 + cut, y0);
     cr.line_to(x1, y0);

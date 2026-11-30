@@ -15,8 +15,8 @@
 //! It runs as its own program, normandy-panel (main.rs); `gapplication action io.github.terminus_star.NormandyPanel panel-toggle`
 //! hides and shows it.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use gtk::cairo::Context;
@@ -28,9 +28,19 @@ use normandy_common::draw::{self, draw_text, Align};
 use normandy_common::kde_settings::{self, KdeSettings};
 use normandy_common::menu_client;
 use normandy_common::theme::{self, Palette};
+use normandy_common::tray::host::{Host, Orientation};
+use normandy_common::tray::{applets, dbusmenu, ItemAddress, TrayItem};
 
+use crate::defs::PanelDef;
+use crate::hide::PanelVisibility;
 use crate::icons::IconCache;
+use crate::layout::Slot;
 use crate::menus::{self, Action, Applet};
+use crate::overflow::Overflow;
+use crate::state::PinState;
+use crate::tasks_widget::Tasks;
+use crate::titlebar::TitleBar;
+use crate::tray_widget::{self, Kind, Place, PlasmaLists};
 use crate::paint::{
     blit, build_tip, draw_clock_frame, draw_clock_text, draw_glass_floor, draw_highlight, draw_idle_cell, draw_pill,
     draw_tinted, draw_tip, Look, Tip, TIP_DELAY_MS, TIP_ICON,
@@ -79,6 +89,15 @@ pub struct Layout {
     pub tray: Vec<Rect>,
     pub clock: Rect,
     pub bell: Rect,
+    /// The room for the task strip: between the title button and the tray's separator (Plasma: a spacer, the task manager, a
+    /// spacer, so the strip is centred in it, see `tasks_slot`).
+    pub tasks: Rect,
+}
+
+/// Where the task strip lies in its `region`: `natural` px long at most, centred.
+pub fn tasks_slot(region: Rect, natural: f64) -> Slot {
+    let len = natural.min(region.w).max(0.0);
+    Slot { index: 0, start: region.x + (region.w - len) / 2.0, len }
 }
 
 pub fn layout(width: f64, desktops: usize, rows: usize, tray_count: usize) -> Layout {
@@ -112,6 +131,9 @@ pub fn layout(width: f64, desktops: usize, rows: usize, tray_count: usize) -> La
         arrow.x -= 2.25;
     }
     let tray_start = tray.first().map_or(tray_end, |r| r.x);
+    // 8 px of air on each side of the strip, as the panel's margins
+    let tasks_x = title_button.x + title_button.w + 8.0;
+    let tasks = Rect { x: tasks_x, y: 0.0, w: (tray_start - 16.75 - 8.0 - tasks_x).max(0.0), h };
     Layout {
         launcher: Rect { x: 10.0, y: 6.0, w: 28.0, h: 28.0 },
         separators: vec![49.25, pin.x + 38.25, tray_start - 16.75],
@@ -121,6 +143,7 @@ pub fn layout(width: f64, desktops: usize, rows: usize, tray_count: usize) -> La
         tray,
         clock,
         bell,
+        tasks,
     }
 }
 
@@ -134,6 +157,8 @@ pub enum Hit {
     Tray(usize),
     Clock,
     Bell,
+    /// The task strip's room (which cell is `Tasks::cell_at`'s business).
+    Tasks,
 }
 
 pub fn hit_at(l: &Layout, x: f64, y: f64) -> Option<Hit> {
@@ -157,6 +182,9 @@ pub fn hit_at(l: &Layout, x: f64, y: f64) -> Option<Hit> {
     }
     if l.bell.contains(x, y) {
         return Some(Hit::Bell);
+    }
+    if l.tasks.contains(x, y) {
+        return Some(Hit::Tasks);
     }
     None
 }
@@ -185,6 +213,9 @@ const VDM_IFACE: &str = "org.kde.KWin.VirtualDesktopManager";
 const NOTIFY_NAME: &str = "io.github.terminus_star.NormandyNotify";
 const NOTIFY_PATH: &str = "/io/github/terminus_star/NormandyNotify";
 const NOTIFY_IFACE: &str = "io.github.terminus_star.NormandyNotify";
+/// Klipper's name (whoever is the clipboard manager owns it) and the menu service's: the same owner means `normandy-menu --clipboard`.
+const KLIPPER_NAME: &str = "org.kde.klipper";
+const MENU_NAME: &str = "io.github.terminus_star.NormandyMenu";
 
 /// What the bell shows while the notification service runs: its `UnreadCount`, `ExpiredCount`, (S5) `Dnd` and (S6)
 /// `JobCount` / `JobPercent` properties.
@@ -231,7 +262,7 @@ pub fn bell_icon(state: Option<NotifyState>) -> &'static str {
 /// An xdg-activation token for the bell's click, from GDK's app launch context (on Wayland it asks KWin, with the
 /// serial of the last press); "" when there is none. The history panel uses it to get the keyboard focus
 /// (`ToggleHistoryWithToken`). Asked on the press, while KWin still sees the button down.
-fn click_token(area: &DrawingArea) -> String {
+pub(crate) fn click_token(area: &DrawingArea) -> String {
     area.display().app_launch_context().startup_notify_id(None::<&gio::AppInfo>, &[]).map(|s| s.to_string()).unwrap_or_default()
 }
 
@@ -241,17 +272,22 @@ pub struct PanelBar {
     /// Outputs (connector names) that have an application window on the current desktop, from the KWin script's
     /// report. None until the first report: the bar then stays opaque.
     busy_outputs: RefCell<Option<HashSet<String>>>,
+    /// Outputs where another panel with its own clock lies on the main bar's edge (424 over 359): the bar draws no clock there.
+    clock_covered: RefCell<HashSet<String>>,
     desktops: RefCell<Desktops>,
-    /// KDE's icon theme in the bar's own theme object, and the icons drawn from it (icons.rs).
-    icons: IconCache,
+    /// KDE's icon theme in the bar's own theme object, and the icons drawn from it (icons.rs). Shared with the other panels'
+    /// widgets (widgets.rs), as are `settings` and `palette`.
+    pub(crate) icons: IconCache,
     /// KDE's System Settings choices the bar follows (kde_settings.rs), re-read when their files change.
-    settings: RefCell<KdeSettings>,
+    pub(crate) settings: RefCell<KdeSettings>,
     /// The shared palette (common/src/theme.rs): the defaults, or theme.conf's colours. Read once at start.
-    palette: Palette,
+    pub(crate) palette: Palette,
     _settings_monitors: RefCell<Vec<gio::FileMonitor>>,
-    connection: Option<gio::DBusConnection>,
-    /// The system bus (UPower, power-profiles-daemon), for the battery tooltip.
-    system: Option<gio::DBusConnection>,
+    pub(crate) connection: Option<gio::DBusConnection>,
+    /// The system bus (UPower, power-profiles-daemon), for the battery tooltip and applet actions.
+    pub(crate) system: Option<gio::DBusConnection>,
+    /// C7: inhibition cookies (Night Light, sleep/screen-lock) and Airplane Mode's saved radio states.
+    pub(crate) applet_state: Rc<crate::applet_actions::AppletState>,
     on_change: Box<dyn Fn()>,
     _subs: RefCell<Vec<gio::SignalSubscription>>,
     /// The notification service's counts; None while its name is not on the bus.
@@ -260,11 +296,25 @@ pub struct PanelBar {
     notify_subs: RefCell<Vec<gio::SignalSubscription>>,
     /// Ends the watch on its name (gio's watcher id kept inside a closure, as notify/src/server.rs does).
     notify_unwatch: RefCell<Option<Box<dyn FnOnce()>>>,
+    /// C3: the StatusNotifierItem host (None without a session bus); its events redraw the bars.
+    tray: RefCell<Option<Host>>,
+    /// Plasma's own tray settings for this panel (read-only; the defaults of `tray_widget::default_place`).
+    plasma_lists: PlasmaLists,
+    /// The owner's per-entry choices (`[Tray]` in panel-state.conf), re-read when a choice is saved.
+    tray_places: RefCell<BTreeMap<String, String>>,
+    /// True while normandy-menu is the clipboard manager (it owns `org.kde.klipper`, `--clipboard`): only then the tray has the
+    /// clipboard entry, whose popup the menu's applet host opens. Kept up to date by `watch_clipboard`.
+    clipboard_here: Cell<bool>,
+    clipboard_unwatch: RefCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 impl Drop for PanelBar {
     fn drop(&mut self) {
+        crate::applet_actions::release_inhibitions(self);
         if let Some(unwatch) = self.notify_unwatch.borrow_mut().take() {
+            unwatch();
+        }
+        for unwatch in self.clipboard_unwatch.borrow_mut().drain(..) {
             unwatch();
         }
     }
@@ -279,6 +329,7 @@ impl PanelBar {
         let bar = Rc::new(Self {
             visible: Cell::new(false),
             busy_outputs: RefCell::new(None),
+            clock_covered: RefCell::new(HashSet::new()),
             desktops: RefCell::new(Desktops::default()),
             icons,
             settings: RefCell::new(settings),
@@ -286,12 +337,21 @@ impl PanelBar {
             _settings_monitors: RefCell::new(Vec::new()),
             connection,
             system: gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok(),
+            applet_state: Rc::new(crate::applet_actions::AppletState::default()),
             on_change: Box::new(on_change),
             _subs: RefCell::new(Vec::new()),
             notify: Cell::new(None),
             notify_subs: RefCell::new(Vec::new()),
             notify_unwatch: RefCell::new(None),
+            tray: RefCell::new(None),
+            plasma_lists: tray_widget::load_plasma_lists(&glib::user_config_dir().join("plasma-org.kde.plasma.desktop-appletsrc"), TRAY_CONTAINMENT)
+                .unwrap_or_else(PlasmaLists::fallback),
+            tray_places: RefCell::new(crate::state::load_tray(&crate::hide::state_path())),
+            clipboard_here: Cell::new(false),
+            clipboard_unwatch: RefCell::new(Vec::new()),
         });
+        bar.watch_tray();
+        bar.watch_clipboard();
         bar.watch_desktops();
         bar.watch_notify();
         let weak = Rc::downgrade(&bar);
@@ -311,8 +371,13 @@ impl PanelBar {
         *self.settings.borrow_mut() = new;
     }
 
-    fn font(&self) -> String {
+    pub(crate) fn font(&self) -> String {
         self.settings.borrow().font_family.clone()
+    }
+
+    /// The virtual desktops' ids in KWin's order (the task menu's "Move to Desktop").
+    pub(crate) fn desktop_ids(&self) -> Vec<String> {
+        self.desktops.borrow().ids.clone()
     }
 
     /// What the bar's clock shows (see `draw`): hours and minutes, 12 or 24 h from KDE's locale, and the date.
@@ -328,6 +393,18 @@ impl PanelBar {
     pub fn set_busy_outputs(&self, outputs: HashSet<String>) {
         *self.busy_outputs.borrow_mut() = Some(outputs);
         (self.on_change)();
+    }
+
+    /// Which outputs' main bars leave their clock out (`clock_covered_outputs`); redraws only when that changes.
+    pub(crate) fn set_clock_covered(&self, outputs: HashSet<String>) {
+        if *self.clock_covered.borrow() != outputs {
+            *self.clock_covered.borrow_mut() = outputs;
+            (self.on_change)();
+        }
+    }
+
+    fn clock_covered_on(&self, connector: Option<&str>) -> bool {
+        connector.is_some_and(|c| self.clock_covered.borrow().contains(c))
     }
 
     fn transparent_on(&self, connector: Option<&str>) -> bool {
@@ -462,7 +539,7 @@ impl PanelBar {
     }
 
     /// `SetDnd(on, 0)`: on = until switched off (Plasma's middle click), off = Plasma's switch-off.
-    fn set_dnd(&self, on: bool) {
+    pub(crate) fn set_dnd(&self, on: bool) {
         self.call_notify("SetDnd", Some((on, 0i64).to_variant()));
     }
 
@@ -583,7 +660,7 @@ impl PanelBar {
     /// Left click on the bell: `ToggleHistoryWithToken(output, token)` (the history panel is the service's, S4; the
     /// click's activation token lets it take the keyboard focus, S5). A service without that method (older than S5)
     /// gets the plain `ToggleHistory(output)` instead.
-    fn toggle_notification_history(&self, output: &str, token: &str) {
+    pub(crate) fn toggle_notification_history(&self, output: &str, token: &str) {
         let (Some(conn), Some(_)) = (self.connection.as_ref(), self.notify.get()) else { return };
         let (conn2, output2) = (conn.clone(), output.to_string());
         conn.call(
@@ -655,30 +732,240 @@ impl PanelBar {
 }
 
 
-/// The tray icons of Plasma's own applets, in the order the user's panel shows them (Panel Colorizer's list:
-/// volume, Bluetooth, brightness, networks, battery, then the "show hidden icons" arrow). Display only in step 1.
-fn builtin_tray_icons(audio: &normandy_common::audio::Audio) -> Vec<(String, Option<String>)> {
-    let volume = match audio.volume() {
-        Some(v) if v.muted || v.level <= 0.0 => "audio-volume-muted-symbolic",
-        Some(v) if v.level < 0.34 => "audio-volume-low-symbolic",
-        Some(v) if v.level < 0.67 => "audio-volume-medium-symbolic",
-        Some(_) => "audio-volume-high-symbolic",
-        None => "audio-volume-muted-symbolic",
-    };
-    let battery = read_battery_percent();
-    let battery_icon = match battery {
-        Some(p) => format!("battery-{:03}-symbolic", ((p + 5) / 10 * 10).min(100)),
-        None => "battery-full-symbolic".to_string(),
-    };
-    vec![
-        (volume.to_string(), None),
-        ("network-bluetooth-symbolic".to_string(), None),
-        ("brightness-high-symbolic".to_string(), None),
+/// Plasma's containment id of the main bar 359, whose system tray settings seed our tray's defaults (the top bar's is 473).
+const TRAY_CONTAINMENT: u32 = 359;
+
+/// What a tray slot draws.
+#[derive(Clone)]
+pub(crate) enum SlotIcon {
+    /// A theme icon name (the built-in applets and the arrow).
+    Name(String),
+    /// An app's StatusNotifierItem: its own icon, drawn by `tray_widget::item_pixbuf`.
+    Item(Rc<TrayItem>),
+}
+
+/// What a click on a tray slot does.
+#[derive(Clone)]
+pub(crate) enum SlotKind {
+    /// One of Plasma's applets (its plugin id): the left click opens its popup through normandy-menu.
+    Builtin(String),
+    Sni(ItemAddress),
+    /// The "show hidden icons" arrow (the overflow popup, C6).
+    Arrow,
+}
+
+#[derive(Clone)]
+pub(crate) struct TraySlot {
+    pub icon: SlotIcon,
+    /// The battery's percentage, in the small pill over the icon.
+    pub label: Option<String>,
+    pub kind: SlotKind,
+}
+
+impl TraySlot {
+    /// The icon name, for the built-in applets and the arrow (the right-click menu and the tooltip look at it).
+    fn name(&self) -> Option<&str> {
+        match &self.icon {
+            SlotIcon::Name(n) => Some(n),
+            SlotIcon::Item(_) => None,
+        }
+    }
+}
+
+/// The tray icon of one of Plasma's applets, with the label it carries. The first five are the measured bar (Panel Colorizer's
+/// order: volume, Bluetooth, brightness, networks, battery); the other three only show when the owner puts them in the bar.
+fn builtin_slot(key: &str, audio: &normandy_common::audio::Audio) -> Option<TraySlot> {
+    let (name, label) = match key {
+        "org.kde.plasma.volume" => (
+            match audio.volume() {
+                Some(v) if v.muted || v.level <= 0.0 => "audio-volume-muted-symbolic",
+                Some(v) if v.level < 0.34 => "audio-volume-low-symbolic",
+                Some(v) if v.level < 0.67 => "audio-volume-medium-symbolic",
+                Some(_) => "audio-volume-high-symbolic",
+                None => "audio-volume-muted-symbolic",
+            }
+            .to_string(),
+            None,
+        ),
+        "org.kde.plasma.bluetooth" => ("network-bluetooth-symbolic".to_string(), None),
+        "org.kde.plasma.brightness" => ("brightness-high-symbolic".to_string(), None),
         // The plain "connected" icon Plasma shows now; following the real connection state is the network step.
-        ("network-wired-activated-symbolic".to_string(), None),
-        (battery_icon, battery.map(|p| format!("{p}%"))),
-        ("arrow-up".to_string(), None),
-    ]
+        "org.kde.plasma.networkmanagement" => ("network-wired-activated-symbolic".to_string(), None),
+        "org.kde.plasma.battery" => {
+            let battery = read_battery_percent();
+            let icon = match battery {
+                Some(p) => format!("battery-{:03}-symbolic", ((p + 5) / 10 * 10).min(100)),
+                None => "battery-full-symbolic".to_string(),
+            };
+            (icon, battery.map(|p| format!("{p}%")))
+        }
+        "org.kde.plasma.keyboardlayout" => ("input-keyboard-symbolic".to_string(), None),
+        "org.kde.plasma.mediacontroller" => ("media-playback-start-symbolic".to_string(), None),
+        "org.kde.plasma.devicenotifier" => ("drive-removable-media-symbolic".to_string(), None),
+        tray_widget::CLIPBOARD => ("klipper-symbolic".to_string(), None),
+        _ => return None,
+    };
+    Some(TraySlot { icon: SlotIcon::Name(name), label, kind: SlotKind::Builtin(key.to_string()) })
+}
+
+impl PanelBar {
+    /// Starts the StatusNotifierItem host; every event (an item came, went or changed) redraws the bars. Without a session bus
+    /// there is no host and the tray shows the built-in applets only.
+    fn watch_tray(self: &Rc<Self>) {
+        let Some(host) = Host::new() else { return };
+        let weak = Rc::downgrade(self);
+        host.connect(move |_| {
+            if let Some(bar) = weak.upgrade() {
+                (bar.on_change)();
+            }
+        });
+        *self.tray.borrow_mut() = Some(host);
+    }
+
+    /// Follows who owns `org.kde.klipper`: `clipboard_here` is true while that is the same program as the menu service
+    /// (`io.github.terminus_star.NormandyMenu`), i.e. `normandy-menu --clipboard` runs. Checked again whenever either name changes owner.
+    fn watch_clipboard(self: &Rc<Self>) {
+        let Some(conn) = self.connection.clone() else { return };
+        for name in [KLIPPER_NAME, MENU_NAME] {
+            let (weak, weak2) = (Rc::downgrade(self), Rc::downgrade(self));
+            let id = gio::bus_watch_name_on_connection(
+                &conn,
+                name,
+                gio::BusNameWatcherFlags::NONE,
+                move |_c, _n, _owner| {
+                    if let Some(bar) = weak.upgrade() {
+                        bar.check_clipboard();
+                    }
+                },
+                move |_c, _n| {
+                    if let Some(bar) = weak2.upgrade() {
+                        bar.check_clipboard();
+                    }
+                },
+            );
+            self.clipboard_unwatch.borrow_mut().push(Box::new(move || gio::bus_unwatch_name(id)));
+        }
+    }
+
+    fn check_clipboard(&self) {
+        let Some(conn) = self.connection.as_ref() else { return };
+        let owner = |name: &str| {
+            conn.call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetNameOwner",
+                Some(&(name,).to_variant()),
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                gio::Cancellable::NONE,
+            )
+            .ok()
+            .and_then(|v| v.get::<(String,)>())
+            .map(|(o,)| o)
+        };
+        let here = matches!((owner(KLIPPER_NAME), owner(MENU_NAME)), (Some(k), Some(m)) if k == m);
+        if self.clipboard_here.replace(here) != here {
+            (self.on_change)();
+        }
+    }
+
+    /// The tray's entries (apps and applets, every place) in order, with where each shows (tray_widget.rs). The clipboard entry is
+    /// left out unless normandy-menu is the clipboard manager (`clipboard_here`).
+    pub(crate) fn tray_entries(&self) -> Vec<tray_widget::Entry> {
+        let items = self.tray.borrow().as_ref().map(Host::items).unwrap_or_default();
+        let mut entries = tray_widget::entries(&items, Some(&self.plasma_lists), &self.tray_places.borrow());
+        entries.retain(|e| e.key != tray_widget::CLIPBOARD || self.clipboard_here.get());
+        entries
+    }
+
+    /// The slot of one entry: its icon, label and what a click does (None for an item that went away since the entries were read).
+    fn slot_for(entry: tray_widget::Entry, items: &[(ItemAddress, Rc<TrayItem>)], audio: &normandy_common::audio::Audio) -> Option<TraySlot> {
+        match entry.kind {
+            Kind::Builtin => builtin_slot(&entry.key, audio),
+            Kind::Sni(address) => {
+                let item = items.iter().find(|(a, _)| *a == address).map(|(_, i)| Rc::clone(i))?;
+                Some(TraySlot { icon: SlotIcon::Item(item), label: None, kind: SlotKind::Sni(address) })
+            }
+        }
+    }
+
+    /// The slots of the entries shown at `place`, in order.
+    fn slots_at(&self, place: Place, audio: &normandy_common::audio::Audio) -> Vec<TraySlot> {
+        let items = self.tray.borrow().as_ref().map(Host::items).unwrap_or_default();
+        self.tray_entries().into_iter().filter(|e| e.place == place).filter_map(|e| Self::slot_for(e, &items, audio)).collect()
+    }
+
+    /// The slots of the bar's tray, left to right: the entries whose place is the bar, then the "show hidden icons" arrow.
+    pub(crate) fn tray_slots(&self, audio: &normandy_common::audio::Audio) -> Vec<TraySlot> {
+        let mut slots = self.slots_at(Place::Bar, audio);
+        slots.push(TraySlot { icon: SlotIcon::Name("arrow-up".to_string()), label: None, kind: SlotKind::Arrow });
+        slots
+    }
+
+    /// The slots behind the arrow (the overflow popup, C6), with the entry key each came from.
+    pub(crate) fn overflow_slots(&self, audio: &normandy_common::audio::Audio) -> Vec<(String, TraySlot)> {
+        let items = self.tray.borrow().as_ref().map(Host::items).unwrap_or_default();
+        self.tray_entries()
+            .into_iter()
+            .filter(|e| e.place == Place::Popup)
+            .filter_map(|e| Some((e.key.clone(), Self::slot_for(e, &items, audio)?)))
+            .collect()
+    }
+
+    /// Saves where one entry shows (panel-state.conf `[Tray]`) and redraws.
+    pub(crate) fn set_tray_place(&self, key: &str, place: Place) {
+        if let Err(e) = crate::state::save_tray(&crate::hide::state_path(), key, place.as_str()) {
+            eprintln!("normandy-panel: cannot save the tray place of {key}: {e}");
+            return;
+        }
+        self.tray_places.borrow_mut().insert(key.to_string(), place.as_str().to_string());
+        (self.on_change)();
+    }
+
+    /// A click on an SNI slot: left = Activate (the menu for an item that only has one), middle = SecondaryActivate. The point
+    /// is the click on the output, as Plasma sends it. `token` is an xdg-activation token for the click (D16): handed to the item
+    /// first so a window it opens may take focus; an item that does not know the method is not an error.
+    pub(crate) fn tray_click(&self, address: &ItemAddress, button: u32, x: i32, y: i32, token: &str, menu: &MenuPoint) -> bool {
+        let tray = self.tray.borrow();
+        let Some(host) = tray.as_ref() else { return false };
+        let Some(item) = host.item(address) else { return false };
+        host.provide_activation_token(address, token);
+        let log = |what: &'static str| move |r: Result<(), glib::Error>| {
+            if let Err(e) = r {
+                eprintln!("tray: {what} failed: {e}");
+            }
+        };
+        // C4: an item with a dbusmenu gets it drawn by normandy-menu in the shell's style; one without asks the app (ContextMenu)
+        let menu_wanted = button == 3 || (button == 1 && item.item_is_menu);
+        if menu_wanted {
+            if let Some(path) = &item.menu {
+                if dbusmenu::show(&address.service, path, &menu.output, menu.x, menu.y, &item.icon_theme_path) {
+                    return true;
+                }
+            }
+            host.context_menu(address, x, y, log("ContextMenu"));
+            return false;
+        }
+        match button {
+            1 => host.activate(address, x, y, log("Activate")),
+            2 => host.secondary_activate(address, x, y, log("SecondaryActivate")),
+            _ => {}
+        }
+        false
+    }
+
+    /// The wheel over an SNI slot (`dy` > 0 scrolls down).
+    pub(crate) fn tray_scroll(&self, address: &ItemAddress, dy: f64) {
+        let delta = (dy * 120.0).round() as i32; // Plasma sends the wheel's 120-per-notch units
+        if delta == 0 {
+            return;
+        }
+        if let Some(host) = self.tray.borrow().as_ref() {
+            host.scroll(address, delta, Orientation::Vertical, |_| {});
+        }
+    }
 }
 
 /// Which applet's right-click menu (menus.rs) a click lands on. `tray_icon` is the clicked tray item's icon name.
@@ -689,13 +976,54 @@ pub fn applet_for(hit: Hit, tray_icon: Option<&str>) -> Option<Applet> {
         Hit::Clock => Some(Applet::Clock),
         Hit::Bell => Some(Applet::Notifications),
         Hit::Tray(_) => tray_icon.and_then(Applet::from_tray_icon),
-        Hit::Launcher | Hit::Pin | Hit::TitleButton => None,
+        Hit::Launcher | Hit::Pin | Hit::TitleButton | Hit::Tasks => None,
     }
+}
+
+/// KWin's keyboard layout daemon (`org.kde.keyboard`, `/Layouts`): the next layout.
+pub(crate) fn switch_keyboard_layout() {
+    if let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        connection.call(Some("org.kde.keyboard"), "/Layouts", "org.kde.KeyboardLayouts", "switchToNextLayout", None, None, gio::DBusCallFlags::NONE, 2000, gio::Cancellable::NONE, |_| {});
+    }
+}
+
+/// Where an item's menu goes: the point on the panel's inner edge below / above the click (`applets::popup_point`) and the output.
+pub(crate) struct MenuPoint {
+    pub x: i32,
+    pub y: i32,
+    pub output: String,
+}
+
+pub(crate) fn menu_point(area: &DrawingArea, x: f64) -> MenuPoint {
+    let Some(surface) = layer_surface(area) else { return MenuPoint { x: 0, y: 0, output: String::new() } };
+    let Some(root) = area.root() else { return MenuPoint { x: 0, y: 0, output: surface.output_name } };
+    let (w, h) = (root.upcast_ref::<gtk::Widget>().width() as f64, root.upcast_ref::<gtk::Widget>().height() as f64);
+    let (px, py, _) = applets::popup_point(&surface, (w, h), (x, h / 2.0));
+    MenuPoint { x: px, y: py, output: surface.output_name }
+}
+
+/// A point of the bar (widget-local) on the output, in output-logical pixels: where Plasma's tray tells an item the click was.
+pub(crate) fn click_on_output(area: &DrawingArea, x: f64, y: f64) -> Option<(i32, i32)> {
+    let surface = layer_surface(area)?;
+    let root = area.root()?;
+    let root: &gtk::Widget = root.upcast_ref();
+    let p = area.compute_point(root, &gtk::graphene::Point::new(x as f32, y as f32))?;
+    Some(surface.to_output((root.width() as f64, root.height() as f64), (p.x() as f64, p.y() as f64)))
+}
+
+/// Opens the popup of Plasma's applet `key` above (or below, for a top bar) the tray slot whose centre is `slot_cx` (bar-local
+/// x), through normandy-menu's applet host. `token` is the click's activation token.
+pub(crate) fn open_applet_popup(area: &DrawingArea, key: &str, slot_cx: f64, token: &str) {
+    let Some(surface) = layer_surface(area) else { return };
+    let Some(root) = area.root() else { return };
+    let size = (root.upcast_ref::<gtk::Widget>().width() as f64, root.upcast_ref::<gtk::Widget>().height() as f64);
+    let (x, y, anchor) = applets::popup_point(&surface, size, (slot_cx, size.1 / 2.0));
+    applets::show(key, &surface.output_name, x, y, anchor, token);
 }
 
 /// The bar's layer-shell window as the compositor places it, for `menu_client` (it turns a click position in the bar
 /// into the output point the menu service wants). None until the window is on a monitor.
-fn layer_surface(area: &DrawingArea) -> Option<menu_client::LayerSurface> {
+pub(crate) fn layer_surface(area: &DrawingArea) -> Option<menu_client::LayerSurface> {
     let window = area.root()?.downcast::<gtk::Window>().ok()?;
     // The monitor the bar was created for; without one, the compositor put it on the first output.
     let monitor = window.monitor().or_else(|| {
@@ -720,6 +1048,8 @@ fn layer_surface(area: &DrawingArea) -> Option<menu_client::LayerSurface> {
 /// The arguments of the launcher's `ToggleFrom(x, y, output)`: the point on the output (output-logical px, as the menu
 /// service gets them) where the start button meets the bar's top edge, i.e. (button centre, bar top), and the output's
 /// connector. The launcher unfolds from the line at that y. (The bar's top edge, not the button rect's own top at y = 6.)
+/// Only the test uses it now: `toggle_launcher` passes the same point, (button centre, 0), to `toggle_launcher_from`.
+#[cfg(test)]
 pub fn launcher_toggle_args(surface: &menu_client::LayerSurface, bar_size: (f64, f64), launcher: Rect) -> (i32, i32, String) {
     let (x, y) = surface.to_output(bar_size, (launcher.cx(), 0.0));
     (x, y, surface.output_name.clone())
@@ -728,13 +1058,20 @@ pub fn launcher_toggle_args(surface: &menu_client::LayerSurface, bar_size: (f64,
 /// Left click on the start button: asks the running launcher (io.github.terminus_star.NormandyLauncher) to toggle, unfolding from the
 /// button. Asynchronous and fire-and-forget; if the launcher is not on the bus this is logged once.
 fn toggle_launcher(area: &DrawingArea, launcher: Rect) {
+    toggle_launcher_from(area, (launcher.cx(), 0.0));
+}
+
+/// `toggle_launcher` from any point of a panel window (`point` in the window's own coordinates): the other panels' launcher
+/// buttons (widgets.rs) pass the middle of their screen-facing side. The launcher only uses the output today.
+pub(crate) fn toggle_launcher_from(area: &DrawingArea, point: (f64, f64)) {
     thread_local! {
         static WARNED: Cell<bool> = const { Cell::new(false) };
     }
     let Some(surface) = layer_surface(area) else { return };
     let Some(root) = area.root() else { return };
     let size = (root.width() as f64, root.height() as f64);
-    let (x, y, output) = launcher_toggle_args(&surface, size, launcher);
+    let (x, y) = surface.to_output(size, point);
+    let output = surface.output_name.clone();
     let Ok(connection) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else { return };
     connection.call(
         Some("io.github.terminus_star.NormandyLauncher"),
@@ -793,19 +1130,34 @@ pub fn open_test_menu(bar: &Rc<PanelBar>, area: &DrawingArea, audio: &normandy_c
     let applet = Applet::from_name(name).ok_or_else(|| format!("unknown applet {name:?}"))?;
     let (l, tray) = {
         let d = bar.desktops.borrow();
-        let tray = builtin_tray_icons(audio);
+        let tray = bar.tray_slots(audio);
         (layout(area.width() as f64, d.ids.len(), d.rows, tray.len()), tray)
     };
     let slot = match applet {
         Applet::Pager => l.desktops.first().copied(),
         Applet::Clock => Some(l.clock),
         Applet::Notifications => Some(l.bell),
-        _ => tray.iter().position(|(icon, _)| Applet::from_tray_icon(icon) == Some(applet)).and_then(|i| l.tray.get(i).copied()),
+        _ => tray.iter().position(|t| t.name().and_then(Applet::from_tray_icon) == Some(applet)).and_then(|i| l.tray.get(i).copied()),
     }
     .ok_or_else(|| format!("no {name} slot in the bar"))?;
     let id = menu_client::reserve_id().ok_or("no session bus")?;
     open_menu(bar, area, applet, slot.cx(), slot.cy(), Some(id.clone()));
     Ok(id)
+}
+
+/// TEST ONLY (the same trigger as `open_test_menu`): does what a left click on the tray icon of the applet `key` (its plugin id)
+/// does, at the middle of its slot, through `open_applet_popup`.
+pub fn open_test_popup(bar: &Rc<PanelBar>, area: &DrawingArea, audio: &normandy_common::audio::Audio, key: &str) -> Result<(), String> {
+    let slots = bar.tray_slots(audio);
+    let i = slots.iter().position(|t| matches!(&t.kind, SlotKind::Builtin(k) if k == key)).ok_or_else(|| format!("no {key} slot in the bar"))?;
+    let l = current_bar_layout(bar, area, audio);
+    open_applet_popup(area, key, l.tray[i].cx(), "");
+    Ok(())
+}
+
+fn current_bar_layout(bar: &PanelBar, area: &DrawingArea, audio: &normandy_common::audio::Audio) -> Layout {
+    let d = bar.desktops.borrow();
+    layout(area.width() as f64, d.ids.len(), d.rows, bar.tray_slots(audio).len())
 }
 
 /// What the battery tooltip needs: UPower's DisplayDevice (the combined laptop battery), whether the machine runs on
@@ -925,6 +1277,7 @@ pub fn create_window(
     monitor: Option<&gdk::Monitor>,
     bar: Rc<PanelBar>,
     audio: Rc<normandy_common::audio::Audio>,
+    live: Live,
 ) -> DrawingArea {
     let window = ApplicationWindow::builder()
         .application(app)
@@ -938,8 +1291,9 @@ pub fn create_window(
     window.init_layer_shell();
     window.set_monitor(monitor);
     window.set_namespace(Some("normandy-panel-bar"));
-    // Over Plasma's own panel while both exist, so the two can be compared by toggling.
-    window.set_layer(Layer::Overlay);
+    // Compare: over Plasma's own panel while both exist, so the two can be compared by toggling. The real panel (On) sits
+    // where Plasma's panels do, under fullscreen windows.
+    window.set_layer(if live.def.enabled == crate::defs::Enabled::On { Layer::Top } else { Layer::Overlay });
     window.set_keyboard_mode(KeyboardMode::None);
     window.set_anchor(Edge::Bottom, true);
     window.set_anchor(Edge::Left, true);
@@ -952,21 +1306,67 @@ pub fn create_window(
     let area = DrawingArea::new();
     area.add_css_class("normandy-area");
     area.set_content_height(HEIGHT);
+
+    // A10: the live widgets of the main bar. The task strip and the maximise button need the task service (and a monitor with a
+    // connector to filter by); the visibility (hide.rs) is made after the window is presented.
+    let vis: Rc<OnceCell<Rc<PanelVisibility>>> = Rc::default();
+    let task_hover: Rc<Cell<Option<usize>>> = Rc::default();
+    let redraw: Rc<dyn Fn()> = {
+        let weak = area.downgrade();
+        Rc::new(move || {
+            if let Some(area) = weak.upgrade() {
+                area.queue_draw();
+            }
+        })
+    };
+    let tasks: Option<Rc<Tasks>> = connector
+        .as_deref()
+        .filter(|_| live.def.widgets.contains(&crate::defs::WidgetDef::Tasks))
+        .and_then(|c| Tasks::new(&live.def, c, Rc::clone(&redraw)));
+    let title: Option<Rc<TitleBar>> = connector.as_deref().and_then(|c| {
+        live.def.widgets.iter().enumerate().find_map(|(i, w)| match w {
+            crate::defs::WidgetDef::TitleBar(cfg) => TitleBar::new(&live.def, i, cfg, c, Rc::clone(&redraw)).map(Rc::new),
+            _ => None,
+        })
+    });
     {
         let (bar, audio, hover, connector) = (Rc::clone(&bar), Rc::clone(&audio), Rc::clone(&hover), connector.clone());
+        let (vis, task_hover, tasks, title) = (Rc::clone(&vis), Rc::clone(&task_hover), tasks.clone(), title.clone());
         area.set_draw_func(move |area, cr, width, _height| {
             // The widget's scale, not cairo's: GTK records this drawing on a scale-1 surface and replays it at the
             // output's scale, so images must be built at full resolution here (see `blit`).
             let scale = area.scale_factor().max(1) as f64;
-            draw(cr, width.max(1) as f64, scale, &bar, &audio, hover.get(), bar.transparent_on(connector.as_deref()));
+            let c = connector.as_deref();
+            let extras = Extras {
+                tasks: tasks.as_deref(),
+                task_hover: task_hover.get(),
+                pinned: vis.get().is_some_and(|v| v.is_pinned()),
+                title: title.as_deref(),
+            };
+            draw(cr, width.max(1) as f64, scale, &bar, &audio, hover.get(), bar.transparent_on(c), bar.clock_covered_on(c), &extras);
         });
     }
+    // which task cell lies under a point of the bar
+    let task_cell_at = {
+        let (tasks, current_layout_for_cells) = (tasks.clone(), (Rc::clone(&bar), Rc::clone(&audio)));
+        move |area: &DrawingArea, x: f64, y: f64| -> Option<usize> {
+            let tasks = tasks.as_ref()?;
+            let (bar, audio) = &current_layout_for_cells;
+            let d = bar.desktops.borrow();
+            let l = layout(area.width() as f64, d.ids.len(), d.rows, bar.tray_slots(audio).len());
+            if hit_at(&l, x, y) != Some(Hit::Tasks) {
+                return None;
+            }
+            tasks.cell_at(x - tasks_slot(l.tasks, tasks.natural_len()).start)
+        }
+    };
+    let task_cell_at = Rc::new(task_cell_at);
 
     let current_layout = {
         let (bar, audio) = (Rc::clone(&bar), Rc::clone(&audio));
         move |area: &DrawingArea| {
             let d = bar.desktops.borrow();
-            layout(area.width() as f64, d.ids.len(), d.rows, builtin_tray_icons(&audio).len())
+            layout(area.width() as f64, d.ids.len(), d.rows, bar.tray_slots(&audio).len())
         }
     };
 
@@ -1001,6 +1401,17 @@ pub fn create_window(
         let tip_window = tip_window.clone();
         move |_| tip_window.destroy()
     });
+    // C6: the overflow popup behind the tray's arrow (overflow.rs); its window is made now and shown on the arrow's click.
+    let overflow = Overflow::new(app, monitor, Rc::clone(&bar), Rc::clone(&audio), &area);
+    window.connect_destroy({
+        let overflow = Rc::clone(&overflow);
+        move |_| overflow.destroy()
+    });
+    // TEST ONLY (NORMANDY_PANEL_TEST_MENUS, see lib.rs): a click on the arrow 5 s after the bar is made, so a headless run can look at the popup
+    if std::env::var_os(crate::TEST_ENV).is_some() {
+        let overflow = Rc::clone(&overflow);
+        glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || overflow.toggle(1109.0));
+    }
     let tip_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let hide_tip = {
         let (tip_window, tip_timer) = (tip_window.clone(), Rc::clone(&tip_timer));
@@ -1017,14 +1428,17 @@ pub fn create_window(
         let (hover, current_layout, hide_tip) = (Rc::clone(&hover), current_layout.clone(), hide_tip.clone());
         let (bar, audio, tip, tip_window, tip_area, tip_timer) =
             (Rc::clone(&bar), Rc::clone(&audio), Rc::clone(&tip), tip_window.clone(), tip_area.clone(), Rc::clone(&tip_timer));
+        let (task_hover, task_cell_at) = (Rc::clone(&task_hover), Rc::clone(&task_cell_at));
         motion.connect_motion(move |controller, x, y| {
             let Some(area) = controller.widget().and_then(|w| w.downcast::<DrawingArea>().ok()) else { return };
             let l = current_layout(&area);
             let hit = hit_at(&l, x, y);
-            if hit == hover.get() {
+            let cell = task_cell_at(&area, x, y);
+            if hit == hover.get() && cell == task_hover.get() {
                 return;
             }
             hover.set(hit);
+            task_hover.set(cell);
             area.queue_draw();
             hide_tip();
             // No tooltip while a right-click menu has the pointer.
@@ -1032,7 +1446,7 @@ pub fn create_window(
                 return;
             }
             // Only the battery has a tooltip so far.
-            let battery = builtin_tray_icons(&audio).iter().position(|(name, _)| name.starts_with("battery"));
+            let battery = bar.tray_slots(&audio).iter().position(|t| matches!(&t.kind, SlotKind::Builtin(k) if k == "org.kde.plasma.battery"));
             let (Some(Hit::Tray(i)), Some(b)) = (hit, battery) else { return };
             if i != b {
                 return;
@@ -1066,9 +1480,21 @@ pub fn create_window(
         });
     }
     {
-        let (hover, hide_tip) = (Rc::clone(&hover), hide_tip.clone());
+        let vis = Rc::clone(&vis);
+        motion.connect_enter(move |_, _, _| {
+            if let Some(v) = vis.get() {
+                v.pointer(true);
+            }
+        });
+    }
+    {
+        let (hover, hide_tip, task_hover, vis) = (Rc::clone(&hover), hide_tip.clone(), Rc::clone(&task_hover), Rc::clone(&vis));
         motion.connect_leave(move |controller| {
             hover.set(None);
+            task_hover.set(None);
+            if let Some(v) = vis.get() {
+                v.pointer(false);
+            }
             hide_tip();
             if let Some(area) = controller.widget() {
                 area.queue_draw();
@@ -1086,12 +1512,16 @@ pub fn create_window(
         let (bar, bell_token, current_layout) = (Rc::clone(&bar), Rc::clone(&bell_token), current_layout.clone());
         click.connect_pressed(move |gesture, _n, x, y| {
             let Some(area) = gesture.widget().and_then(|w| w.downcast::<DrawingArea>().ok()) else { return };
-            let on_bell = gesture.current_button() == 1 && hit_at(&current_layout(&area), x, y) == Some(Hit::Bell);
-            *bell_token.borrow_mut() = (on_bell && bar.notify_state().is_some()).then(|| click_token(&area));
+            let hit = hit_at(&current_layout(&area), x, y);
+            let on_bell = gesture.current_button() == 1 && hit == Some(Hit::Bell);
+            // the bell's token (S5) and the tray's (C5: for an app's item, or the applet's own launches)
+            let wanted = (on_bell && bar.notify_state().is_some()) || matches!(hit, Some(Hit::Tray(_)));
+            *bell_token.borrow_mut() = wanted.then(|| click_token(&area));
         });
     }
     {
         let (bar, audio, hide_tip) = (Rc::clone(&bar), Rc::clone(&audio), hide_tip.clone());
+        let (vis, tasks, title, task_cell_at, overflow) = (Rc::clone(&vis), tasks.clone(), title.clone(), Rc::clone(&task_cell_at), Rc::clone(&overflow));
         click.connect_released(move |gesture, _n, x, y| {
             let Some(area) = gesture.widget().and_then(|w| w.downcast::<DrawingArea>().ok()) else { return };
             let l = current_layout(&area);
@@ -1100,6 +1530,70 @@ pub fn create_window(
             match (gesture.current_button(), hit) {
                 (1, Some(Hit::Desktop(i))) => bar.switch_desktop(i),
                 (1, Some(Hit::Launcher)) => toggle_launcher(&area, l.launcher),
+                // A10: the pin switches the bar between its visibility and its pinned one (hide.rs, saved in panel-state.conf)
+                (1, Some(Hit::Pin)) => {
+                    if let Some(v) = vis.get() {
+                        v.toggle_pin();
+                        area.queue_draw();
+                    }
+                }
+                // A10: the maximise button acts on this screen's active window
+                (1, Some(Hit::TitleButton)) => {
+                    if let Some(t) = &title {
+                        t.press(1, 1, Some(0));
+                    }
+                }
+                // A10: the task strip (its right click is the task menu, not an applet's)
+                (_, Some(Hit::Tasks)) => {
+                    if let (Some(t), Some(cell)) = (&tasks, task_cell_at(&area, x, y)) {
+                        if t.click(cell, gesture, &area, (x, y), &bar.desktop_ids()) {
+                            if let Some(v) = vis.get() {
+                                v.hold_while_menu_open();
+                            }
+                        }
+                    }
+                }
+                // C3: a tray icon. An applet's left click opens Plasma's own popup (normandy-menu hosts it); an app's item gets
+                // Activate (left) or SecondaryActivate (middle) with the click's point on the output.
+                (b @ (1 | 2), Some(Hit::Tray(i))) => {
+                    let slots = bar.tray_slots(&audio);
+                    let Some(slot) = slots.get(i) else { return };
+                    hide_tip();
+                    match (&slot.kind, b) {
+                        // the keyboard layout applet has no popup (its "full representation" is the switcher): a click switches, as in Plasma
+                        (SlotKind::Builtin(key), 1) if key == "org.kde.plasma.keyboardlayout" => switch_keyboard_layout(),
+                        (SlotKind::Builtin(key), 1) => {
+                            if let Some(v) = vis.get() {
+                                v.hold_while_applet_popup_open();
+                            }
+                            open_applet_popup(&area, key, l.tray[i].cx(), &token);
+                        }
+                        // C7: middle click on a built-in applet
+                        (SlotKind::Builtin(key), 2) => {
+                            if let Some(action) = crate::applet_actions::action_for(key, crate::applet_actions::Input::Middle) {
+                                if action == crate::applet_actions::AppletAction::OpenPopup {
+                                    if let Some(v) = vis.get() {
+                                        v.hold_while_applet_popup_open();
+                                    }
+                                    open_applet_popup(&area, key, l.tray[i].cx(), &token);
+                                } else {
+                                    crate::applet_actions::perform(&bar, action);
+                                }
+                            }
+                        }
+                        (SlotKind::Sni(address), _) => {
+                            if let Some((px, py)) = click_on_output(&area, x, y) {
+                                if bar.tray_click(address, b, px, py, &token, &menu_point(&area, x)) {
+                                    if let Some(v) = vis.get() {
+                                        v.hold_while_item_menu_open();
+                                    }
+                                }
+                            }
+                        }
+                        (SlotKind::Arrow, 1) => overflow.toggle(l.tray[i].cx()),
+                        _ => {}
+                    }
+                }
                 // Only while the notification service runs; without it a left click does nothing, as before.
                 (1, Some(Hit::Bell)) => {
                     let output = layer_surface(&area).map(|s| s.output_name).unwrap_or_default();
@@ -1112,11 +1606,23 @@ pub fn create_window(
                     }
                 }
                 (3, Some(hit)) => {
-                    let tray = builtin_tray_icons(&audio);
-                    let tray_icon = match hit {
-                        Hit::Tray(i) => tray.get(i).map(|(name, _)| name.as_str()),
+                    let tray = bar.tray_slots(&audio);
+                    let slot = match hit {
+                        Hit::Tray(i) => tray.get(i),
                         _ => None,
                     };
+                    // an app's item: its own menu (C4 draws the dbusmenu in our style; until then the item's ContextMenu)
+                    if let Some(SlotKind::Sni(address)) = slot.map(|t| &t.kind) {
+                        if let Some((px, py)) = click_on_output(&area, x, y) {
+                            if bar.tray_click(address, 3, px, py, &token, &menu_point(&area, x)) {
+                                if let Some(v) = vis.get() {
+                                    v.hold_while_item_menu_open();
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    let tray_icon = slot.and_then(TraySlot::name);
                     let Some(applet) = applet_for(hit, tray_icon) else { return };
                     hide_tip();
                     // The Qt menu service draws it (menu/); the same function the test trigger calls.
@@ -1128,18 +1634,93 @@ pub fn create_window(
     }
     area.add_controller(click);
 
+    // C3 / C7: the wheel over an app's tray icon is Scroll(delta, "vertical") on the item; over a built-in applet with a wheel
+    // action (volume, brightness, battery power profile) it runs that action, otherwise the event propagates.
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    {
+        let (bar, audio, hover) = (Rc::clone(&bar), Rc::clone(&audio), Rc::clone(&hover));
+        scroll.connect_scroll(move |ctl, _dx, dy| {
+            let Some(Hit::Tray(i)) = hover.get() else { return glib::Propagation::Proceed };
+            match bar.tray_slots(&audio).get(i).map(|t| &t.kind) {
+                Some(SlotKind::Sni(address)) => {
+                    bar.tray_scroll(address, dy);
+                    glib::Propagation::Stop
+                }
+                Some(SlotKind::Builtin(key)) => {
+                    let notches = -(dy.round() as i32);
+                    let shift = ctl.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+                    let Some(action) = crate::applet_actions::action_for(key, crate::applet_actions::Input::Wheel { notches, shift }) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    crate::applet_actions::perform(&bar, action);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+    area.add_controller(scroll);
+
     window.set_child(Some(&area));
     window.present();
     window.set_visible(bar.visible.get());
+    let size = monitor.map_or((0.0, 0.0), |m| (m.geometry().width() as f64, m.geometry().height() as f64));
+    let _ = vis.set(PanelVisibility::new(&window, &live.def, live.screen, connector.as_deref().unwrap_or_default(), size, 0.0, live.pins, live.on_hidden));
     area
 }
 
-fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_common::audio::Audio, hover: Option<Hit>, transparent: bool) {
+/// What the main bar needs to be a live panel (A10): its definition, its Plasma screen number, the shared pins and who to tell
+/// when it slides out or in.
+pub struct Live {
+    pub def: Rc<PanelDef>,
+    pub screen: usize,
+    pub pins: Rc<RefCell<PinState>>,
+    pub on_hidden: Box<dyn Fn(bool)>,
+}
+
+/// What `draw` takes from the live widgets of the main bar.
+struct Extras<'a> {
+    tasks: Option<&'a Tasks>,
+    /// the task cell under the pointer
+    task_hover: Option<usize>,
+    /// the pin is on
+    pinned: bool,
+    /// the maximise button's widget (its window gives the icon and whether the button is dim)
+    title: Option<&'a TitleBar>,
+}
+
+/// The main bar's outputs where another panel on the same edge carries a Clock widget (the clock panel 424 over 359), so one
+/// clock shows there, not a second one hidden behind it.
+pub(crate) fn clock_covered_outputs(wanted: &[crate::panel::Instance]) -> HashSet<String> {
+    let has_clock = |d: &crate::defs::PanelDef| d.widgets.iter().any(|w| matches!(w, crate::defs::WidgetDef::Clock(_)));
+    wanted
+        .iter()
+        .filter(|main| main.def.id == crate::defs::MAIN)
+        .filter(|main| {
+            wanted.iter().any(|o| {
+                o.def.id != crate::defs::MAIN && o.connector == main.connector && o.def.edge == main.def.edge && has_clock(&o.def)
+            })
+        })
+        .map(|main| main.connector.clone())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    cr: &Context,
+    width: f64,
+    scale: f64,
+    bar: &PanelBar,
+    audio: &normandy_common::audio::Audio,
+    hover: Option<Hit>,
+    transparent: bool,
+    clock_covered: bool,
+    extras: &Extras,
+) {
     let desktops = bar.desktops.borrow().clone();
     let font = bar.font();
     let font = font.as_str();
-    let use_24h = bar.settings.borrow().use_24h;
-    let tray = builtin_tray_icons(audio);
+    let tray = bar.tray_slots(audio);
     let l = layout(width, desktops.ids.len(), desktops.rows, tray.len());
     let px = |logical: f64| (logical * scale).round() as i32;
     let pal = &bar.palette;
@@ -1163,9 +1744,10 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
         Some(Hit::Pin) => Some(l.pin),
         Some(Hit::TitleButton) => Some(l.title_button),
         Some(Hit::Tray(i)) => l.tray.get(i).copied(),
-        Some(Hit::Clock) => Some(l.clock),
+        Some(Hit::Clock) if !clock_covered => Some(l.clock),
+        Some(Hit::Clock) => None,
         Some(Hit::Bell) => Some(l.bell),
-        None => None,
+        Some(Hit::Tasks) | None => None,
     };
     if let Some(r) = hovered_rect {
         draw_highlight(cr, r, Look::Hover, pal);
@@ -1181,20 +1763,39 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
     // These breeze symbolic icons carry wide built-in padding, so their boxes are sized to give Plasma's measured glyph
     // sizes (pin 22, title button 13, bell 22 px), not the applets' nominal icon sizes.
     if let Some(pixbuf) = bar.icons.get("window-pin-symbolic", px(30.0)) {
-        draw_tinted(cr, &pixbuf, l.pin, 30.0, pal.icon_ink, scale);
+        draw_tinted(cr, &pixbuf, l.pin, 30.0, if extras.pinned { pal.accent } else { pal.icon_ink }, scale);
     }
     // Breeze's symbolic icons (this one comes from breeze-dark, which YAMIS-Citadel inherits) are drawn in a dark
     // default colour that Plasma recolours; draw its shape filled with the menu's light text colour instead.
-    if let Some(pixbuf) = bar.icons.get("window-maximize-symbolic", px(26.0)) {
+    // A10: restore while the window is maximised; dim when there is no window (or it cannot be maximised): the deactivated state
+    let active = extras.title.and_then(|t| t.active());
+    let enabled = extras.title.is_none() || crate::titlebar::button_enabled(active.as_ref(), crate::titlebar::TitleButton::Maximize);
+    if let Some(pixbuf) = bar.icons.get(crate::titlebar::button_icon(crate::titlebar::TitleButton::Maximize, active.as_ref()), px(26.0)) {
+        cr.push_group();
         draw_tinted(cr, &pixbuf, l.title_button, 26.0, pal.icon_ink, scale);
+        let _ = cr.pop_group_to_source();
+        let _ = cr.paint_with_alpha(if enabled { 1.0 } else { 0.35 });
+    }
+    // A10: the task strip, centred between the title button and the tray
+    if let Some(tasks) = extras.tasks {
+        let slot = tasks_slot(l.tasks, tasks.natural_len());
+        tasks.lay_out(slot.len);
+        tasks.draw(cr, &slot, bar, extras.task_hover, scale);
     }
     icon(bell_icon(bar.notify_state()), l.bell, 36.0);
-    for ((name, _), r) in tray.iter().zip(&l.tray) {
-        icon(name, *r, TRAY_ICON);
+    for (slot, r) in tray.iter().zip(&l.tray) {
+        match &slot.icon {
+            SlotIcon::Name(name) => icon(name, *r, TRAY_ICON),
+            SlotIcon::Item(item) => {
+                if let Some(pixbuf) = tray_widget::item_pixbuf(&bar.icons, item, px(TRAY_ICON), pal.icon_ink) {
+                    blit(cr, &pixbuf, Rect { x: r.cx() - TRAY_ICON / 2.0, y: r.cy() - TRAY_ICON / 2.0, w: TRAY_ICON, h: TRAY_ICON }, 1.0, scale);
+                }
+            }
+        }
     }
     // The battery's percentage in a small outlined pill over the lower half of the icon, like Plasma's.
-    for ((_, label), r) in tray.iter().zip(&l.tray) {
-        if let Some(label) = label {
+    for (slot, r) in tray.iter().zip(&l.tray) {
+        if let Some(label) = &slot.label {
             draw_pill(cr, label, r, font, pal);
         }
     }
@@ -1245,17 +1846,15 @@ fn draw(cr: &Context, width: f64, scale: f64, bar: &PanelBar, audio: &normandy_c
         draw_text(cr, &(i + 1).to_string(), r.cx(), r.y + (r.h - 11.0) / 2.0, 11.0, Align::Center, font, color, 1.0);
     }
 
+    if clock_covered {
+        return;
+    }
     // The clock's frame, Plasma's shape (top corners cut, open at the screen edge) in the login menu's blue.
     draw_clock_frame(cr, l.clock, pal);
 
-    // Clock: white time over the blue-grey date, like the login screen's clock.
-    if let Ok(now) = glib::DateTime::now_local() {
-        // 12 or 24 hours from System Settings > Region & Language (kde_settings::locale_uses_24h).
-        let time_format = if use_24h { "%H:%M" } else { "%l:%M %p" };
-        let time = now.format(time_format).map(|s| s.trim().to_string()).unwrap_or_default();
-        let date = now.format("%d/%m/%y").map(|s| s.to_string()).unwrap_or_default();
-        draw_clock_text(cr, l.clock, &time, &date, font, pal);
-    }
+    // Clock: white time over the blue-grey date (Plasma's d/M/yy), like the login screen's clock; 12 or 24 hours from KDE.
+    let (time, date) = crate::widgets::clock_texts(bar, &crate::clockcfg::ClockCfg::new("d/M/yy", crate::clockcfg::DatePos::Below));
+    draw_clock_text(cr, l.clock, &time, &date, font, pal);
 }
 
 #[cfg(test)]
@@ -1282,7 +1881,37 @@ mod tests {
         assert_eq!(hit_at(&l, 90.0, 30.0), Some(Hit::Desktop(3)), "below 1 is 4");
         assert_eq!(hit_at(&l, 70.0, 20.0), None, "the activity pager's column is left free");
         assert_eq!(hit_at(&l, 1250.0, 20.0), Some(Hit::Bell));
-        assert_eq!(hit_at(&l, 640.0, 20.0), None, "the empty middle");
+        assert_eq!(hit_at(&l, 640.0, 20.0), Some(Hit::Tasks), "the middle is the task strip's room (A10)");
+        // the strip's room lies between the title button and the tray's separator, with 8 px of air each side
+        assert_eq!(l.tasks.x, l.title_button.x + l.title_button.w + 8.0);
+        assert_eq!(l.tasks.x + l.tasks.w, l.separators[2] - 8.0);
+        assert!(l.tasks.w > 400.0, "wide on a 1280 px panel");
+    }
+
+    #[test]
+    fn the_task_strip_is_centred_in_its_room_and_never_longer_than_it() {
+        let room = Rect { x: 100.0, y: 0.0, w: 600.0, h: 40.0 };
+        let s = tasks_slot(room, 200.0);
+        assert_eq!((s.start, s.len), (300.0, 200.0), "centred");
+        let s = tasks_slot(room, 900.0);
+        assert_eq!((s.start, s.len), (100.0, 600.0), "cut to the room");
+        assert_eq!(tasks_slot(room, 0.0).len, 0.0);
+    }
+
+    #[test]
+    fn the_main_bar_leaves_its_clock_to_a_clock_panel_on_its_edge() {
+        use crate::defs::{presets, Enabled, Screens};
+        let mut defs = presets();
+        for d in &mut defs {
+            d.enabled = Enabled::On;
+            d.screens = Screens::All;
+        }
+        let order = ["eDP-1".to_string(), "DP-2".to_string()];
+        let covered = clock_covered_outputs(&crate::panel::plan(&defs, &order));
+        assert_eq!(covered, HashSet::from(["eDP-1".to_string(), "DP-2".to_string()]), "bottom-clock is on the main bar's edge");
+        // only the top bar (also a clock, but on the other edge): both main bars keep their clocks
+        defs.iter_mut().filter(|d| d.id == "bottom-clock").for_each(|d| d.enabled = Enabled::Off);
+        assert!(clock_covered_outputs(&crate::panel::plan(&defs, &order)).is_empty());
     }
 
     #[test]
@@ -1475,6 +2104,14 @@ mod tests {
             draw_highlight(cr, Rect { x: 110.0, y: 8.0, w: 28.0, h: 28.0 }, Look::Hover, pal);
             draw_highlight(cr, Rect { x: 150.0, y: 8.0, w: 28.0, h: 28.0 }, Look::Selected, pal);
             draw_highlight(cr, Rect { x: 200.0, y: 2.0, w: 104.0, h: 40.0 }, Look::Hover, pal);
+        });
+        // task buttons (40 x 36): left pair the game's half-height cut (the old task strip), right pair Plasma's taskbar cut
+        save_preview("task-cut", 200.0, 44.0, glass, |cr| {
+            let b = |x: f64| Rect { x, y: 4.0, w: 40.0, h: 36.0 };
+            draw_highlight(cr, b(8.0), Look::Selected, pal);
+            draw_highlight(cr, b(52.0), Look::Hover, pal);
+            crate::paint::draw_highlight_cut(cr, b(108.0), Look::Selected, pal, crate::paint::PLASMA_TASK_CUT);
+            crate::paint::draw_highlight_cut(cr, b(152.0), Look::Hover, pal, crate::paint::PLASMA_TASK_CUT);
         });
         // the battery tooltip (no icon: the icon theme needs a display)
         let info = BatteryInfo { present: true, percent: 82.0, state: UPOWER_DISCHARGING, time_to_empty: 3 * 3600 + 12 * 60, profile: Some("balanced".into()), ..Default::default() };

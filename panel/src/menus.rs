@@ -456,7 +456,7 @@ async fn get_all(conn: &gio::DBusConnection, name: &str, path: &str, iface: &str
     Some(glib::VariantDict::new(Some(&reply.child_value(0))))
 }
 
-async fn read_network(conn: &gio::DBusConnection) -> NetworkState {
+pub(crate) async fn read_network(conn: &gio::DBusConnection) -> NetworkState {
     let mut s = NetworkState::default();
     let Some(props) = get_all(conn, NM, NM_PATH, NM).await else { return s };
     let flag = |key: &str| props.lookup_value(key, None).and_then(|v| v.get::<bool>()).unwrap_or(false);
@@ -515,7 +515,7 @@ pub fn rfkill_blocked(rfkill_raw: &str) -> bool {
     rfkill_raw.lines().any(|l| l.split_whitespace().skip(1).any(|w| w == "blocked"))
 }
 
-async fn read_bluetooth(conn: &gio::DBusConnection) -> BluetoothState {
+pub(crate) async fn read_bluetooth(conn: &gio::DBusConnection) -> BluetoothState {
     let adapters = bluez_adapters(conn).await;
     let blocked = run_capture(&["rfkill", "-n", "-r", "-o", "TYPE,SOFT,HARD", "list", "bluetooth"]).await.is_some_and(|t| rfkill_blocked(&t));
     BluetoothState { blocked, adapters: adapters.len(), powered: adapters.iter().any(|(_, p)| *p) }
