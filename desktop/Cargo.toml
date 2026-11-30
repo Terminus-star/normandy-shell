@@ -1,0 +1,24 @@
+[package]
+name = "normandy-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The desktop-icon layer is a library (src/lib.rs, the DesktopModule) with a thin program on top (src/main.rs), like the
+# launcher and the panel. Plan: docs/plan-desktop-layer.md.
+[lib]
+name = "normandy_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "normandy-desktop"
+path = "src/main.rs"
+
+# Same version specs as launcher/Cargo.toml. gtk4-layer-shell: the surfaces (src/surface.rs); gdk-pixbuf and
+# normandy-common: the placeholder icons and the transparent-window CSS.
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_8"] }
+glib = "0.22"
+gdk-pixbuf = "0.22"
+gtk4-layer-shell = "0.8"
+normandy-common = { path = "../common" }
