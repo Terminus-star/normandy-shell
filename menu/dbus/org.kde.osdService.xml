@@ -1,0 +1,66 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  The OSD host of normandy-menu (menu/), run with --osd-host: stands in for plasmashell's on-screen display.
+  Bus name: org.kde.plasmashell (the name every caller uses; the host refuses to start while plasmashell owns it).
+  Object: /org/kde/osdService. Interface: org.kde.osdService (the name and slots are plasmashell's, so volume keys, powerdevil, KWin and
+  the Plasma applets work unchanged; Plasma ships no XML for it, this file is written from the slots of its class).
+  Licence: Apache-2.0.
+
+  Each method shows the OSD for 1.8 s (the timer restarts on every call) and returns at once. Nothing is shown when plasmashellrc
+  [OSD] Enabled is false. The picture is Plasma's own installed QML module org.kde.plasma.workspace.osd, loaded by URI; the placement
+  (centred, two thirds down, on the active output) is KWin's, for the window role "onscreen display".
+-->
+<node>
+  <interface name="org.kde.osdService">
+    <method name="brightnessChanged"><arg type="i" name="percent" direction="in"/></method>
+    <method name="screenBrightnessChanged">
+      <arg type="i" name="percent" direction="in"/>
+      <arg type="s" name="displayId" direction="in"/>
+      <arg type="s" name="displayLabel" direction="in"/>
+      <arg type="i" name="priority" direction="in"/>
+      <arg type="(iiii)" name="screenRect" direction="in"/>
+    </method>
+    <method name="keyboardBrightnessChanged"><arg type="i" name="percent" direction="in"/></method>
+    <!-- 0 or less shows "Audio Muted"; above 100 the bar warns (to 125) and then shows danger. -->
+    <method name="volumeChanged"><arg type="i" name="percent" direction="in"/></method>
+    <method name="volumeChanged">
+      <arg type="i" name="percent" direction="in"/>
+      <arg type="i" name="maximumPercent" direction="in"/>
+    </method>
+    <method name="microphoneVolumeChanged"><arg type="i" name="percent" direction="in"/></method>
+    <method name="mediaPlayerVolumeChanged">
+      <arg type="i" name="percent" direction="in"/>
+      <arg type="s" name="playerName" direction="in"/>
+      <arg type="s" name="playerIconName" direction="in"/>
+    </method>
+    <!-- Honours plasmashellrc [OSD] kbdLayoutChangedEnabled. -->
+    <method name="kbdLayoutChanged"><arg type="s" name="layoutName" direction="in"/></method>
+    <method name="virtualDesktopChanged"><arg type="s" name="desktopName" direction="in"/></method>
+    <method name="touchpadEnabledChanged"><arg type="b" name="enabled" direction="in"/></method>
+    <method name="wifiEnabledChanged"><arg type="b" name="enabled" direction="in"/></method>
+    <method name="bluetoothEnabledChanged"><arg type="b" name="enabled" direction="in"/></method>
+    <method name="wwanEnabledChanged"><arg type="b" name="enabled" direction="in"/></method>
+    <method name="virtualKeyboardEnabledChanged"><arg type="b" name="enabled" direction="in"/></method>
+    <method name="powerManagementInhibitedChanged"><arg type="b" name="inhibited" direction="in"/></method>
+    <!-- "power-saver", "balanced" or "performance". -->
+    <method name="powerProfileChanged"><arg type="s" name="profile" direction="in"/></method>
+    <method name="showText">
+      <arg type="s" name="icon" direction="in"/>
+      <arg type="s" name="text" direction="in"/>
+    </method>
+    <method name="hide"/>
+
+    <!-- What the OSD showed (Plasma Mobile and others listen). -->
+    <signal name="osdProgress">
+      <arg type="s" name="icon"/>
+      <arg type="i" name="percent"/>
+      <arg type="i" name="maximumPercent"/>
+      <arg type="s" name="additionalText"/>
+    </signal>
+    <signal name="osdText">
+      <arg type="s" name="icon"/>
+      <arg type="s" name="text"/>
+    </signal>
+  </interface>
+</node>

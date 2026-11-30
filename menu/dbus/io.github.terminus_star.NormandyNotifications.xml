@@ -1,0 +1,180 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  The notification engine of normandy-menu (menu/), E1 of docs/plan-notify-engine.md: Plasma's own notification
+  library (libnotificationmanager) behind a frontend-neutral interface. Any frontend can use it, not just ours; it mirrors
+  the Backend trait of notify/src/frontend.rs one to one.
+  Bus name: io.github.terminus_star.NormandyNotifications (session bus). Object: /io/github/terminus_star/NormandyNotifications.
+  Only present when normandy-menu runs with --notify-engine (or NORMANDY_MENU_NOTIFY_ENGINE=1); org.freedesktop.Notifications
+  is owned by the same process only with --notify-takeover as well (never while plasmashell is on the bus).
+  Licence: Apache-2.0.
+
+  IDs: a notification keeps the u32 the sender got from Notify(). A job gets 0x80000000 | its job id, so the two never
+  collide. Errors are D-Bus errors named io.github.terminus_star.NormandyNotifications.Error.<X> with X one of
+  NotFound, Expired, NotAllowed, InvalidAction, Unsupported.
+
+  Item dictionary (a{sv}); keys, with their D-Bus types:
+    id u, summary s, body s, app_name s, app_icon s, icon s, has_image b (pixels: GetImage), desktop_entry s,
+    category s, urgency y (0 low, 1 normal, 2 critical), timeout i (ms as sent: 0 never, -1 default),
+    card_timeout_ms i (how long a popup card should run its timer; -1 = none: critical, timeout 0, a running job),
+    resident b, transient b, user_action_feedback b, actions a(ss) (key, label; without default/settings/reply),
+    has_default_action b, default_action_label s, has_reply b, reply_label s, reply_placeholder s, reply_submit_text s,
+    reply_submit_icon s, urls as, wall_ms t (created, Unix ms), updated_wall_ms t (0 = never), is_job b.
+  Notifications (not jobs) also carry the sound hints as sent: sound_name s, sound_file s, suppress_sound b.
+  GetHistory adds: expired b, dismissed b, read b, resolved_entry s, configurable b, configure_label s, job_running b.
+  Jobs (is_job true) add: job_state u (0 stopped, 1 running, 2 suspended), job_error u, job_error_text s, job_percent u,
+    job_suspendable b, job_killable b, job_dest_url s, job_effective_dest_url s, job_speed t, job_processed_bytes t,
+    job_total_bytes t, job_processed_files t, job_total_files t, job_elapsed_ms t, job_label1 s, job_value1 s,
+    job_label2 s, job_value2 s. A job's buttons are InvokeAction keys: suspend, resume, cancel, open.
+-->
+<node>
+  <interface name="io.github.terminus_star.NormandyNotifications">
+    <!-- Live (popup) notifications and jobs, newest first: DND, blacklists and low-priority rules already applied. -->
+    <method name="GetLive">
+      <arg type="aa{sv}" name="items" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QList&lt;QVariantMap&gt;"/>
+    </method>
+    <!-- The history: expired and dismissed entries included (a user-dismissed one stays, with dismissed = true). -->
+    <method name="GetHistory">
+      <arg type="aa{sv}" name="items" direction="out"/>
+      <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QList&lt;QVariantMap&gt;"/>
+    </method>
+    <!-- The image of an item (has_image), 8 bits per channel, R G B A, row after row. NotFound when it has none. -->
+    <method name="GetImage">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="i" name="width" direction="out"/>
+      <arg type="i" name="height" direction="out"/>
+      <arg type="ay" name="rgba" direction="out"/>
+    </method>
+
+    <!-- The user closed it (X). A notification stays in the history as dismissed; a running job is hidden. -->
+    <method name="Dismiss">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <!-- key: an action key, "default", "settings", or a job key (suspend, resume, cancel, open). -->
+    <method name="InvokeAction">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="s" name="key" direction="in"/>
+      <arg type="s" name="activation_token" direction="in"/>
+    </method>
+    <method name="Reply">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="s" name="text" direction="in"/>
+    </method>
+    <!-- A URL of the item was opened by the frontend. Marks it read; from a popup it also dismisses it. -->
+    <method name="UrlOpened">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="b" name="from_history" direction="in"/>
+    </method>
+
+    <!-- A popup card is up (its timer is the frontend's from now on) / its timer ran out / it is gone again. -->
+    <method name="CardShown">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="CardTimeout">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="CardGone">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <method name="MarkRead">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="MarkAllRead"/>
+    <method name="Clear">
+      <arg type="au" name="ids" direction="in"/>
+    </method>
+    <method name="ClearAll"/>
+
+    <!-- A history panel is open on `output`, `width` logical px wide (width 0 = closed). -->
+    <method name="HistoryShown">
+      <arg type="s" name="output" direction="in"/>
+      <arg type="i" name="width" direction="in"/>
+    </method>
+    <!-- Asks every frontend to toggle its history panel (HistoryToggleRequested). -->
+    <method name="ToggleHistory">
+      <arg type="s" name="activation_token" direction="in"/>
+    </method>
+    <!-- Reported by whoever watches the windows: the outputs that show a fullscreen window now (empty = none). -->
+    <method name="SetFullscreenOutputs">
+      <arg type="as" name="outputs" direction="in"/>
+    </method>
+    <!-- Reported by whoever watches the windows: the FOCUSED window is fullscreen (do-not-disturb's "fullscreen" reason,
+         behind [DoNotDisturb] WhenFullscreen). Separate from SetFullscreenOutputs, as in Plasma. -->
+    <method name="SetFullscreenFocused">
+      <arg type="b" name="fullscreen" direction="in"/>
+    </method>
+    <!-- Reported by whoever sees the monitors: the screens are mirrored (do-not-disturb's "mirrored" reason, behind
+         [DoNotDisturb] WhenScreensMirrored). libnotificationmanager tracks this itself nowhere. -->
+    <method name="SetScreensMirrored">
+      <arg type="b" name="mirrored" direction="in"/>
+    </method>
+
+    <!-- Do not disturb. reason: manual, app, fullscreen, mirrored, or "" when off. until: Unix seconds, 0 = none.
+         apps / app_reasons: the applications that inhibit, and the reason each gave. -->
+    <method name="GetDnd">
+      <arg type="b" name="on" direction="out"/>
+      <arg type="s" name="reason" direction="out"/>
+      <arg type="x" name="until" direction="out"/>
+      <arg type="as" name="apps" direction="out"/>
+      <arg type="as" name="app_reasons" direction="out"/>
+    </method>
+    <!-- on: until = Unix seconds, or 0 for a year ahead; an end in the past is refused (NotAllowed).
+         off: ends the manual period and every application's inhibition. -->
+    <method name="SetDnd">
+      <arg type="b" name="on" direction="in"/>
+      <arg type="x" name="until_unix" direction="in"/>
+    </method>
+
+    <method name="JobCancel">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="JobSuspend">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="JobResume">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- Unix ms the history was last read (0 = never). -->
+    <property name="LastReadMs" type="t" access="read"/>
+    <!-- Whether this engine owns org.freedesktop.Notifications, i.e. whether outcomes (close, action) reach apps. -->
+    <property name="OutcomesAllowed" type="b" access="read"/>
+    <!-- (output, width) of the open history panel; ("", 0) when none. -->
+    <property name="HistoryPanel" type="(si)" access="read"/>
+    <property name="FullscreenOutputs" type="as" access="read"/>
+    <!-- (running jobs, their average percentage). -->
+    <property name="JobProgress" type="(uu)" access="read"/>
+
+    <signal name="NotificationAdded">
+      <arg type="u" name="id"/>
+    </signal>
+    <signal name="NotificationUpdated">
+      <arg type="u" name="id"/>
+    </signal>
+    <!-- reason: 1 expired, 2 dismissed, 3 revoked by the sender, 4 cleared. -->
+    <signal name="NotificationRemoved">
+      <arg type="u" name="id"/>
+      <arg type="u" name="reason"/>
+    </signal>
+    <signal name="DndChanged"/>
+    <signal name="HistoryToggleRequested">
+      <arg type="s" name="activation_token"/>
+    </signal>
+    <signal name="HistoryPanelChanged">
+      <arg type="s" name="output"/>
+      <arg type="i" name="width"/>
+    </signal>
+    <signal name="JobProgressChanged">
+      <arg type="u" name="count"/>
+      <arg type="u" name="percent"/>
+    </signal>
+    <signal name="LastReadChanged">
+      <arg type="t" name="ms"/>
+    </signal>
+    <signal name="FullscreenChanged">
+      <arg type="as" name="outputs"/>
+    </signal>
+  </interface>
+</node>

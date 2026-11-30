@@ -31,6 +31,20 @@
 
 #include "modifier_names.h"
 #include "tasks.h"
+#ifdef NORMANDY_NOTIFY_ENGINE
+#include "notify_engine.h"
+#endif
+#ifdef NORMANDY_DBUSMENU
+#include "dbusmenu_host.h"
+#endif
+#ifdef NORMANDY_OSD_HOST
+#include "osd_host.h"
+#endif
+#ifdef NORMANDY_APPLET_POPUPS
+#include "applet_popup.h"
+#include "clipboard_host.h"
+#include <QQuickWindow>
+#endif
 
 #include <cstdio>
 
@@ -356,8 +370,17 @@ private:
 
 int main(int argc, char **argv)
 {
+#ifdef NORMANDY_APPLET_POPUPS
+    // Plasma's applets draw with Qt Quick: share one GL context between their windows and give them an alpha buffer (rounded
+    // popup corners). Both only affect Qt Quick windows and must be set before QApplication exists.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+    QQuickWindow::setDefaultAlphaBuffer(true);
+#endif
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
+    // A KIO job (Klipper's mimetype check of clipboard data) holds a QEventLoopLocker; when the last one is released Qt quits the
+    // application by itself. This is a resident service: it ends only when told to.
+    QCoreApplication::setQuitLockEnabled(false);
     app.setApplicationName(QStringLiteral("normandy-menu"));
 
     QDBusConnection bus = QDBusConnection::sessionBus();
@@ -391,6 +414,50 @@ int main(int argc, char **argv)
     } else {
         std::fprintf(stderr, "[tasks] io.github.terminus_star.NormandyTasks is already taken: task service disabled\n");
     }
+#ifdef NORMANDY_APPLET_POPUPS
+    // Plasma applet popups (tray): creates nothing until the first ShowAppletPopup (menu/dbus/io.github.terminus_star.NormandyApplets.xml).
+    AppletPopupHost applets;
+    bus.registerObject(QStringLiteral("/io/github/terminus_star/NormandyApplets"), &applets,
+                       QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals);
+    std::fprintf(stderr, "[applets] ready on io.github.terminus_star.NormandyMenu /io/github/terminus_star/NormandyApplets\n");
+    // The clipboard (keys step, menu/src/clipboard_host.h): off unless --clipboard (or NORMANDY_MENU_CLIPBOARD=1); it refuses to start
+    // while org.kde.klipper is owned, i.e. while plasmashell runs. It makes this process the clipboard manager (Klipper, Meta+V).
+    if (app.arguments().contains(QStringLiteral("--clipboard")) || qgetenv("NORMANDY_MENU_CLIPBOARD") == "1")
+        startClipboardHost(&applets);
+#endif
+#ifdef NORMANDY_DBUSMENU
+    // dbusmenu popups for tray items (menu/dbus/io.github.terminus_star.NormandyDBusMenu.xml); nothing is built until the first ShowDBusMenu.
+    DBusMenuHost dbusMenus;
+    bus.registerObject(QStringLiteral("/io/github/terminus_star/NormandyDBusMenu"), &dbusMenus,
+                       QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals);
+    std::fprintf(stderr, "[dbusmenu] ready on io.github.terminus_star.NormandyMenu /io/github/terminus_star/NormandyDBusMenu\n");
+#endif
+#ifdef NORMANDY_OSD_HOST
+    // The OSD host (tray step 5, menu/dbus/org.kde.osdService.xml): off unless --osd-host (or NORMANDY_MENU_OSD_HOST=1), and it refuses
+    // to start while plasmashell is on the bus. It owns org.kde.plasmashell once started.
+    if (app.arguments().contains(QStringLiteral("--osd-host")) || qgetenv("NORMANDY_MENU_OSD_HOST") == "1") {
+        auto *osd = new OsdHost(&app);
+        osd->start();
+    }
+#endif
+#ifdef NORMANDY_NOTIFY_SPIKE
+    bool startNotifySpike(QObject *parent); // src/notify_spike.cpp, spike builds only
+    startNotifySpike(&app);
+#endif
+    // The notification engine (E1, docs/plan-notify-engine.md): off unless asked for. --notify-takeover (or
+    // NORMANDY_MENU_NOTIFY_TAKEOVER=1) is the separate, explicit permission to run where plasmashell is on the bus.
+    const QStringList args = app.arguments();
+    const bool wantEngine = args.contains(QStringLiteral("--notify-engine")) || qgetenv("NORMANDY_MENU_NOTIFY_ENGINE") == "1";
+    const bool wantTakeover = args.contains(QStringLiteral("--notify-takeover")) || qgetenv("NORMANDY_MENU_NOTIFY_TAKEOVER") == "1";
+#ifdef NORMANDY_NOTIFY_ENGINE
+    if (wantEngine) {
+        auto *engine = new NotifyEngine(&app);
+        engine->start(wantTakeover); // refuses (and says why on stderr) where plasmashell runs; the rest keeps working
+    }
+#else
+    if (wantEngine || wantTakeover)
+        std::fprintf(stderr, "[notify] this build has no notification engine (configure with -DNORMANDY_NOTIFY_ENGINE=ON)\n");
+#endif
     return app.exec();
 }
 

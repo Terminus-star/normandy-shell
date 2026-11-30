@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.terminus_star.NormandyFiles
+Exec=@NORMANDY_FILES_BIN@

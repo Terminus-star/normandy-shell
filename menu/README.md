@@ -187,3 +187,24 @@ first `Popup`, the first task-service call (a panel opening its task view), or t
     busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig
 
 Undo: `rm "$HOME/.local/share/dbus-1/services/io.github.terminus_star.NormandyMenu.service" "$HOME/.local/share/dbus-1/services/io.github.terminus_star.NormandyTasks.service"`.
+
+## normandy-files (the files service, plan D8-D11)
+
+A second executable of this project (`normandy-files`), owning `io.github.terminus_star.NormandyFiles` at `/io/github/terminus_star/NormandyFiles`
+(interface of the same name). It lists folders with KDE's `KCoreDirLister` (so `desktop:/` rules, icons and overlays are
+Plasma's), makes thumbnails with `KIO::PreviewJob`, and runs the file jobs. The Rust client is `common/src/files/`.
+`normandy-files --selftest DIR` lists a folder headless and prints one JSON line (no bus, no compositor).
+
+| Member | Signature | Meaning |
+|---|---|---|
+| `Version` | `() -> s` | protocol version (`"1"`) |
+| `OpenFolder` | `(s view_id, s url, a{sv} options)` | list `url` (`desktop:/` or `file://`); options: `show_hidden` b, `previews` b, `preview_plugins` as, `thumb_px` i, `sort_mode` i (-1 manual, 0 name, 1 size, 2 modified, 6 type), `sort_desc` b, `dirs_first` b. Re-opening replaces the view |
+| `SetOptions` / `CloseFolder` / `Refresh` | `(s view_id, a{sv})` / `(s)` / `(s)` | |
+| `GetItems` | `(s) -> aa{sv}` | rows: `name url local_url display icon generic_icon mime link_target thumb` (s), `overlays` (as), `is_dir is_link is_hidden is_desktop_file can_rename can_trash can_delete` (b), `mtime` x, `size` t, `order` i |
+| signal `ItemsChanged` | `(s view_id)` | coalesced to 50 ms, no data: call `GetItems` |
+| signal `Renamed` | `(s view_id, as old_new)` | flat `old1, new1, ...` (the plan's `a(ss)` is flattened); sent before the `ItemsChanged` that shows the result |
+| signal `FolderError` | `(s view_id, s message)` | |
+
+`thumb` is a PNG path under `$XDG_RUNTIME_DIR/normandy-files/thumbs/<view>/`, written once per (url, mtime, size) and deleted
+when the view closes. Not done: the overlay/menu code is NOT shared with normandy-menu (the plan's `overlay.{h,cpp}` split would
+rewrite `main.cpp`, which other agents also edit); `kiconutils.cpp` (overlay corner rules, R11) is not installed as source.

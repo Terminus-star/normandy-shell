@@ -1,0 +1,58 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  The tray popup host of normandy-menu (menu/): shows the popup of one of Plasma's own applets, and (step C4) an app's
+  dbusmenu in the shell's menu style, at a point a panel gives.
+  Bus name: io.github.terminus_star.NormandyMenu (session bus; the same name as the menu, no new name is owned).
+  Object: /io/github/terminus_star/NormandyApplets. Interface: io.github.terminus_star.NormandyApplets.
+  Licence: Apache-2.0.
+
+  Any panel can use it, not only normandy-panel. The popup is a layer-shell surface (layer Top, exclusive zone -1) anchored to
+  the output edge nearest the panel, with margins from the point; the compositor does not move it.
+
+  The point (x, y) is in logical pixels, relative to the output `output`, and is the spot the popup touches on its edge that
+  faces the panel:
+    anchor "bottom": the popup's bottom edge is at y, centred on x       (panel on the bottom edge: y = the panel's top edge)
+    anchor "top":    the popup's top edge is at y, centred on x
+    anchor "right":  the popup's right edge is at x, centred on y        (panel on the right edge: x = the panel's left edge)
+    anchor "left":   the popup's left edge is at x, centred on y
+  The popup stays 8 px inside the output and is shrunk if it is bigger than the output. Its size is what the applet asks for.
+
+  Closing: Esc, the popup losing keyboard focus, a second ShowAppletPopup for the same applet (toggle), or CloseAppletPopup.
+  A request for the same applet within 250 ms after it closed by losing focus is ignored: the click that took the focus away
+  is the very click on the panel icon, and must not reopen the popup.
+
+  Costs: nothing is created until the first request. The first request loads the Plasma engine (about 40 MB) and the applet
+  (0.25 to 0.55 s to the first frame, measured); every applet opened stays loaded (all eight: about 166 MB in total).
+  The applets keep their own settings in ~/.config/normandy-menu-appletsrc, not in Plasma's.
+
+  Hosted applets (short name or full plugin id "org.kde.plasma.<name>"): volume, networkmanagement, battery, bluetooth,
+  brightness, keyboardlayout, mediacontroller, devicenotifier. clipboard and notifications are refused on purpose: those
+  applets ARE the clipboard manager and the notification server.
+-->
+<node>
+  <interface name="io.github.terminus_star.NormandyApplets">
+    <!-- Open the popup of `applet` (or close it, if it is the open one). Returns at once. -->
+    <method name="ShowAppletPopup">
+      <arg type="s" name="applet" direction="in"/>
+      <arg type="s" name="output" direction="in"/>           <!-- output name, e.g. "eDP-1"; "" = the primary one -->
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+      <arg type="s" name="anchor" direction="in"/>            <!-- the panel's edge: "bottom" | "top" | "left" | "right" -->
+      <arg type="s" name="activation_token" direction="in"/>  <!-- xdg-activation token of the click, "" if none -->
+    </method>
+
+    <!-- Close the open popup, if there is one. -->
+    <method name="CloseAppletPopup"/>
+
+    <!-- The popup of `applet` was shown. Broadcast to every client. -->
+    <signal name="AppletPopupOpened">
+      <arg type="s" name="applet"/>
+    </signal>
+
+    <!-- The popup of `applet` went away (any reason). Broadcast to every client. -->
+    <signal name="AppletPopupClosed">
+      <arg type="s" name="applet"/>
+    </signal>
+  </interface>
+</node>
