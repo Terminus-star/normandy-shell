@@ -699,17 +699,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "normandy-desktop"
-version = "0.1.0"
-dependencies = [
- "gdk-pixbuf",
- "glib",
- "gtk4",
- "gtk4-layer-shell",
- "normandy-common",
-]
-
-[[package]]
 name = "normandy-host"
 version = "0.1.0"
 dependencies = [
@@ -751,20 +740,6 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-plasma",
  "wayland-protocols-wlr",
-]
-
-[[package]]
-name = "normandy-notify"
-version = "0.1.0"
-dependencies = [
- "gdk-pixbuf",
- "gio",
- "glib",
- "gtk4",
- "gtk4-layer-shell",
- "libc",
- "normandy-common",
- "pangocairo",
 ]
 
 [[package]]

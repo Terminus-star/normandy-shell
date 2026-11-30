@@ -44,12 +44,16 @@ fn main() {
                     let kind = if t.is_group { "group" } else if t.is_window { "window" } else if t.is_startup { "startup" } else { "launcher" };
                     let title: String = t.title.chars().take(20).collect();
                     println!(
-                        "{i:2} {indent}{kind:<8} app_id={:<22} name={:<16} title={title:?} screen={} active={} min={} attn={} jump={} icon={}{}",
+                        "{i:2} {indent}{kind:<8} app_id={:<22} name={:<16} generic={:?} title={title:?} screen={} active={} min={} max={} full={} above={} attn={} jump={} icon={}{}",
                         t.app_id,
                         t.app_name,
+                        t.generic_name,
                         t.screen,
                         t.is_active as u8,
                         t.is_minimized as u8,
+                        t.is_maximized as u8,
+                        t.is_fullscreen as u8,
+                        t.is_keep_above as u8,
                         t.demands_attention as u8,
                         t.has_jump_actions as u8,
                         t.icon_name,

@@ -18,16 +18,41 @@ use gtk::glib;
 pub struct KdeSettings {
     pub font_family: String,
     pub font_pt: f64,
+    /// [General] smallestReadableFont's point size: Kirigami's `Theme.smallFont` (8 pt by default).
+    pub small_pt: f64,
+    /// ~/.config/kcmfonts [General] forceFontDPI: 0 = not forced (Qt then uses 96 dpi for font sizes).
+    pub font_dpi: f64,
     pub icon_theme: String,
     /// 1 = normal speed, 0 = animations off; longer when > 1.
     pub animation_factor: f64,
     pub use_24h: bool,
+    /// [KDE] WheelScrollLines (System Settings > Mouse/Touchpad "scrolling speed"): Qt's styleHints().wheelScrollLines,
+    /// 3 by default. Kirigami scrolls 20 px per line for each wheel notch.
+    pub wheel_scroll_lines: f64,
+    /// [KDE] SmoothScroll: Kirigami animates wheel scrolling unless this is false (true by default).
+    pub smooth_scroll: bool,
+    /// [KDE] SingleClick: one click opens a file (System Settings > Workspace Behavior > General). False by default.
+    pub single_click: bool,
+    /// [KDE] DoubleClickInterval in ms (Qt's default 400): how close two clicks must be to count as a double click.
+    pub double_click_ms: u32,
 }
 
 impl Default for KdeSettings {
-    /// KDE's own defaults (Noto Sans 10, Breeze icons, normal speed); the time format follows the C library's default.
+    /// KDE's own defaults (Noto Sans 10, small font 8 pt, Breeze icons, normal speed); the time format follows the C library's default.
     fn default() -> Self {
-        Self { font_family: "Noto Sans".into(), font_pt: 10.0, icon_theme: "breeze".into(), animation_factor: 1.0, use_24h: true }
+        Self {
+            font_family: "Noto Sans".into(),
+            font_pt: 10.0,
+            small_pt: 8.0,
+            font_dpi: 0.0,
+            icon_theme: "breeze".into(),
+            animation_factor: 1.0,
+            use_24h: true,
+            wheel_scroll_lines: 3.0,
+            smooth_scroll: true,
+            single_click: false,
+            double_click_ms: 400,
+        }
     }
 }
 
@@ -50,6 +75,34 @@ pub fn parse_kconfig(text: &str) -> HashMap<String, HashMap<String, String>> {
         }
     }
     groups
+}
+
+/// Undoes KConfig's value escapes: `\\s` space, `\\t` tab, `\\n` newline, `\\r` return, `\\\\` backslash, and `\\;` / `\\,`
+/// (list separators written escaped). An unknown escape keeps its backslash; a lone trailing backslash stays.
+pub fn unescape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(';') => out.push(';'),
+            Some(',') => out.push(','),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// "Slider,10,-1,5,100,..." (Qt's QFont::toString) -> ("Slider", 10.0).
@@ -91,12 +144,33 @@ pub fn load() -> KdeSettings {
             s.font_family = family;
             s.font_pt = pt;
         }
+        if let Some((_family, pt)) = g.get("General").and_then(|k| k.get("smallestReadableFont")).and_then(|v| parse_font(v)) {
+            s.small_pt = pt;
+        }
         if let Some(theme) = g.get("Icons").and_then(|k| k.get("Theme")).filter(|t| !t.is_empty()) {
             s.icon_theme = theme.clone();
         }
         if let Some(f) = g.get("KDE").and_then(|k| k.get("AnimationDurationFactor")).and_then(|v| v.parse::<f64>().ok()) {
             s.animation_factor = f.max(0.0);
         }
+        if let Some(n) = g.get("KDE").and_then(|k| k.get("WheelScrollLines")).and_then(|v| v.parse::<f64>().ok()).filter(|n| *n > 0.0) {
+            s.wheel_scroll_lines = n;
+        }
+        if let Some(smooth) = g.get("KDE").and_then(|k| k.get("SmoothScroll")) {
+            s.smooth_scroll = smooth != "false";
+        }
+        if let Some(single) = g.get("KDE").and_then(|k| k.get("SingleClick")) {
+            s.single_click = single == "true";
+        }
+        if let Some(ms) = g.get("KDE").and_then(|k| k.get("DoubleClickInterval")).and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0) {
+            s.double_click_ms = ms;
+        }
+    }
+    if let Some(dpi) = std::fs::read_to_string(config_path("kcmfonts"))
+        .ok()
+        .and_then(|t| parse_kconfig(&t).get("General").and_then(|k| k.get("forceFontDPI")).and_then(|v| v.parse::<f64>().ok()))
+    {
+        s.font_dpi = dpi.max(0.0);
     }
     let locale = std::fs::read_to_string(config_path("plasma-localerc"))
         .ok()
@@ -113,7 +187,7 @@ pub fn load() -> KdeSettings {
 /// Watches the files `load` reads and calls `on_change` after any of them changes. Keep the returned monitors alive.
 pub fn watch(on_change: impl Fn() + 'static) -> Vec<gio::FileMonitor> {
     let on_change = std::rc::Rc::new(on_change);
-    ["kdeglobals", "plasma-localerc"]
+    ["kdeglobals", "plasma-localerc", "kcmfonts"]
         .into_iter()
         .filter_map(|name| {
             // KConfig saves by writing a new file and renaming it over the old one, so watch moves as well.
@@ -155,6 +229,16 @@ mod tests {
     }
 
     #[test]
+    fn the_small_font_and_forced_dpi_are_read_like_the_main_font() {
+        let g = parse_kconfig("[General]\nsmallestReadableFont=JetBrains Mono Medium,8,-1,5,500,0,0,0,0,0,0,0,0,0,0,1,Regular,0,0\n");
+        assert_eq!(parse_font(&g["General"]["smallestReadableFont"]), Some(("JetBrains Mono Medium".into(), 8.0)));
+        let k = parse_kconfig("[General]\nforceFontDPI=120\n");
+        assert_eq!(k["General"]["forceFontDPI"].parse::<f64>().ok(), Some(120.0));
+        assert_eq!(KdeSettings::default().small_pt, 8.0);
+        assert_eq!(KdeSettings::default().font_dpi, 0.0);
+    }
+
+    #[test]
     fn the_time_locale_decides_12_or_24_hours() {
         // only the locales installed on this machine can be checked; skip the ones that are missing
         if let Some(us) = locale_uses_24h("en_US.UTF-8") {
@@ -163,5 +247,23 @@ mod tests {
         if let Some(c) = locale_uses_24h("C") {
             assert!(c, "the C locale writes 13:24:00");
         }
+    }
+
+    #[test]
+    fn single_click_and_double_click_interval_have_kde_defaults() {
+        let d = KdeSettings::default();
+        assert!(!d.single_click);
+        assert_eq!(d.double_click_ms, 400);
+    }
+
+    #[test]
+    fn kconfig_escapes_are_undone() {
+        // a space, a tab, a newline, a backslash and two list separators
+        assert_eq!(unescape_value(r"a\sb\tc\nd\\e\;f\,g"), "a b\tc\nd\\e;f,g");
+        assert_eq!(unescape_value(r"x\sy"), "x y");
+        // an unknown escape keeps its backslash; a lone trailing backslash stays
+        assert_eq!(unescape_value(r"\q"), r"\q");
+        assert_eq!(unescape_value("trailing\\"), "trailing\\");
+        assert_eq!(unescape_value("plain"), "plain");
     }
 }

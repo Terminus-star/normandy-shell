@@ -18,18 +18,30 @@ fn key(t: &Task) -> Option<&str> {
 }
 
 pub fn group_by_app(rows: Vec<Task>) -> Vec<Task> {
-    let members = |k: &str| rows.iter().filter(|t| key(t) == Some(k)).count();
+    group_by_app_except(rows, &[], &[])
+}
+
+/// As [`group_by_app`], but windows whose `app_id` is in `app_ids` or whose `launcher_url` is in `launcher_urls`
+/// always stay single rows (Plasma's `groupingAppIdBlacklist` / `groupingLauncherUrlBlacklist`; the owner's docks
+/// list `steam_app_431960` so that game's windows are never folded together).
+pub fn group_by_app_except(rows: Vec<Task>, app_ids: &[String], launcher_urls: &[String]) -> Vec<Task> {
+    fn key_except<'a>(t: &'a Task, app_ids: &[String], urls: &[String]) -> Option<&'a str> {
+        let listed = app_ids.iter().any(|a| *a == t.app_id) || (!t.launcher_url.is_empty() && urls.iter().any(|u| *u == t.launcher_url));
+        if listed { None } else { key(t) }
+    }
+    let key = |t: &Task| key_except(t, app_ids, launcher_urls).map(str::to_string);
+    let members = |k: &str| rows.iter().filter(|t| key(t).as_deref() == Some(k)).count();
     let mut out: Vec<Task> = Vec::with_capacity(rows.len() + 1);
-    let mut done: Vec<&str> = Vec::new(); // keys whose group has been written
+    let mut done: Vec<String> = Vec::new(); // keys whose group has been written
     for t in &rows {
         match key(t) {
-            Some(k) if members(k) >= 2 => {
+            Some(k) if members(&k) >= 2 => {
                 if done.contains(&k) {
                     continue; // already written as a child of its group
                 }
-                done.push(k);
+                done.push(k.clone());
                 let at = out.len();
-                let children: Vec<&Task> = rows.iter().filter(|c| key(c) == Some(k)).collect();
+                let children: Vec<&Task> = rows.iter().filter(|c| key(c).as_deref() == Some(k.as_str())).collect();
                 out.push(Task {
                     id: format!("g:{k}"),
                     parent: None,
@@ -92,6 +104,18 @@ mod tests {
         let out = group_by_app(vec![launcher.clone(), launcher, anon1, anon2]);
         assert!(out.iter().all(|t| !t.is_group));
         assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn blacklisted_apps_stay_single() {
+        let game = |id: &str| Task { id: id.into(), app_id: "steam_app_431960".into(), is_window: true, ..Task::default() };
+        let rows = vec![game("g1"), game("g2"), win("k1", "konsole"), win("k2", "konsole")];
+        let out = group_by_app_except(rows.clone(), &["steam_app_431960".into()], &[]);
+        let ids: Vec<_> = out.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["g1", "g2", "g:applications:konsole.desktop", "k1", "k2"], "the game is never grouped, konsole still is");
+        let out = group_by_app_except(rows, &[], &["applications:konsole.desktop".into()]);
+        let ids: Vec<_> = out.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["g:steam_app_431960", "g1", "g2", "k1", "k2"], "launcher-url blacklist");
     }
 
     #[test]

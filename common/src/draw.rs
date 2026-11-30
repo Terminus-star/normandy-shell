@@ -9,10 +9,11 @@ use gtk::gdk;
 use gtk::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
 
-/// The HUD's assets (the Slider font lives here): the repository's top-level assets/ folder.
-pub const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../assets");
+/// The HUD's assets (the Slider font lives here): the repository's top-level assets/ folder, or its packaged copy.
+pub fn asset_dir() -> std::path::PathBuf {
+    crate::source_path("assets", concat!(env!("CARGO_MANIFEST_DIR"), "/../assets"))
+}
 
 #[derive(Clone, Copy)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -21,18 +22,29 @@ pub fn draw_scaled_pixbuf(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64,
     draw_scaled_pixbuf_alpha(cr, pixbuf, x, y, w, h, 1.0);
 }
 
+/// A cached scaled surface and a weak reference to the pixbuf it was made from.
+type ScaledEntry = (gtk::glib::WeakRef<Pixbuf>, gtk::cairo::ImageSurface);
+
 thread_local! {
     /// Pixbuf (by identity) + target pixel size -> that pixbuf already scaled to that size
     /// and converted to a Cairo surface. See draw_scaled_pixbuf_alpha for why.
-    static SCALED_SURFACES: RefCell<HashMap<(usize, i32, i32), gtk::cairo::ImageSurface>> =
-        RefCell::new(HashMap::new());
+    ///
+    /// The key is the pixbuf's address, which is only an identity while that pixbuf lives: once it is freed, a new pixbuf
+    /// can be allocated at the same address. Each entry therefore keeps a weak reference to its pixbuf (it does not keep
+    /// the pixbuf alive; GLib clears it when the pixbuf is freed) and is used only while that reference still leads to the
+    /// very pixbuf asked about. Before this, the launcher's icon reload (new pixbufs, old ones freed) got other icons'
+    /// surfaces back: the pinned apps' icons came out randomly swapped (owner, 2026-11-21).
+    static SCALED_SURFACES: RefCell<HashMap<(usize, i32, i32), ScaledEntry>> = RefCell::new(HashMap::new());
 }
 
 /// The pixbuf scaled to exactly `pw` x `ph` device pixels, as a Cairo surface, built once
 /// per (pixbuf, size) and reused on every later frame.
 pub fn scaled_surface(pixbuf: &Pixbuf, pw: i32, ph: i32) -> Option<gtk::cairo::ImageSurface> {
     let key = (pixbuf.as_ptr() as usize, pw, ph);
-    if let Some(hit) = SCALED_SURFACES.with(|c| c.borrow().get(&key).cloned()) {
+    let hit = SCALED_SURFACES.with(|c| {
+        c.borrow().get(&key).and_then(|(owner, surface)| (owner.upgrade().as_ref() == Some(pixbuf)).then(|| surface.clone()))
+    });
+    if let Some(hit) = hit {
         return Some(hit);
     }
     let scaled = pixbuf.scale_simple(pw, ph, gdk_pixbuf::InterpType::Bilinear)?;
@@ -42,8 +54,31 @@ pub fn scaled_surface(pixbuf: &Pixbuf, pw: i32, ph: i32) -> Option<gtk::cairo::I
         cr.set_source_pixbuf(&scaled, 0.0, 0.0);
         let _ = cr.paint();
     }
-    SCALED_SURFACES.with(|c| c.borrow_mut().insert(key, surface.clone()));
+    SCALED_SURFACES.with(|c| {
+        let mut cache = c.borrow_mut();
+        // the surfaces of pixbufs that are gone can never be asked for again: drop them (a miss is rare, the map small)
+        cache.retain(|_, (owner, _)| owner.upgrade().is_some());
+        cache.insert(key, (pixbuf.downgrade(), surface.clone()));
+    });
     Some(surface)
+}
+
+/// How many scaled surfaces the cache holds (for the tests).
+#[cfg(test)]
+fn scaled_surfaces_cached() -> usize {
+    SCALED_SURFACES.with(|c| c.borrow().len())
+}
+
+/// Drops the cached surfaces of pixbufs that are gone, now (the same pruning `scaled_surface` does on a miss), and
+/// returns how many went. A program that has just freed its pixbufs (the launcher's `idle = trim`) calls it, so their
+/// surfaces do not stay until the next miss. The live pixbufs' entries, and the weak-reference check, are unchanged.
+pub fn drop_unused_scaled_surfaces() -> usize {
+    SCALED_SURFACES.with(|c| {
+        let mut cache = c.borrow_mut();
+        let before = cache.len();
+        cache.retain(|_, (owner, _)| owner.upgrade().is_some());
+        before - cache.len()
+    })
 }
 
 /// Draws `pixbuf` into the logical rect (x, y, w, h). The previous version scaled the
@@ -120,8 +155,9 @@ pub fn slider_covers(c: char) -> bool {
 /// instead needs no list of what is missing. Same idea as tab-indicator's font_for_char (not changed here).
 /// Emoji are still boxes: DejaVu has few of them and the toy API cannot draw colour fonts.
 ///
-/// Not fixed: Arabic is right-to-left and contextually shaped, which needs Pango/HarfBuzz;
-/// it gets the right glyph shapes but in logical (left-to-right) order, unjoined.
+/// Arabic and other right-to-left text is right-to-left and contextually shaped, which the toy API cannot do:
+/// `draw_text` and `measure_text_width` send any string with such a character to Pango (`text::needs_shaping`),
+/// which joins the letters and orders them right to left. This font list still picks the glyph shapes for the rest.
 pub fn fallback_font_for(c: char) -> Option<&'static str> {
     match c as u32 {
         0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
@@ -165,6 +201,9 @@ pub fn font_runs<'a>(text: &'a str, base: &'a str) -> Vec<(&'a str, &'a str)> {
 }
 
 pub fn measure_text_width(cr: &Context, text: &str, base: &str, size: f64) -> f64 {
+    if crate::text::needs_shaping(text) {
+        return crate::text::shaped_width(cr, text, base, size);
+    }
     font_runs(text, base)
         .into_iter()
         .map(|(run, font)| {
@@ -188,6 +227,18 @@ pub fn draw_text(
     alpha: f64,
 ) {
     let runs = font_runs(text, font);
+    if crate::text::needs_shaping(text) {
+        // Right-to-left text: joined letters in visual order need Pango. The baseline is the one the toy path
+        // would use (see draw_mixed_text), so a shaped title sits level with the Latin label beside it.
+        let (ref_run, ref_font) = reference_run(&runs, font);
+        let _ = cr.save();
+        cr.select_font_face(ref_font, FontSlant::Normal, FontWeight::Normal);
+        cr.set_font_size(size);
+        let bearing = cr.text_extents(ref_run).map(|e| e.y_bearing()).unwrap_or(0.0);
+        let _ = cr.restore();
+        crate::text::draw_shaped_line(cr, text, font, size, x, y_top - bearing, align, color, alpha);
+        return;
+    }
     if runs.len() > 1 {
         draw_mixed_text(cr, &runs, x, y_top, size, align, font, color, alpha);
         return;
@@ -309,7 +360,7 @@ extern "C" {
 }
 
 pub fn load_bundled_font() {
-    let path = Path::new(ASSET_DIR).join("Slider.TTF");
+    let path = asset_dir().join("Slider.TTF");
     let (Some(path_str), true) = (path.to_str(), path.exists()) else {
         eprintln!("warning: bundled font not found at {}", path.display());
         return;
@@ -351,3 +402,251 @@ pub fn install_css() {
     }
 }
 
+
+// --- text wrapping and icon blits, moved out of launcher/src/view.rs (plan docs/plan-desktop-layer.md D4) -----------------
+
+/// Splits `text` into at most `max_lines` lines no wider than `max_w` (measured by `width_of`). Words stay whole unless
+/// one alone is too wide; what does not fit is cut off with an ellipsis.
+pub fn wrap_lines(text: &str, max_lines: usize, width_of: &dyn Fn(&str) -> f64, max_w: f64) -> Vec<String> {
+    // `s` shortened (never lengthened) until it, plus an ellipsis if anything was cut, fits.
+    let fit = |s: &str| -> String {
+        if width_of(s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let candidate = format!("{out}{ch}");
+            if width_of(&format!("{candidate}…")) > max_w {
+                break;
+            }
+            out = candidate;
+        }
+        format!("{out}…")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current = word.to_string();
+        } else if width_of(&format!("{current} {word}")) <= max_w {
+            current = format!("{current} {word}");
+        } else {
+            lines.push(std::mem::replace(&mut current, word.to_string()));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    let overflow = lines.len() > max_lines;
+    lines.truncate(max_lines);
+    let last = lines.len().saturating_sub(1);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| if overflow && i == last { fit(&format!("{line}…")) } else { fit(&line) })
+        .collect()
+}
+
+
+/// Draws `pixbuf` into the rectangle `x, y, w, h` at full output resolution: resampled to `w` x `h` times `scale` device
+/// pixels (cached) and marked with that scale, because GTK4 hands a draw function a scale-1 context and replays it at the
+/// output's scale (the same trick as `blit` in panel/src/bar.rs).
+pub fn blit(cr: &Context, pixbuf: &Pixbuf, x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    let (pw, ph) = ((w * scale).round().max(1.0) as i32, (h * scale).round().max(1.0) as i32);
+    let Some(surface) = scaled_surface(pixbuf, pw, ph) else { return };
+    surface.set_device_scale(scale, scale);
+    let _ = cr.save();
+    let _ = cr.set_source_surface(&surface, x, y);
+    let _ = cr.paint();
+    let _ = cr.restore();
+}
+
+/// Where a file name may break between lines besides at spaces (byte offsets `i`: the line may end before `text[i..]`):
+/// after `.`, `_`, `-` and `/`, and before a capital that follows a lower-case letter (a camel-case hump). Written from
+/// the behaviour Plasma's icon labels show (KStringHandler::preProcessWrap puts break hints at those places), not ported.
+pub fn break_points(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        if let Some(p) = prev {
+            let after_mark = matches!(p, '.' | '_' | '-' | '/') && !c.is_whitespace();
+            let hump = p.is_lowercase() && c.is_uppercase();
+            if after_mark || hump {
+                out.push(i);
+            }
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// Like `wrap_lines`, for file names: a word that is too wide for a line is broken at its `break_points` first (long
+/// names such as `IMG_2024-05-01_holiday.jpg` wrap the way Plasma's labels do), and only a piece still too wide is cut
+/// with an ellipsis. `max_lines` lines at most; what does not fit ends in an ellipsis.
+pub fn wrap_name(text: &str, max_lines: usize, width_of: &dyn Fn(&str) -> f64, max_w: f64) -> Vec<String> {
+    let fit = |s: &str| -> String {
+        if width_of(s) <= max_w {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            let candidate = format!("{out}{ch}");
+            if width_of(&format!("{candidate}…")) > max_w {
+                break;
+            }
+            out = candidate;
+        }
+        format!("{out}…")
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let with_space = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+        if width_of(&with_space) <= max_w {
+            current = with_space;
+            continue;
+        }
+        if !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if width_of(word) <= max_w {
+            current = word.to_string();
+            continue;
+        }
+        // too wide even alone: fill lines piece by piece
+        let mut cuts = break_points(word);
+        cuts.insert(0, 0);
+        cuts.push(word.len());
+        for pair in cuts.windows(2) {
+            let piece = &word[pair[0]..pair[1]];
+            let joined = format!("{current}{piece}");
+            if current.is_empty() || width_of(&joined) <= max_w {
+                current = joined;
+            } else {
+                lines.push(std::mem::replace(&mut current, piece.to_string()));
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    let overflow = lines.len() > max_lines;
+    lines.truncate(max_lines);
+    let last = lines.len().saturating_sub(1);
+    lines.into_iter().enumerate().map(|(i, line)| if overflow && i == last { fit(&format!("{line}…")) } else { fit(&line) }).collect()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `size` x `size` pixbuf filled with one opaque colour (0xRRGGBBAA).
+    fn solid(size: i32, rgba: u32) -> Pixbuf {
+        let p = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, true, 8, size, size).unwrap();
+        p.fill(rgba);
+        p
+    }
+
+    /// The (r, g, b) of `surface`'s top-left pixel, read through a fresh 1 x 1 surface (the cached one is shared).
+    fn first_pixel(surface: &gtk::cairo::ImageSurface) -> (u8, u8, u8) {
+        let mut probe = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).unwrap();
+        {
+            let cr = Context::new(&probe).unwrap();
+            cr.set_source_surface(surface, 0.0, 0.0).unwrap();
+            cr.paint().unwrap();
+        }
+        probe.flush();
+        let data = probe.data().unwrap();
+        // ARGB32 is native-endian: B, G, R, A on little-endian machines
+        (data[2], data[1], data[0])
+    }
+
+    #[test]
+    fn a_new_pixbuf_at_a_freed_pixbufs_address_gets_its_own_surface() {
+        // freeing a pixbuf and making one of the same size usually reuses the address (the launcher's icon reload);
+        // whatever the allocator does, every surface must show its own pixbuf
+        for round in 0..200 {
+            let red = solid(8, 0xff0000ff);
+            assert_eq!(first_pixel(&scaled_surface(&red, 4, 4).unwrap()), (255, 0, 0), "round {round}: red");
+            drop(red);
+            let blue = solid(8, 0x0000ffff);
+            assert_eq!(first_pixel(&scaled_surface(&blue, 4, 4).unwrap()), (0, 0, 255), "round {round}: blue");
+        }
+    }
+
+    #[test]
+    fn surfaces_of_freed_pixbufs_are_dropped() {
+        let kept = solid(8, 0x00ff00ff);
+        scaled_surface(&kept, 4, 4).unwrap();
+        for _ in 0..50 {
+            let gone = solid(8, 0xff00ffff);
+            scaled_surface(&gone, 5, 5).unwrap();
+        }
+        // one more miss prunes: only the live pixbufs' surfaces stay (this thread's cache; tests run on their own threads)
+        let last = solid(8, 0x123456ff);
+        scaled_surface(&last, 6, 6).unwrap();
+        assert_eq!(scaled_surfaces_cached(), 2, "kept + last");
+        // and the kept one is still served from the cache, unchanged
+        assert_eq!(first_pixel(&scaled_surface(&kept, 4, 4).unwrap()), (0, 255, 0));
+    }
+
+    #[test]
+    fn dropping_unused_surfaces_keeps_the_live_ones() {
+        let kept = solid(8, 0x00ff00ff);
+        scaled_surface(&kept, 4, 4).unwrap();
+        for _ in 0..10 {
+            let gone = solid(8, 0xff00ffff);
+            scaled_surface(&gone, 5, 5).unwrap();
+        }
+        // the last freed pixbuf's surface is still cached (nothing pruned since it went): now it goes, without a miss
+        assert!(drop_unused_scaled_surfaces() >= 1);
+        assert_eq!(scaled_surfaces_cached(), 1, "only the live pixbuf's surface");
+        assert_eq!(drop_unused_scaled_surfaces(), 0, "nothing more to drop");
+        assert_eq!(first_pixel(&scaled_surface(&kept, 4, 4).unwrap()), (0, 255, 0), "served from the cache, unchanged");
+        // and a new pixbuf, perhaps at a freed one's address, still gets its own surface afterwards
+        let blue = solid(8, 0x0000ffff);
+        assert_eq!(first_pixel(&scaled_surface(&blue, 5, 5).unwrap()), (0, 0, 255));
+    }
+
+    #[test]
+    fn break_points_table() {
+        let cases: [(&str, &[usize]); 6] = [
+            ("holiday.jpg", &[8]),
+            ("IMG_2024-05-01.jpg", &[4, 9, 12, 15]),
+            ("camelCaseName", &[5, 9]),
+            ("a/b", &[2]),
+            ("trailing-", &[]),
+            ("plain", &[]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(break_points(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn wrap_name_breaks_long_names_at_hints() {
+        let w = |s: &str| s.chars().count() as f64;
+        // fits whole
+        assert_eq!(wrap_name("notes.txt", 2, &w, 12.0), ["notes.txt"]);
+        // words wrap at spaces as wrap_lines does
+        assert_eq!(wrap_name("my holiday photos", 2, &w, 10.0), ["my holiday", "photos"]);
+        // one long word breaks after `_` / `-`, not in the middle of a piece
+        assert_eq!(wrap_name("IMG_2024-05-01_holiday.jpg", 3, &w, 12.0), ["IMG_2024-05-", "01_holiday.", "jpg"]);
+        // too many lines: the last ends in an ellipsis
+        let lines = wrap_name("IMG_2024-05-01_holiday.jpg", 2, &w, 12.0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'), "{lines:?}");
+        // a piece wider than the line is cut with an ellipsis
+        assert_eq!(wrap_name("abcdefghijklmnop", 1, &w, 8.0), ["abcdefg…"]);
+    }
+
+    #[test]
+    fn wrap_lines_is_unchanged() {
+        let w = |s: &str| s.chars().count() as f64;
+        assert_eq!(wrap_lines("one two three", 2, &w, 7.0), ["one two", "three"]);
+        let lines = wrap_lines("one two three four", 2, &w, 7.0);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].ends_with('…'), "{lines:?}");
+    }
+}

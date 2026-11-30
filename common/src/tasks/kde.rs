@@ -203,6 +203,20 @@ impl TaskSource for KdeSource {
         self.inner.open(view);
     }
 
+    fn update_view(&self, view: &str, options: &ViewOptions) {
+        // The stored options are updated first, so a helper restart (NameOwnerChanged) re-opens with the new ones.
+        let changes = {
+            let mut views = self.inner.views.borrow_mut();
+            let Some(state) = views.get_mut(view) else { return };
+            let changes = options.changes_since(&state.options);
+            state.options = options.clone();
+            changes
+        };
+        if let Some(changes) = changes {
+            self.fire_and_forget("UpdateView", glib::Variant::tuple_from_iter([view.to_variant(), changes]));
+        }
+    }
+
     fn on_launchers_changed(&self, view: &str, callback: Rc<dyn Fn(&[String])>) {
         if let Some(v) = self.inner.views.borrow_mut().get_mut(view) {
             v.on_launchers = Some(callback);
@@ -226,6 +240,8 @@ impl TaskSource for KdeSource {
             TaskAction::Close => self.fire_and_forget("Close", (view, task_id).to_variant()),
             TaskAction::ToggleMinimized => self.fire_and_forget("ToggleMinimized", (view, task_id).to_variant()),
             TaskAction::ToggleMaximized => self.fire_and_forget("ToggleMaximized", (view, task_id).to_variant()),
+            TaskAction::ToggleKeepAbove => self.fire_and_forget("ToggleKeepAbove", (view, task_id).to_variant()),
+            TaskAction::Move => self.fire_and_forget("RequestMove", (view, task_id).to_variant()),
             TaskAction::MoveToDesktop(desktop) => self.fire_and_forget("MoveToVirtualDesktop", (view, task_id, desktop).to_variant()),
             TaskAction::Pin(pin) => self.fire_and_forget("RequestPin", (view, task_id, pin).to_variant()),
         }

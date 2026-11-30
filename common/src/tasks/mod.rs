@@ -10,11 +10,15 @@
 //!
 //! Pieces that every backend needs are shared and unit-tested here: the [`Task`] row, [`appmatch`] (window app_id ->
 //! .desktop file), [`group`] (grouping rows by application) and [`registry`] (reading the advertised Wayland globals).
+//! For the task manager WIDGET: [`view`] (one view per widget instance over one shared source) and [`cells`] (the pure
+//! cell list and click/wheel decisions, Plasma's icon task manager behaviour; no drawing).
 
 pub mod appmatch;
+pub mod cells;
 pub mod group;
 pub mod kde;
 pub mod registry;
+pub mod view;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -32,6 +36,8 @@ pub struct Task {
     pub parent: Option<usize>,
     pub app_id: String,
     pub app_name: String,
+    /// The .desktop file's `GenericName` ("Web Browser"); the Title Bar widget shows it. Empty when there is none.
+    pub generic_name: String,
     pub title: String,
     /// Icon theme name; empty when the icon has none (then see `icon_path`).
     pub icon_name: String,
@@ -48,6 +54,9 @@ pub struct Task {
     pub child_count: u32,
     pub is_active: bool,
     pub is_minimized: bool,
+    pub is_maximized: bool,
+    pub is_fullscreen: bool,
+    pub is_keep_above: bool,
     pub demands_attention: bool,
     pub is_on_all_desktops: bool,
     pub desktops: Vec<String>,
@@ -92,6 +101,7 @@ impl Task {
             parent,
             app_id: get_string(m, "app_id"),
             app_name: get_string(m, "app_name"),
+            generic_name: get_string(m, "generic_name"),
             title: get_string(m, "title"),
             icon_name: get_string(m, "icon_name"),
             icon_path: get_string(m, "icon_path"),
@@ -104,6 +114,9 @@ impl Task {
             child_count: m.get("child_count").and_then(|v| v.get::<i32>()).unwrap_or(0).max(0) as u32,
             is_active: get_bool(m, "is_active"),
             is_minimized: get_bool(m, "is_minimized"),
+            is_maximized: get_bool(m, "is_maximized"),
+            is_fullscreen: get_bool(m, "is_fullscreen"),
+            is_keep_above: get_bool(m, "is_keep_above"),
             demands_attention: get_bool(m, "demands_attention"),
             is_on_all_desktops: get_bool(m, "is_on_all_desktops"),
             desktops: get_strings(m, "desktops"),
@@ -144,16 +157,47 @@ pub enum SortMode {
     WindowPosition,
 }
 
+/// libtaskmanager's `RegionFilterMode`: which windows a view keeps relative to [`ViewOptions::region`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionFilter {
+    Disabled,
+    /// The window lies inside the region.
+    Inside,
+    /// The window overlaps the region (a dodging panel's "is something under me?").
+    Intersect,
+    /// The window neither lies inside nor overlaps the region.
+    Outside,
+}
+
+/// A rectangle in logical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// What one panel wants to see. Mirrors the `options` of OpenView; the defaults are Plasma 6.8's icon task manager.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewOptions {
-    /// Output connector of the panel; used when `filter_by_screen` is set.
+    /// Output connector of the panel; used when `filter_by_screen` is set, and as the origin of `region`.
     pub screen: String,
     pub filter_by_screen: bool,
     pub filter_by_virtual_desktop: bool,
     pub filter_by_activity: bool,
+    /// Hide minimized windows (a dodge view only cares about visible ones).
+    pub filter_minimized: bool,
     pub group_mode: GroupMode,
     pub sort_mode: SortMode,
+    /// App ids that are never grouped (Plasma's `groupingAppIdBlacklist`, e.g. `steam_app_431960`).
+    pub grouping_app_id_blacklist: Vec<String>,
+    /// Launcher URLs that are never grouped (`groupingLauncherUrlBlacklist`).
+    pub grouping_launcher_url_blacklist: Vec<String>,
+    pub filter_by_region: RegionFilter,
+    /// In the coordinates of `screen` (its top-left corner is 0,0); global logical coordinates when `screen` is
+    /// empty. None = no region (region filtering off).
+    pub region: Option<Rect>,
     /// Pinned launcher URLs of this view, in order. Owned by OUR panel config, not by plasmashell.
     pub launchers: Vec<String>,
 }
@@ -165,44 +209,70 @@ impl Default for ViewOptions {
             filter_by_screen: false,
             filter_by_virtual_desktop: true,
             filter_by_activity: true,
+            filter_minimized: false,
             group_mode: GroupMode::Applications,
             sort_mode: SortMode::Manual,
+            grouping_app_id_blacklist: Vec::new(),
+            grouping_launcher_url_blacklist: Vec::new(),
+            filter_by_region: RegionFilter::Disabled,
+            region: None,
             launchers: Vec::new(),
         }
     }
 }
 
 impl ViewOptions {
-    /// The `a{sv}` argument of OpenView.
+    /// Every option as an (OpenView key, value) pair, in a fixed order.
+    fn entries(&self) -> Vec<(&'static str, glib::Variant)> {
+        let group_mode = match self.group_mode {
+            GroupMode::None => "none",
+            GroupMode::Applications => "applications",
+        };
+        let sort_mode = match self.sort_mode {
+            SortMode::Disabled => "disabled",
+            SortMode::Manual => "manual",
+            SortMode::Alpha => "alpha",
+            SortMode::VirtualDesktop => "virtual-desktop",
+            SortMode::Activity => "activity",
+            SortMode::LastActivated => "last-activated",
+            SortMode::WindowPosition => "window-position",
+        };
+        let region_mode = match self.filter_by_region {
+            RegionFilter::Disabled => "disabled",
+            RegionFilter::Inside => "inside",
+            RegionFilter::Intersect => "intersect",
+            RegionFilter::Outside => "outside",
+        };
+        // "ai": an empty array means "no region"
+        let region: Vec<i32> = self.region.map(|r| vec![r.x, r.y, r.width, r.height]).unwrap_or_default();
+        vec![
+            ("screen", self.screen.to_variant()),
+            ("filterByScreen", self.filter_by_screen.to_variant()),
+            ("filterByVirtualDesktop", self.filter_by_virtual_desktop.to_variant()),
+            ("filterByActivity", self.filter_by_activity.to_variant()),
+            ("filterMinimized", self.filter_minimized.to_variant()),
+            ("groupMode", group_mode.to_variant()),
+            ("sortMode", sort_mode.to_variant()),
+            ("groupingAppIdBlacklist", self.grouping_app_id_blacklist.to_variant()),
+            ("groupingLauncherUrlBlacklist", self.grouping_launcher_url_blacklist.to_variant()),
+            ("filterByRegion", region_mode.to_variant()),
+            ("region", region.to_variant()),
+            ("launchers", self.launchers.to_variant()),
+        ]
+    }
+
+    /// The `a{sv}` argument of OpenView (every key).
     pub fn to_variant(&self) -> glib::Variant {
-        let mut m: HashMap<String, glib::Variant> = HashMap::new();
-        m.insert("screen".into(), self.screen.to_variant());
-        m.insert("filterByScreen".into(), self.filter_by_screen.to_variant());
-        m.insert("filterByVirtualDesktop".into(), self.filter_by_virtual_desktop.to_variant());
-        m.insert("filterByActivity".into(), self.filter_by_activity.to_variant());
-        m.insert(
-            "groupMode".into(),
-            match self.group_mode {
-                GroupMode::None => "none",
-                GroupMode::Applications => "applications",
-            }
-            .to_variant(),
-        );
-        m.insert(
-            "sortMode".into(),
-            match self.sort_mode {
-                SortMode::Disabled => "disabled",
-                SortMode::Manual => "manual",
-                SortMode::Alpha => "alpha",
-                SortMode::VirtualDesktop => "virtual-desktop",
-                SortMode::Activity => "activity",
-                SortMode::LastActivated => "last-activated",
-                SortMode::WindowPosition => "window-position",
-            }
-            .to_variant(),
-        );
-        m.insert("launchers".into(), self.launchers.to_variant());
+        let m: HashMap<String, glib::Variant> = self.entries().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         m.to_variant()
+    }
+
+    /// The `a{sv}` argument of UpdateView: only the keys whose value differs from `old`. None when nothing changed.
+    pub fn changes_since(&self, old: &ViewOptions) -> Option<glib::Variant> {
+        let before = old.entries();
+        let m: HashMap<String, glib::Variant> =
+            self.entries().into_iter().zip(before).filter(|((_, new), (_, was))| new != was).map(|((k, v), _)| (k.to_string(), v)).collect();
+        (!m.is_empty()).then(|| m.to_variant())
     }
 }
 
@@ -214,6 +284,9 @@ pub enum TaskAction {
     Close,
     ToggleMinimized,
     ToggleMaximized,
+    ToggleKeepAbove,
+    /// Start KWin's interactive move (the window follows the pointer until a click); not a move to coordinates.
+    Move,
     /// A desktop id from `Task::desktops`; empty = all desktops.
     MoveToDesktop(String),
     Pin(bool),
@@ -225,6 +298,9 @@ pub trait TaskSource {
     /// Opens (or re-opens) a view and calls `on_change` after every change of its task list, coalesced: many model
     /// changes in a short time give one call. Read the new list with [`TaskSource::tasks`].
     fn subscribe(&self, view: &str, options: &ViewOptions, on_change: Rc<dyn Fn()>);
+    /// Changes the options of an open view in place (no new model; cheap enough for a region that follows a
+    /// sliding panel). Only what differs from the current options is sent. Unknown view: ignored.
+    fn update_view(&self, view: &str, options: &ViewOptions);
     /// The pinned launcher list changed on the source's side (a pin request); the panel stores it.
     fn on_launchers_changed(&self, view: &str, callback: Rc<dyn Fn(&[String])>);
     fn close_view(&self, view: &str);
@@ -424,5 +500,72 @@ mod tests {
         assert_eq!(m["groupMode"].get::<String>().unwrap(), "applications");
         assert_eq!(m["sortMode"].get::<String>().unwrap(), "manual");
         assert_eq!(m["launchers"].get::<Vec<String>>().unwrap(), vec!["applications:a.desktop".to_string()]);
+        // the A2 keys, at their Plasma defaults
+        assert!(!m["filterMinimized"].get::<bool>().unwrap());
+        assert_eq!(m["filterByRegion"].get::<String>().unwrap(), "disabled");
+        assert_eq!(m["region"].type_().as_str(), "ai");
+        assert!(m["region"].get::<Vec<i32>>().unwrap().is_empty(), "no region = empty array");
+        assert!(m["groupingAppIdBlacklist"].get::<Vec<String>>().unwrap().is_empty());
+        assert!(m["groupingLauncherUrlBlacklist"].get::<Vec<String>>().unwrap().is_empty());
+        assert_eq!(m.len(), 12, "every option is sent on OpenView");
+    }
+
+    #[test]
+    fn dock_options_carry_blacklists_and_a_region() {
+        let o = ViewOptions {
+            filter_minimized: true,
+            filter_by_region: RegionFilter::Intersect,
+            region: Some(Rect { x: 1884, y: 127, width: 36, height: 339 }),
+            grouping_app_id_blacklist: vec!["steam_app_431960".into()],
+            sort_mode: SortMode::WindowPosition,
+            group_mode: GroupMode::None,
+            ..ViewOptions::default()
+        };
+        let m = o.to_variant().get::<HashMap<String, glib::Variant>>().unwrap();
+        assert!(m["filterMinimized"].get::<bool>().unwrap());
+        assert_eq!(m["filterByRegion"].get::<String>().unwrap(), "intersect");
+        assert_eq!(m["region"].get::<Vec<i32>>().unwrap(), vec![1884, 127, 36, 339]);
+        assert_eq!(m["groupingAppIdBlacklist"].get::<Vec<String>>().unwrap(), vec!["steam_app_431960".to_string()]);
+        assert_eq!(m["sortMode"].get::<String>().unwrap(), "window-position");
+        assert_eq!(m["groupMode"].get::<String>().unwrap(), "none");
+        for (mode, text) in [(RegionFilter::Inside, "inside"), (RegionFilter::Outside, "outside")] {
+            let m = ViewOptions { filter_by_region: mode, ..ViewOptions::default() }.to_variant().get::<HashMap<String, glib::Variant>>().unwrap();
+            assert_eq!(m["filterByRegion"].get::<String>().unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn update_view_sends_only_what_changed() {
+        let old = ViewOptions { screen: "eDP-1".into(), filter_by_region: RegionFilter::Intersect, ..ViewOptions::default() };
+        assert!(old.changes_since(&old).is_none(), "nothing changed: no call");
+        let moved = ViewOptions { region: Some(Rect { x: 0, y: 100, width: 36, height: 300 }), ..old.clone() };
+        let v = moved.changes_since(&old).expect("the region changed");
+        assert_eq!(v.type_().as_str(), "a{sv}");
+        let m = v.get::<HashMap<String, glib::Variant>>().unwrap();
+        assert_eq!(m.keys().collect::<Vec<_>>(), vec!["region"]);
+        let pinned = ViewOptions { launchers: vec!["applications:mpv.desktop".into()], filter_minimized: true, ..moved.clone() };
+        let m = pinned.changes_since(&moved).unwrap().get::<HashMap<String, glib::Variant>>().unwrap();
+        let mut keys: Vec<_> = m.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["filterMinimized", "launchers"]);
+    }
+
+    #[test]
+    fn the_a2_row_keys_parse() {
+        let reply = vec![HashMap::<String, glib::Variant>::from([
+            ("id".to_string(), "w:{1}".to_variant()),
+            ("generic_name".to_string(), "Web Browser".to_variant()),
+            ("is_maximized".to_string(), true.to_variant()),
+            ("is_fullscreen".to_string(), true.to_variant()),
+            ("is_keep_above".to_string(), true.to_variant()),
+        ])]
+        .to_variant();
+        let t = &Task::list_from_variant(&reply).unwrap()[0];
+        assert_eq!(t.generic_name, "Web Browser");
+        assert!(t.is_maximized && t.is_fullscreen && t.is_keep_above);
+        // an older helper without the keys: all false / empty
+        let old = vec![HashMap::<String, glib::Variant>::from([("id".to_string(), "w:{2}".to_variant())])].to_variant();
+        let t = &Task::list_from_variant(&old).unwrap()[0];
+        assert!(t.generic_name.is_empty() && !t.is_maximized && !t.is_fullscreen && !t.is_keep_above);
     }
 }
