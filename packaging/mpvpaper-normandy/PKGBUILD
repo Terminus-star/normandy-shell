@@ -1,0 +1,35 @@
+# Maintainer: Normandy shell owner
+# mpvpaper 1.9 with one patch: its event loop and its render loop block instead of polling every 10 ms.
+# See README.md. Replaces the cachyos `mpvpaper` package (provides/conflicts).
+pkgname=mpvpaper-normandy
+_upstream=mpvpaper
+pkgver=1.9
+pkgrel=1
+pkgdesc='mpvpaper 1.9 (video wallpaper for layer-shell compositors) with blocking loops: no idle wakeups when paused'
+arch=('x86_64')
+url='https://github.com/GhostNaN/mpvpaper'
+license=('GPL3')
+depends=('mpv' 'wayland' 'libglvnd')
+makedepends=('meson' 'ninja' 'wayland-protocols')
+optdepends=('socat: control mpv through its input-ipc-server socket')
+provides=("mpvpaper=${pkgver}")
+conflicts=('mpvpaper')
+source=("${_upstream}-${pkgver}.tar.gz::https://github.com/GhostNaN/mpvpaper/archive/refs/tags/${pkgver}.tar.gz"
+        '0001-Block-instead-of-polling-in-the-event-and-render-loops.patch')
+sha512sums=('5043ef8e25695af330508fbee595d5832b09250dbd6a7f4af08dd75808416e5c4a2fb7d1ddafdc71ed5f1c18734fde8629bd926d756dea4a59cb05ba805ac4a2'
+            '0732602618b1b964e89dd608593516b4bf03f6f0194a4ed647b89ca8c42878fcb12b2bf9c01b4d11e1ef1758945228d5432dd8bd3b4bd8c2daafc4b4d950b7e1')
+
+prepare() {
+  cd "${_upstream}-${pkgver}"
+  patch -p1 -i "$srcdir/0001-Block-instead-of-polling-in-the-event-and-render-loops.patch"
+}
+
+build() {
+  arch-meson "${_upstream}-${pkgver}" build
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+  install -Dm644 "${_upstream}-${pkgver}/mpvpaper.man" "$pkgdir/usr/share/man/man1/mpvpaper.1"
+}

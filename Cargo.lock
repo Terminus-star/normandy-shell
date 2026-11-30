@@ -790,6 +790,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "normandy-wallpaper"
+version = "0.1.0"
+dependencies = [
+ "glib",
+ "gtk4",
+ "libc",
+ "normandy-common",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,22 @@
+[package]
+name = "normandy-wallpaper"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# Wallpaper launcher: one mpvpaper per output from ~/.config/normandy-shell/wallpaper.conf (see README.md).
+# src/lib.rs holds the pure parts (config, appletsrc import, argument building); src/main.rs the processes.
+[lib]
+name = "normandy_wallpaper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "normandy-wallpaper"
+path = "src/main.rs"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11" }
+glib = "0.22"
+normandy-common = { path = "../common" }
+# prctl(PR_SET_PDEATHSIG), kill(2) and signal numbers; the workspace already uses libc.
+libc = "0.2"

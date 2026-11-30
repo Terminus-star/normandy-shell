@@ -1,0 +1,99 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -72,7 +72,7 @@
+ 
+ static mpv_handle *mpv;
+ static mpv_render_context *mpv_glcontext;
+-static int wakeup_fd;
++static int wakeup_fd = -1;
+ static char *video_path;
+ static char *mpv_options = "";
+ 
+@@ -99,6 +99,10 @@
+ } halt_info = {NULL, NULL, 0, NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+ 
+ static pthread_t threads[6] = {0};
++// Stop request for the mpv event thread only. Unlike stop_render_loop, which the main loop clears again, nothing resets
++// it, so the thread cannot miss it and go back to a blocking mpv_wait_event()
++static volatile bool stop_event_thread = false;
++static volatile bool event_thread_done = false;
+ static pthread_mutex_t halt_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ 
+@@ -110,9 +114,21 @@
+ 
+     // Give mpv a chance to finish
+     halt_info.stop_render_loop = 1;
++    stop_event_thread = true;
++    // Both loops block now: wake the mpv event thread and the main poll() so they see the flags
++    if (mpv)
++        mpv_wakeup(mpv);
++    if (wakeup_fd >= 0) {
++        uint64_t inc = 1;
++        if (write(wakeup_fd, &inc, sizeof(inc)) < 0) {}
++    }
+     for (int trys=10; halt_info.stop_render_loop && trys > 0; trys--) {
+         usleep(10000);
+     }
++    // The event thread must be out of mpv before mpv is destroyed below (not when we are that thread)
++    for (int trys=10; !event_thread_done && threads[1] != 0 && pthread_self() != threads[1] && trys > 0; trys--) {
++        usleep(10000);
++    }
+     // If render loop failed to stop it's self
+     if (halt_info.stop_render_loop && VERBOSE && pthread_self() != threads[0])
+         cflp_warning("Failed to quit mpv");
+@@ -416,15 +432,20 @@
+     const int MPV_OBSERVE_PAUSE = 1;
+     mpv_observe_property(mpv, MPV_OBSERVE_PAUSE, "pause", MPV_FORMAT_FLAG);
+ 
+-    while (!halt_info.stop_render_loop) {
++    while (!stop_event_thread) {
++        // Block until mpv has an event (or mpv_wakeup() from exit_cleanup); a slideshow wakes for the next switch
++        double timeout = -1;
+         if (SLIDESHOW_TIME) {
+             if ((time(NULL) - start_time) >= SLIDESHOW_TIME) {
+                 mpv_command_async(mpv, 0, (const char *[]){"playlist-next", NULL});
+                 start_time = time(NULL);
+             }
++            timeout = SLIDESHOW_TIME - (time(NULL) - start_time);
++            if (timeout < 0)
++                timeout = 0;
+         }
+ 
+-        mpv_event *event = mpv_wait_event(mpv, 0);
++        mpv_event *event = mpv_wait_event(mpv, timeout);
+ 
+         if (event->event_id == MPV_EVENT_SHUTDOWN) {
+             exit_mpvpaper(EXIT_SUCCESS);
+@@ -440,12 +461,11 @@
+                 }
+             }
+         }
+-
+-        pthread_usleep(10000);
+     }
+ 
+     mpv_unobserve_property(mpv, MPV_OBSERVE_PAUSE);
+ 
++    event_thread_done = true;
+     pthread_exit(NULL);
+ }
+ 
+@@ -1449,11 +1469,14 @@
+         int wl_display_prepare_read_state = wl_display_prepare_read(state.display);
+ 
+         // Next flush just before poll()
+-        if (wl_display_flush(state.display) == -1 && errno != EAGAIN)
++        int flush_failed = wl_display_flush(state.display);
++        if (flush_failed == -1 && errno != EAGAIN)
+             break;
+ 
+-        // Wait for a mpv callback or wl_display event within 10ms
+-        if (poll(fds, sizeof(fds) / sizeof(fds[0]), 10) == -1 && errno != EINTR)
++        // Sleep until an mpv callback or a wl_display event arrives. Only when events are already queued
++        // (prepare_read != 0) or the socket was full (flush EAGAIN) is a short timeout needed.
++        int poll_timeout = (wl_display_prepare_read_state == 0 && flush_failed != -1) ? -1 : 10;
++        if (poll(fds, sizeof(fds) / sizeof(fds[0]), poll_timeout) == -1 && errno != EINTR)
+             break;
+ 
+         // If wl_display_prepare_read() was successful as 0
