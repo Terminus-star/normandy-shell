@@ -1,0 +1,30 @@
+[package]
+name = "normandy-notify"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# The notification server (docs/plan-notifications.md). S1a: headless; S3: the card windows (cards.rs).
+[lib]
+name = "normandy_notify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "normandy-notify"
+path = "src/main.rs"
+
+[dependencies]
+# All already in the workspace: gio/glib for D-Bus and the main loop (same versions as tab-indicator/),
+# libc for prctl(PR_SET_PDEATHSIG) in the private-bus test, normandy-common for its KConfig parser.
+gio = "0.22"
+glib = "0.22"
+libc = "0.2"
+normandy-common = { path = "../common" }
+# S1b: the card drawing (cairo through gtk4, pictures through gdk-pixbuf), the same versions as common/; plan section 13
+# lists both as already in the workspace.
+gtk = { package = "gtk4", version = "0.11" }
+gdk-pixbuf = "0.22"
+# Shaped text (Arabic, BiDi, real fallback) for the cards and the history panel; the same 0.22 series as gtk4's pango.
+pangocairo = "0.22"
+# S3: the card windows are layer-shell surfaces; the same crate and version as the HUD, panel and launcher.
+gtk4-layer-shell = "0.8"

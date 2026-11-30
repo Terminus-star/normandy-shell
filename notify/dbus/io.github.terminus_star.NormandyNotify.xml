@@ -1,0 +1,343 @@
+<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<!--
+  io.github.terminus_star.NormandyNotify: the control and model interface of normandy-notify (docs/plan-notifications.md).
+
+  Bus name:  io.github.terminus_star.NormandyNotify ([Service] Name in ~/.config/normandy-shell/notify.conf; see notify/README.md)
+  Object:    /io/github/terminus_star/NormandyNotify
+
+  Takeover guard (plan 8.3, S8): with --takeover, normandy-notify FIRST owns io.github.terminus_star.NormandyNotifyService, requested
+  do-not-queue and without allowing replacement, and exits with a clear message if that name is already taken. Only
+  then does it ask for org.freedesktop.Notifications (and KDE's job names), so a second copy can never race the first
+  for the fdo names. The guard name carries no object and no methods; it is only a lock.
+
+  It is the ONLY way other programs talk to normandy-notify: the Normandy panel's bell uses it, and so can any other
+  frontend (a bar, a widget, a script). A frontend can draw every notification itself from GetNotifications /
+  GetHistory and the three change signals, without our cards. When the name is absent, a frontend should behave as if
+  there were no notification service of ours (the panel's bell then looks as it always did).
+
+  The notification dictionaries (type a{sv}) returned by GetNotifications and GetHistory have these keys; a frontend
+  must ignore keys it does not know (more may be added):
+    id              u   our ID (stable while the entry exists; not plasmashell's ID in shadow mode)
+    app_name        s   the resolved app name (KDE's identity order)
+    app_icon        s   the app or notification icon name / path as sent (no image data)
+    desktop_entry   s   the desktop-entry hint as sent
+    resolved_entry  s   that entry when it names an installed application, else ""
+    origin_name     s   x-kde-origin-name ("App · Origin" in KDE's header)
+    notifyrc_name   s   x-kde-appname
+    event_id        s   x-kde-eventId
+    category        s   the category hint
+    summary         s   the summary (title)
+    body            s   the body after KDE's sanitising (only b, i, u, a, img, br, table, tr, td survive)
+    raw_body        s   the body as sent
+    urgency         y   0 low, 1 normal, 2 critical
+    timeout         i   the app's expire_timeout (critical forces 0)
+    card_timeout    i   how long a popup shows it, in ms, by KDE's rule (-1 = [Cards] Timeout or plasmanotifyrc's
+                        PopupTimeout, +5000 with urls); 0 = no timeout (0, or critical)
+    created         x   wall-clock creation time, Unix milliseconds
+    updated         x   wall-clock time of the last replace, Unix milliseconds; 0 = never replaced
+    expired         s   "" (not expired), "soft" (timed out, the app was not told), "hard" (the app got reason 1)
+    dismissed       b   closed by the user and kept in the history (normandy-shell's choice; KDE removes these)
+    read            b   seen (hovered, history opened, or MarkAllRead)
+    added_during_dnd b  arrived while do-not-disturb was on
+    resident        b   the resident hint
+    transient       b   the transient hint
+    actions         as  the live actions as flat key, label pairs (empty once the app can no longer receive them)
+    urls            as  x-kde-urls
+    in_history      b   whether KDE's history rules (plasmanotifyrc) show it
+    configurable    b   KDE's "configurable": a settings action, a notifyrc with events, or a visible desktop entry
+                        (a history shows a configure button for the app)
+
+  Jobs (step S6: file copies and similar, reported by apps to org.kde.JobViewServer; docs/research-kde-notifications.md
+  6). A shown job is one more entry in both lists, under an ID from the same counter (never shared with a
+  notification), announced with the same three signals (NotificationAdded when its 500 ms delay is over, or at once
+  with the "immediate" hint; NotificationUpdated at most every 100 ms while it reports progress; NotificationRemoved
+  with reason 0 when it is cancelled, a transient job succeeds, it is cleared or opened). An entry IS a job when it
+  has the key job_state. Its common keys are filled as for a notification: app_name / app_icon / desktop_entry of the
+  app, summary = KDE's title ("Copying", "Copying (Paused)", "Copying (Finished)", "Copying (Failed)", "Job
+  Finished"), body = KDE's text ("2 of 5 files to ~/Documents", or the error), urgency 1, read always true (jobs never
+  count as unread), timeout 0 while running or after an error and -1 after a success, card_timeout by the same rule
+  ([Jobs] PermanentPopups=false gives a running job the normal timeout: its card then minimises), expired "soft" once
+  a finished job's card timed out, dismissed after the X on a finished job, actions = its buttons as key, label pairs:
+  "suspend" Pause / "resume" Resume (when suspendable), "cancel" Cancel (when killable) while it runs; "open" Open (one
+  file) or Open Containing Folder after a success. A frontend runs a button with InvokeAction(id, key, token) or with
+  JobCancel / JobSuspend / JobResume. The X (Dismiss) on a running job minimises it (no card; still in the history;
+  back when it finishes). Clear on a running job does nothing (it is not closable). Jobs are not saved in the history
+  file. The job_* keys:
+    job_state          s   "running", "suspended", "finished" (success) or "failed"
+    job_error          u   the app's error code (0 = none; 175 = the app left the bus, KIO::ERR_OWNER_DIED)
+    job_error_text     s   the app's error message ("Application closed unexpectedly." when it left)
+    job_title          s   the title as the app sent it
+    job_info_message   s   the app's status line ("Connecting to server ..."), "" when none
+    job_minimised      b   hidden from the popups by the X while it runs
+    job_killable       b   it can be cancelled
+    job_suspendable    b   it can be paused
+    percent            u   0 .. 100
+    processed_bytes    t   and processed_files, processed_dirs, processed_items (t): how much is done
+    total_bytes        t   and total_files, total_dirs, total_items (t): how much there is
+    speed              t   bytes per second (0 = unknown)
+    elapsed_ms         x   the app's elapsed time
+    dest_url           s   the destination URL ("file:///home/me/Documents"), "" when none
+    effective_dest_url s   what "open" opens (finished successfully only): the file of a one-file job, else dest_url
+    description_label1 s   and description_value1, description_label2, description_value2 (s): the app's two
+                           labelled rows ("Source" / "Destination" and their URLs)
+    progress_label     s   KDE's numbers in one line: "40% · 1.2 GiB of 3.0 GiB · 12.0 MiB/s · 2 min remaining"
+-->
+<node>
+  <interface name="io.github.terminus_star.NormandyNotify">
+    <!-- A text dump of the state, for debugging: one header line, then one line per entry with its flags. Never
+         any summary or body text. -->
+    <method name="Dump">
+      <arg type="s" name="state" direction="out"/>
+    </method>
+
+    <!-- The notifications a popup frontend shows now: live (not expired, not dismissed) and let through by KDE's popup
+         rules from the plasmanotifyrc cascade: not from an app or service with ShowPopups=false, and low urgency only
+         with [Notifications] LowPriorityPopups (default true). While do-not-disturb is on (the Dnd property) only
+         critical ones ([Notifications] CriticalInDndMode, default true), apps / services with ShowPopupsInDndMode and
+         user-action feedback are listed; one that arrived during do-not-disturb is not listed after it (no late
+         popups) unless a popup already showed it. One left out is still in GetHistory and runs on the server's
+         safety timer, as in KDE. Oldest first. -->
+    <method name="GetNotifications">
+      <arg type="aa{sv}" name="notifications" direction="out"/>
+    </method>
+
+    <!-- Every entry KDE's history rules show (in_history true): live, expired and dismissed ones. Oldest first. -->
+    <method name="GetHistory">
+      <arg type="aa{sv}" name="notifications" direction="out"/>
+    </method>
+
+    <!-- Asks for the history panel to open or close on the output (monitor connector name, e.g. "eDP-1"; "" = the
+         frontend's choice). It only emits HistoryToggleRequested; normandy-notify's own history panel (step S4, not
+         in headless runs) listens to it, and so may any other history frontend. -->
+    <method name="ToggleHistory">
+      <arg type="s" name="output" direction="in"/>
+    </method>
+
+    <!-- ToggleHistory with the xdg-activation token of the click that asked for it (a frontend gets one from the
+         compositor for its click, e.g. GDK's app launch context; "" = none). A history panel that opens uses it to
+         ask for the keyboard focus (KWin refuses the token a panel asks for itself, with no input of its own:
+         "not-granted"). Added in S5 as a second method because one D-Bus method cannot take both (s) and (ss);
+         ToggleHistory(s) stays and passes "". -->
+    <method name="ToggleHistoryWithToken">
+      <arg type="s" name="output" direction="in"/>
+      <arg type="s" name="activation_token" direction="in"/>
+    </method>
+
+    <!-- Removes exactly these entries from the store and the history file, live or not (the history's Clear on one
+         entry or on one app group). Each app is told as KDE's clear does: NotificationClosed(id, 2), unless it was
+         already told (dismissed by the user, or hard-expired). Unknown IDs are skipped. In shadow mode nothing is sent
+         to the apps. -->
+    <method name="Clear">
+      <arg type="au" name="ids" direction="in"/>
+    </method>
+
+    <!-- A history frontend reports its panel: open on the output (connector name), width logical pixels wide; width 0
+         = closed. Our popup cards move left by that width while it is open on their output, out of the panel's way
+         (KDE's popups do the same). Works in both modes. Announced as the HistoryPanel property. -->
+    <method name="HistoryShown">
+      <arg type="s" name="output" direction="in"/>
+      <arg type="i" name="width" direction="in"/>
+    </method>
+
+    <!-- What HistoryShown last reported: (output, width); ("", 0) = no panel open. Announced with
+         PropertiesChanged. -->
+    <property name="HistoryPanel" type="(si)" access="read"/>
+
+    <!-- "Last read", wall-clock Unix milliseconds (0 = never): entries newer than this that are not read count as
+         unread, and a history frontend shows them even in a collapsed group (KDE's rule). MarkAllRead moves it to
+         now. -->
+    <property name="LastRead" type="x" access="read"/>
+
+    <!-- KDE's "Clear All Notifications": removes every entry that is not live (expired, dismissed, or added during
+         do-not-disturb). Each removal is a NotificationRemoved. In shadow mode nothing is sent to the apps. -->
+    <method name="ClearAll"/>
+
+    <!-- The same, for one app: entries whose resolved_entry, desktop_entry or app_name equals `app`. -->
+    <method name="ClearApp">
+      <arg type="s" name="app" direction="in"/>
+    </method>
+
+    <!-- Marks every entry read and moves "last read" to now (what closing the history does in KDE; opening it marks
+         the rows it shows read, with MarkRead). -->
+    <method name="MarkAllRead"/>
+
+    <!-- KDE's unread count, uncapped (a frontend caps it for display, e.g. "99+"): entries the history shows that are
+         no longer live (their popup is gone), not read, not dismissed, and newer than "last read". Changes are
+         announced with org.freedesktop.DBus.Properties.PropertiesChanged. -->
+    <property name="UnreadCount" type="u" access="read"/>
+
+    <!-- KDE's "expired" count: entries the history shows that are not live. KDE offers "Clear All Notifications"
+         only while this is above 0. Announced with PropertiesChanged. -->
+    <property name="ExpiredCount" type="u" access="read"/>
+
+    <!-- "shadow": plasmashell is the notification server and we only watch (RegisterWatcher); "server": we own
+         org.freedesktop.Notifications (on a private bus in tests, or after a takeover). Constant for a run. -->
+    <property name="Mode" type="s" access="read"/>
+
+    <!-- ===== Do not disturb (step S5; Plasma's rules, docs/research-kde-notifications.md 4.9) =====
+         On when any of these hold, each behind its plasmanotifyrc switch: [DoNotDisturb] Until in the future
+         ("manual"; shared with Plasma's bell: both read and write that key); an app holds an Inhibit on
+         org.freedesktop.Notifications ("app"; released when the app leaves the bus); xdg-desktop-portal-kde holds one
+         for a screencast ("sharing"; the portal itself honours [DoNotDisturb] WhenScreenSharing); the focused window
+         is fullscreen and WhenFullscreen (default true) ("fullscreen"; from UpdateFocus); the screens are mirrored
+         and WhenScreensMirrored (default true) ("mirrored"; from the monitors GTK sees, so not in headless runs).
+         In shadow mode Dnd follows plasmashell's own Inhibited, and the reasons are the ones we can see ("app" when
+         none). All four properties are announced with PropertiesChanged. -->
+
+    <!-- Do not disturb is on. org.freedesktop.Notifications' Inhibited property says the same (server mode). -->
+    <property name="Dnd" type="b" access="read"/>
+
+    <!-- Why, as comma-separated names in this order: manual, app, sharing, fullscreen, mirrored. "" when off. -->
+    <property name="DndReason" type="s" access="read"/>
+
+    <!-- When the manual do-not-disturb ends, Unix seconds; 0 when there is no manual end, or it is 100 days or more
+         away (Plasma's "Until manually disabled" writes a year ahead and shows no end time). -->
+    <property name="DndUntil" type="x" access="read"/>
+
+    <!-- The apps inhibiting now: (name, reason as sent), oldest first (Plasma shows "While <name> is active
+         (<reason>)"). -->
+    <property name="DndApps" type="a(ss)" access="read"/>
+
+    <!-- on true: do-not-disturb until until_unix (Unix seconds; 0 = until switched off, written as one year ahead as
+         Plasma does); refused with InvalidArgs when that is not in the future. on false: Plasma's "switch off": Until
+         removed, every app inhibition dropped (the apps are not told), and the fullscreen and mirrored triggers count
+         as off until they next change. Until is written into $XDG_CONFIG_HOME/plasmanotifyrc (the rest of the file
+         kept as it is) and announced with KConfig's org.kde.kconfig.notify.ConfigChanged on /plasmanotifyrc, so
+         Plasma's bell follows; InvalidArgs also when the file cannot be written (or marks the key immutable). The
+         durations Plasma offers are in common/src/dnd_menu.rs. -->
+    <method name="SetDnd">
+      <arg type="b" name="on" direction="in"/>
+      <arg type="x" name="until_unix" direction="in"/>
+    </method>
+
+    <!-- Is the focused window fullscreen (the "fullscreen" trigger; global, not per output)? Pushed by the KWin script
+         tab-indicator/kwin-script/watch.js on every change of the active window or of its fullscreen state. -->
+    <method name="UpdateFocus">
+      <arg type="b" name="fullscreen" direction="in"/>
+    </method>
+
+    <!-- ===== Jobs (step S6) ===== -->
+
+    <!-- Cancel a job: the app is asked (cancelRequested on the job's org.kde.JobView* objects); if it does not answer
+         within 2 s the job is ended as cancelled anyway (it then vanishes, as in KDE). NotNow when it is not
+         killable or already ended; UnknownId for an ID that is not a job. -->
+    <method name="JobCancel">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- Pause / resume a job: the app is asked (suspendRequested / resumeRequested); job_state changes when the app
+         reports it. NotNow when it is not suspendable, or not running (Pause) / not paused (Resume). -->
+    <method name="JobSuspend">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+    <method name="JobResume">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- KDE's activeJobsCount and jobsPercentage: the shown jobs still running (or paused) and their average percent
+         (0 .. 100). Plasma's bell shows these as a ring and a count. Announced with PropertiesChanged. -->
+    <property name="JobCount" type="u" access="read"/>
+    <property name="JobPercent" type="u" access="read"/>
+
+    <!-- ===== What a popup frontend does (step S3) =====
+         normandy-notify's own cards (normandy-notify without headless / shadow) make exactly these calls, in
+         process. Another frontend can replace them: run normandy-notify with headless, draw GetNotifications, and
+         call these. The rules are KDE's popup rules (docs/research-kde-notifications.md 4.3-4.6). Dismiss,
+         InvokeAction, Reply, UrlOpened, CardShown, CardTimeout and CardGone fail in shadow mode
+         (io.github.terminus_star.NormandyNotify.Error.ShadowMode: plasmashell shows the popups there); MarkRead and UpdateWindows
+         work in both modes. io.github.terminus_star.NormandyNotify.Error.UnknownId: an ID the store does not hold (CardShown
+         also refuses one that is not live, CardTimeout one no CardShown was called for). -->
+
+    <!-- The user closed the popup (its X, or a middle click): the app gets NotificationClosed(id, 2). The entry stays
+         in the history, dismissed and read (normandy-shell's choice; KDE removes it). -->
+    <method name="Dismiss">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- A click on the popup ("default"), on a button (its key) or on Configure ("settings"). activation_token is an
+         xdg-activation token the frontend got from the compositor for this click ("" when it has none); the app gets
+         ActivationToken(id, token), then ActionInvoked(id, key), then (unless resident, or key "settings")
+         NotificationClosed(id, 3), and the entry is removed. Error UnknownAction when the entry has no such action
+         (its sender left the bus, for example). -->
+    <method name="InvokeAction">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="s" name="action_key" direction="in"/>
+      <arg type="s" name="activation_token" direction="in"/>
+    </method>
+
+    <!-- The user sent an inline reply (the "inline-reply" action; KDE Connect, for example). The app gets the targeted
+         NotificationReplied(id, text), sent to its own bus name only (no ActionInvoked), then, unless resident,
+         NotificationClosed(id, 3) and the entry is removed. Error UnknownAction when the entry has no reply action. -->
+    <method name="Reply">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="s" name="text" direction="in"/>
+    </method>
+
+    <!-- The frontend opened one of the entry's x-kde-urls itself (with the default app; the app is not told which).
+         From a popup (from_history false): resident = expired locally (nothing sent, kept); otherwise
+         NotificationClosed(id, 2) and removed. From the history (true): a live entry is expired instead (resident:
+         locally; otherwise reason 1), one already expired or dismissed is left as it is. Error UnknownAction when the
+         entry has no URLs. -->
+    <method name="UrlOpened">
+      <arg type="u" name="id" direction="in"/>
+      <arg type="b" name="from_history" direction="in"/>
+    </method>
+
+    <!-- A popup now shows the notification: the server's safety timer for it stops (the popup's own timer owns the
+         timeout from now on). Call it when the popup appears, not for notifications waiting unseen. -->
+    <method name="CardShown">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- The popup's own timer ran out. Soft (nothing sent, actions stay live) when the entry is resident, or has any
+         action and is not transient; otherwise hard: NotificationClosed(id, 1) and its actions are dropped. Either
+         way it is no longer live. Error UnknownId unless CardShown was called for it. -->
+    <method name="CardTimeout">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- The popup went away without an outcome (hidden for a fullscreen window, its output went away, the frontend
+         stops): the safety timer runs again (60 s + the timeout; none for timeout 0). -->
+    <method name="CardGone">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- The pointer is over the popup: the entry counts as read (KDE's hover). Announced only when it was unread. -->
+    <method name="MarkRead">
+      <arg type="u" name="id" direction="in"/>
+    </method>
+
+    <!-- A window report in the format of common/src/kwin_report.rs (the tab indicator's KWin script pushes the same
+         payload to the HUD): records separated by 0x1E, the second holds the connector names (separated by 0x1F) of
+         the outputs with a fullscreen window on the current desktop. Only that field is used: popups other than
+         critical ones are not shown on those outputs. -->
+    <method name="UpdateWindows">
+      <arg type="s" name="payload" direction="in"/>
+    </method>
+
+    <!-- A new entry (fetch it with GetNotifications / GetHistory). -->
+    <signal name="NotificationAdded">
+      <arg type="u" name="id"/>
+    </signal>
+
+    <!-- An entry changed: replaced, expired, dismissed, read, or lost its actions. -->
+    <signal name="NotificationUpdated">
+      <arg type="u" name="id"/>
+    </signal>
+
+    <!-- An entry left the store. reason: the freedesktop close reason the app got (1 expired, 2 dismissed, 3 revoked),
+         or 0 when it was cleared from the history without a new close signal (and always 0 for a job). -->
+    <signal name="NotificationRemoved">
+      <arg type="u" name="id"/>
+      <arg type="u" name="reason"/>
+    </signal>
+
+    <!-- Someone called ToggleHistory(output) (activation_token "") or ToggleHistoryWithToken(output, token); also our
+         end-of-DND summary's "Show Notifications" button (with the click's token). S5 added the second argument; a
+         listener that reads only the first keeps working. -->
+    <signal name="HistoryToggleRequested">
+      <arg type="s" name="output"/>
+      <arg type="s" name="activation_token"/>
+    </signal>
+  </interface>
+</node>

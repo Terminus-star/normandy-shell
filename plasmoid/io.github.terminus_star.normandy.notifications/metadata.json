@@ -1,0 +1,21 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Seifelden Abdelmonem"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "A bell for normandy-notify: unread count, do not disturb and running jobs",
+        "Icon": "notification-active-symbolic",
+        "Id": "io.github.terminus_star.normandy.notifications",
+        "License": "Apache-2.0",
+        "Name": "Normandy Notifications",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-Provides": [
+        "org.kde.plasma.notifications"
+    ]
+}

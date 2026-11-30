@@ -743,6 +743,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "normandy-notify"
+version = "0.1.0"
+dependencies = [
+ "gdk-pixbuf",
+ "gio",
+ "glib",
+ "gtk4",
+ "gtk4-layer-shell",
+ "libc",
+ "normandy-common",
+ "pangocairo",
+]
+
+[[package]]
 name = "normandy-panel"
 version = "0.1.0"
 dependencies = [
