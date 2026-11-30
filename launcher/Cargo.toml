@@ -31,6 +31,6 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # Read-only look into KDE's activity database (the Plasma favourites = the pinned apps). The system's libsqlite3 is
 # linked (no "bundled" feature), so no C source is compiled here.
-rusqlite = "0.37"
+rusqlite = "0.43" # same as amalgam-search: one SQLite link per program (normandy-host links both)
 # malloc_trim(0) only (idle = trim: hand the freed heap back to the OS once hidden). Same version as common/ and the HUD.
 libc = "0.2"

@@ -10,5 +10,10 @@ glib = "0.22"
 libc = "0.2"
 normandy-common = { path = "../common" }
 normandy-hud = { path = ".." }
-normandy-panel = { path = "../panel" }
+normandy-launcher = { path = "../launcher" }
 normandy-tabbar = { path = "../tab-indicator" }
+# Amalgam Search's file index daemon (the owner's own project), as a library: without its `gui` (GTK3) and `tui` features,
+# so nothing of GTK3 enters this GTK4 process; `activity` keeps "recent first" (KDE's activity database).
+# Pinned to a published commit so a fresh clone builds; to build against a local checkout, add a
+# [patch."https://github.com/Terminus-star/amalgam-search"] entry in an untracked .cargo/config.toml.
+amalgam-search = { git = "https://github.com/Terminus-star/amalgam-search", rev = "313d5fe59952d9e865cb13a40c5d931fc9138bc8", default-features = false, features = ["activity"] }
