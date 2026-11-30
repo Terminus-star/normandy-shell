@@ -1,0 +1,32 @@
+# Normandy notification server: takes over Plasma's notifications (plan-notifications.md sections 8 and 11, step S8).
+# It owns org.freedesktop.Notifications, org.kde.JobViewServer and org.kde.kuiserver without allowing replacement, so
+# plasmashell must be stopped before it starts and started again after it owns them (`normandy notify on` does this).
+#
+# INSTALLED BUT NOT ENABLED on purpose (owner's choice): a relog returns to Plasma. Install and use: systemd/README.md.
+[Unit]
+Description=Normandy notification server (Plasma's notifications taken over)
+After=graphical-session.target
+# A crash loop stops instead of spinning: at most 5 starts in a minute, then systemd gives up.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# --bus-name is required: without it the main name is io.github.terminus_star.NormandyNotify.Test and the fdo name is never taken.
+ExecStart=/usr/bin/normandy-notify --backend rust --bus-name org.freedesktop.Notifications --takeover
+Restart=on-failure
+RestartSec=2
+# normandy-notify saves its history and unregisters cleanly on SIGTERM.
+KillSignal=SIGTERM
+
+# There is deliberately no [Install] section yet: the owner chose "installed, not enabled".
+#
+# When it is to start at login too, the ordering is not optional: plasmashell registers its notification names exactly
+# once, at its own start (plan-notifications 8.1 F2), so ours must already own them when plasma-plasmashell.service
+# starts, and KWin must be up first (activation tokens, the cards' layer surfaces). Add
+#   [Unit]
+#   After=plasma-kwin_wayland.service
+#   Before=plasma-plasmashell.service
+#   [Install]
+#   WantedBy=plasma-workspace.target
+# and enable it. The takeover (`normandy notify on`, which stops and starts plasmashell) then only has to be run once
+# on an existing session.

@@ -1,0 +1,24 @@
+# Normandy desktop icons: ~/Desktop (or the folder in ~/.config/normandy-shell/desktop.conf) drawn on a Layer::Bottom surface per
+# output (desktop/README.md, docs/plan-desktop-layer.md). Started by `normandy desktop on` (or by `normandy shell on`, in order).
+#
+# It shows the real desktop only with `[General] enabled = on` in desktop.conf, and only makes sense once plasmashell no longer draws
+# the desktop (two sets of icons otherwise): `normandy desktop on` refuses that case. With `enabled = off` the program exits with
+# status 2 at once; RestartPreventExitStatus=2 keeps systemd from retrying that.
+#
+# It needs normandy-files (menus, file jobs, thumbnails) only for those; without it the icons come from the gio fallback. That helper is
+# D-Bus activated, not a unit: install its service file (systemd/README.md, "Desktop icons").
+#
+# INSTALLED BUT NOT ENABLED on purpose, no [Install] section. Install: systemd/README.md.
+[Unit]
+Description=Normandy desktop icons (layer-shell surface per output)
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-desktop
+Restart=on-failure
+RestartSec=2
+RestartPreventExitStatus=2
+# SIGTERM quits cleanly: the surfaces are removed and the guard name is given back.
+KillSignal=SIGTERM

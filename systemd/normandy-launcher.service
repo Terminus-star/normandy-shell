@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem
+# SPDX-License-Identifier: Apache-2.0
+#
+# Normandy launcher (standalone): the start menu as its own program (the other setup is normandy-host.service, which
+# runs it as a module). Restarted after a crash, without touching the other components. Starting the host stops this
+# (Conflicts=). A second copy started any other way hands over to this one and exits (GApplication is single-instance).
+# Installed by the normandy-shell package (packaging/normandy-shell); see systemd/README.md.
+[Unit]
+Description=Normandy launcher (standalone)
+PartOf=normandy-standalone.target
+After=graphical-session.target
+Conflicts=normandy-host.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-launcher
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=normandy-standalone.target

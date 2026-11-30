@@ -1,0 +1,14 @@
+# The standalone setup: the HUD, the tab bar and the launcher as one program each, with the standalone ams daemon
+# (amalgam-search.service): the same parts the all-in-one host runs. Started automatically when the host fails to start
+# or keeps crashing (normandy-host.service OnFailure=); `systemctl --user start normandy-standalone.target` starts it by
+# hand. Wants= pulls the programs in, so none of them needs enabling. The panel is not part of it: it runs only in shell
+# mode (normandy-shell-panel.service).
+[Unit]
+Description=Normandy desktop components, one program each
+PartOf=graphical-session.target
+After=graphical-session.target
+Conflicts=normandy-host.service
+Wants=normandy-hud.service normandy-tabbar.service normandy-launcher.service amalgam-search.service
+
+[Install]
+WantedBy=graphical-session.target

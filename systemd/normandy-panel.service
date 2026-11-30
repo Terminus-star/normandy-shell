@@ -1,0 +1,20 @@
+# Normandy panel (standalone): one of the three standalone components (the other setup is normandy-host.service, all in one
+# process). Restarted after a crash, without touching the other components. Starting the host stops this (Conflicts=).
+# Install: see systemd/README.md.
+[Unit]
+Description=Normandy panel (standalone)
+PartOf=normandy-standalone.target
+After=graphical-session.target
+Conflicts=normandy-host.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-panel
+Restart=on-failure
+RestartSec=2
+# The program quits cleanly on SIGTERM (its module's stop() runs).
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=normandy-standalone.target

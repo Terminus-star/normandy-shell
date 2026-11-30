@@ -1,0 +1,25 @@
+# Normandy shell panel: normandy-panel with its shell-mode flags (global shortcuts), started by `normandy shell on` in place of the
+# plain normandy-panel.service (starting this stops that one and the all-in-one host: Conflicts=). `shell off` stops it and starts the
+# plain panel again. Restarted after a crash. docs/plan-shell-switch.md.
+#
+# --shortcuts takes plasmashell's global shortcuts (launcher, Meta+1..0, activities, show desktop) under plasmashell's component name while
+# plasmashell is off; it refuses while plasmashell is on the bus and gives them back if it reappears.
+# --shell makes the main bar the real panel instead of the comparison overlay it is beside plasmashell: it follows its visibility
+# (Dodge: hides when a window overlaps it; pinned: always shown, reserving its 40 px) and sits under fullscreen windows.
+# GSK_RENDERER=cairo: the bar draws everything with Cairo already; GTK's default Vulkan renderer only adds the Vulkan driver, LLVM
+# and GPU memory (the HUD runs the same way).
+#
+# INSTALLED BUT NOT ENABLED on purpose, no [Install] section. Install: docs/plan-shell-switch.md section 4.
+[Unit]
+Description=Normandy panel (shell mode: plasmashell is off)
+Conflicts=normandy-panel.service normandy-host.service
+After=graphical-session.target normandy-shell-menu.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Environment=GSK_RENDERER=cairo
+ExecStart=/usr/bin/normandy-panel --shortcuts --shell
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM

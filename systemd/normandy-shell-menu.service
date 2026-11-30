@@ -1,0 +1,24 @@
+# Normandy shell menu: the normandy-menu of the whole takeover (docs/plan-shell-switch.md). It is the notification engine
+# (libnotificationmanager) owning org.freedesktop.Notifications, org.kde.JobViewServer and org.kde.kuiserver, the OSD host owning
+# org.kde.plasmashell, and the clipboard host (Klipper, org.kde.klipper, with its own Meta+V). `normandy shell on` starts it after
+# plasmashell is stopped, replacing the plain normandy-menu; `shell off` stops it.
+#
+# Not normandy-notify-engine.service: that one is for `normandy notify on`, where plasmashell keeps running (the OSD host and the keys
+# refuse to start beside it). Starting this unit stops that one (Conflicts=).
+#
+# --clipboard hosts Klipper (it refuses while plasmashell owns org.kde.klipper). plasmashell's global shortcuts are taken by the panel
+# (normandy-shell-panel.service, --shortcuts), not by this process.
+#
+# INSTALLED BUT NOT ENABLED on purpose, no [Install] section. Install: docs/plan-shell-switch.md section 4.
+[Unit]
+Description=Normandy shell menu (notification engine, OSD host, clipboard and shortcuts in normandy-menu)
+Conflicts=normandy-notify-engine.service
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-menu --notify-engine --notify-takeover --osd-host --clipboard
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM

@@ -1,0 +1,18 @@
+# Normandy wallpaper: one mpvpaper per output, from ~/.config/normandy-shell/wallpaper.conf (wallpaper/README.md).
+# NOT INSTALLED, NOT ENABLED. Meant for when plasmashell (which draws the wallpaper today) is switched off; with it
+# running, Plasma's desktop window covers mpvpaper's layer surface. Install and use: systemd/README.md.
+[Unit]
+Description=Normandy wallpaper (mpvpaper per output)
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-wallpaper run
+Restart=on-failure
+RestartSec=2
+# The launcher stops its mpvpaper children on SIGTERM; KillMode=control-group (the default) also stops anything they
+# spawned (mpvpaper --auto-stop runs a holder program), and each child has PR_SET_PDEATHSIG as a last resort.
+KillSignal=SIGTERM
+
+# No [Install] section on purpose: `normandy wallpaper on|off` starts and stops it.

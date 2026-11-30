@@ -1,0 +1,27 @@
+# Normandy notification frontend: the popup cards, the history panel, the bell's interface (io.github.terminus_star.NormandyNotify) and the
+# spare portal backend, in front of the engine (normandy-notify-engine.service) over D-Bus (plan-notify-engine.md E2).
+# It owns no notification name; it only reads and calls the engine, and it keeps running (and shows the saved history) when the
+# engine restarts. `normandy notify on` starts it after the engine.
+#
+# INSTALLED BUT NOT ENABLED on purpose (owner's choice). Install and use: systemd/README.md.
+[Unit]
+Description=Normandy notification frontend (cards, history panel and bell interface over the notification engine)
+# Stopping or restarting either menu unit on purpose (`normandy notify off`, `normandy shell off`) stops this too; a crash of the
+# engine does not (it reconnects). PartOf= instead of Requires=: it must also run behind normandy-shell-menu.service (`normandy shell
+# on`), and Requires= would start the plain engine unit beside it. `normandy notify on` and `shell on` start the menu unit first.
+PartOf=normandy-notify-engine.service normandy-shell-menu.service
+After=normandy-notify-engine.service normandy-shell-menu.service graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# --backend plasma is the default; spelled out so the unit says what it runs. normandy-notify saves its history and releases its
+# names on SIGTERM. GSK_RENDERER=cairo: the cards are drawn with Cairo already; GTK's default Vulkan renderer only adds the Vulkan
+# driver, LLVM and GPU memory (the HUD runs the same way).
+Environment=GSK_RENDERER=cairo
+ExecStart=/usr/bin/normandy-notify --backend plasma
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+
+# No [Install] section: installed, not enabled. For starting at login see the comment at the end of normandy-notify-engine.service.

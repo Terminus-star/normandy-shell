@@ -8,7 +8,9 @@ This file covers the notification takeover commands added in step S8 (plan:
 
 ```
 normandy notify status     # read-only: who owns the notification names, and the service's state
-normandy notify on         # Plasma's notifications -> Normandy's (stops plasmashell for a moment)
+normandy notify on         # Plasma's notifications -> Normandy's (stops plasmashell for a moment); default route: the Plasma engine in normandy-menu
+normandy notify on --dry-run   # print the steps, touch nothing (also: off --dry-run)
+normandy notify on --rust  # the all-Rust server instead (normandy-notify.service)
 normandy notify off        # Normandy's -> Plasma's (stop ours, restart plasmashell)
 ```
 
@@ -72,3 +74,26 @@ The decisions are pure functions in `src/logic.rs`, unit tested: argument parsin
 step sequences, the polling boundary (`poll_verdict`), the always-restart rule (`finish_with_restart`,
 `run_notify_steps`) and the status formatting/parsers. `src/main.rs` is the thin I/O: `gdbus` calls to
 `org.freedesktop.DBus`, `systemctl --user`, `/proc` for process names.
+
+### The plasma route (2026-11-30)
+
+`notify on` / `off` (no `--rust`) switch to the engine in normandy-menu with `normandy-notify --backend plasma` in front of it
+(units `normandy-notify-engine.service` and `normandy-notify-frontend.service`, systemd/README.md). `on`: refuse when a KIO job is
+known to run or a unit is missing; stop plasmashell; wait up to 45 s for `org.freedesktop.Notifications` to be free; stop the plain
+`normandy-menu` (SIGTERM, waits for `io.github.terminus_star.NormandyMenu`); start the engine and wait up to 10 s for it to own the three
+notification names and `io.github.terminus_star.NormandyNotifications`; start the frontend and wait for `io.github.terminus_star.NormandyNotify` and our portal
+name; start plasmashell again ALWAYS, also after a
+failure, and then unless both hold all their names they are stopped first (all or nothing) and a plain normandy-menu starts again.
+`off`: stop the engine, the frontend and the Rust route's unit (one step: a failed stop never skips another, so plasmashell never restarts
+against a live engine), restart plasmashell, start a plain `menu/build/normandy-menu` (before the wait: a slow plasmashell must not
+leave the panel without one), then wait up to 20 s for plasmashell to own the name. `status` also lists the two units and the plasma
+route's names. `--dry-run` prints each step in words and runs nothing. The plans are pure functions in `src/logic.rs` with tests.
+
+### `desktop` and `shell` (2026-11-30)
+
+`normandy desktop status|on|off [--dry-run]` starts and stops `normandy-desktop.service` (refuses: unit not installed, desktop.conf
+`enabled = off`, `enabled = on` while plasmashell runs). `normandy shell status|on|off [--dry-run]` is the whole switch: plasmashell
+out, ours in (menu with the notification engine, OSD host and keys; notify frontend; panel; desktop; wallpaper; launcher), a full
+rollback on any failure, and the way back. Plan, order, install commands, the way back and the live checklist:
+`docs/plan-shell-switch.md`. The decisions are pure functions in `logic.rs` (`plan_desktop_on`, `plan_shell_on`, `plan_shell_off`,
+`run_shell_on`, `run_keep_going`, with tests); `main.rs` runs the steps.

@@ -1,0 +1,34 @@
+# Normandy notification engine: normandy-menu with Plasma's own notification library (libnotificationmanager) started and
+# owning org.freedesktop.Notifications, org.kde.JobViewServer, org.kde.kuiserver and Plasma's portal backend name
+# (plan-notify-engine.md E1, plan-notifications.md S8, plasma route). `normandy notify on` starts it.
+#
+# INSTALLED BUT NOT ENABLED on purpose (owner's choice): a relog returns to Plasma. Install and use: systemd/README.md.
+#
+# This is also the normandy-menu the panel, the tab bar and the launcher use (its keys and task services), so `normandy notify
+# on` stops the plain normandy-menu first (only one may hold io.github.terminus_star.NormandyMenu) and `notify off` starts a plain one again.
+# The binary must be built WITH the engine (it is by default since 2026-11-30: `cmake -S menu -B menu/build` then
+# `cmake --build menu/build`; an old menu/build may still have -DNORMANDY_NOTIFY_ENGINE=OFF in its cache: add -DNORMANDY_NOTIFY_ENGINE=ON).
+[Unit]
+Description=Normandy notification engine (normandy-menu with Plasma's libnotificationmanager; takes over the notification names)
+After=graphical-session.target
+# A crash loop stops instead of spinning: at most 5 starts in a minute, then systemd gives up.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-menu --notify-engine --notify-takeover
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+
+# There is deliberately no [Install] section yet: the owner chose "installed, not enabled".
+#
+# When it is to start at login too, the ordering is not optional: plasmashell registers its notification names exactly once, at
+# its own start (plan-notifications 8.1 F2), so the engine must already own them when plasma-plasmashell.service starts, and KWin
+# must be up first. Add
+#   [Unit]
+#   After=plasma-kwin_wayland.service
+#   Before=plasma-plasmashell.service
+#   [Install]
+#   WantedBy=plasma-workspace.target
+# and enable it (and the frontend unit the same way).
