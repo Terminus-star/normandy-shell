@@ -1,0 +1,24 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "sebas@kde.org",
+                "Name": "Sebastian Kügler"
+            },
+            {
+                "Name": "normandy-shell (gridless fork)"
+            }
+        ],
+        "Category": "Containments",
+        "Description": "Plasma's desktop with free icon placement (no grid)",
+        "EnabledByDefault": true,
+        "Icon": "user-desktop",
+        "Id": "io.github.terminus_star.normandy.desktop",
+        "License": "GPL-2.0+",
+        "Name": "Normandy Desktop",
+        "Website": "https://www.kde.org/plasma-desktop"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-ContainmentType": "Desktop"
+}
