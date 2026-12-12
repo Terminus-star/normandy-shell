@@ -1,0 +1,14 @@
+# Flatpak apps don't go through pacman: watch Flatpak's exported application folders (system-wide and per-user) and
+# reload the launcher when an app is installed, updated or removed there (flatpak, Discover or Bazaar).
+# Install: systemctl --user link ~/Projects/normandy-shell/systemd/normandy-launcher-reload.service
+#          systemctl --user enable --now ~/Projects/normandy-shell/systemd/normandy-launcher-reload.path
+[Unit]
+Description=Watch Flatpak's exported apps for normandy-launcher
+
+[Path]
+PathChanged=/var/lib/flatpak/exports/share/applications
+PathChanged=%h/.local/share/flatpak/exports/share/applications
+Unit=normandy-launcher-reload.service
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,18 @@
+# pacman hook: after a transaction that installs, updates or removes an app's launcher entry or an icon, start the user
+# service normandy-launcher-reload.service, which sends KDE's "icons changed" D-Bus broadcast once: normandy-launcher
+# and Plasma's desktop (our Folder View fork) reload apps and icons. Nothing watches or keeps running. --no-block:
+# pacman does not wait, and nothing here can fail the transaction.
+# Install (root): sudo install -m 644 ~/Projects/normandy-shell/packaging/normandy-launcher/hooks/zz-normandy-launcher-reload.hook /etc/pacman.d/hooks/
+# "zz-" makes it run after the other hooks (update-desktop-database, gtk-update-icon-cache).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/share/applications/*.desktop
+Target = usr/share/icons/*
+
+[Action]
+Description = Reloading normandy-launcher's apps and icons (in the background)...
+When = PostTransaction
+Exec = /usr/bin/systemctl --machine=$USER@ --user start --no-block normandy-launcher-reload.service

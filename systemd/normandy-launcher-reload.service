@@ -1,0 +1,16 @@
+# After pacman installs, updates or removes apps or icons: send KDE's "icons changed" broadcast once over D-Bus
+# (org.kde.KIconLoader.iconChanged at /KIconLoader), then exit; nothing keeps running. normandy-launcher listens to it
+# and reads its apps and icons again (Running::subscribe_icon_changes); Plasma's desktop, with our Folder View fork,
+# and other KDE programs reload their icons on it the way they do when the icon theme changes.
+# Started only by the pacman hook packaging/normandy-launcher/hooks/zz-normandy-launcher-reload.hook.
+# Install: systemctl --user link ~/Projects/normandy-shell/systemd/normandy-launcher-reload.service
+[Unit]
+Description=Tell normandy-launcher and Plasma to reload apps and icons after a pacman transaction
+
+[Service]
+Type=oneshot
+# shortcut: a fixed 2 s for GIO's own watch of the application folders to see the new .desktop files before the launcher
+# reads them again; if an app still shows up late, make it longer or have the launcher retry.
+ExecStartPre=/usr/bin/sleep 2
+# The argument is KIconLoader's icon group; 0 (Desktop) as KDE itself sends it for a theme change.
+ExecStart=/usr/bin/busctl --user emit /KIconLoader org.kde.KIconLoader iconChanged i 0
