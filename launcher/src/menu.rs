@@ -1138,8 +1138,17 @@ pub fn run_effect(effect: &Effect, ctx: &Ctx) {
         Effect::CopyToDesktop { from } => {
             let Some(dir) = glib::user_special_dir(glib::UserDirectory::Desktop) else { return };
             let Some(name) = Path::new(from).file_name() else { return };
-            if let Err(e) = std::fs::copy(from, dir.join(name)) {
+            let to = dir.join(name);
+            if let Err(e) = std::fs::copy(from, &to) {
                 eprintln!("normandy-launcher: could not copy {from} to the desktop: {e}");
+                return;
+            }
+            // Executable, as Kickoff leaves it: KDE uses a .desktop file outside the application folders as a launcher (its
+            // icon, its command) only when it is executable, else it shows a generic file icon. The copy kept the source's
+            // mode, which can be 0600 or 0644.
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)) {
+                eprintln!("normandy-launcher: could not make {} executable: {e}", to.display());
             }
         }
         Effect::OpenAppstream { desktop_id } => {

@@ -142,14 +142,28 @@ fn load_usage() -> HashMap<String, f64> {
 }
 
 impl Data {
-    /// What identifies the lists (names of the pins, the app and file counts, the file URIs): two loads with the same
-    /// signature look the same, so a refresh that changed nothing need not redraw.
+    /// What identifies the lists (each pin and app's name, launch target and icon, the app count, the file URIs): two
+    /// loads with the same signature look and launch the same, so a refresh that changed nothing need not redraw. The
+    /// target and icon are in it so an edited .desktop file (a new Exec= or Icon= under the same name) replaces the
+    /// old entry instead of launching the old command until the launcher restarts.
     pub fn signature(&self) -> Vec<String> {
-        let mut sig: Vec<String> = self.pins.iter().map(|e| e.name.clone()).collect();
+        let mut sig: Vec<String> = self.pins.iter().map(Entry::signature).collect();
         sig.push(format!("{} apps", self.apps.len()));
-        sig.extend(self.apps.iter().map(|e| e.name.clone()));
+        sig.extend(self.apps.iter().map(Entry::signature));
         sig.extend(self.files.iter().map(|c| c.uri.clone()));
         sig
+    }
+}
+
+impl Entry {
+    /// The entry's name, what a click runs or opens, and its icon key, joined by a unit separator.
+    fn signature(&self) -> String {
+        let target = match &self.launch {
+            Launch::App(_) => &self.text.commandline,
+            Launch::Uri(uri) => uri,
+            Launch::Action { commandline, .. } => commandline,
+        };
+        format!("{}\u{1f}{target}\u{1f}{}", self.name, self.icon_key)
     }
 }
 
@@ -227,14 +241,33 @@ fn icon_key(icon: &Option<gio::Icon>) -> String {
 }
 
 /// The desktop file of an application id (`org.kde.dolphin.desktop`): the user's data dir first, then the system's.
-/// An id from a sub-folder (`kde4-foo.desktop` is `kde4/foo.desktop`) is found too.
+/// An id from a sub-folder, any depth (`kde4-foo.desktop` is `kde4/foo.desktop`, Wine's
+/// `wine-Programs-Microsoft Word.desktop` is `wine/Programs/Microsoft Word.desktop`), is found too.
 pub fn desktop_file_of(id: &str) -> Option<PathBuf> {
-    // `a-b-c.desktop` can be a/b-c, a-b/c ... (menu ids join folder names with `-`): try the id itself, then each split
-    let mut names = vec![id.to_string()];
-    for (i, _) in id.match_indices('-') {
-        names.push(format!("{}/{}", &id[..i], &id[i + 1..]));
-    }
+    let names = id_paths(id);
     data_dirs().into_iter().flat_map(|d| names.iter().map(move |n| d.join("applications").join(n))).find(|p| p.is_file())
+}
+
+/// The relative paths a desktop id can stand for: menu ids join folder names with `-`, so every `-` may be a `/` (the
+/// id itself first). Up to 10 dashes all 2^n mixes are tried; past that only the id and its single splits.
+fn id_paths(id: &str) -> Vec<String> {
+    let dashes: Vec<usize> = id.match_indices('-').map(|(i, _)| i).collect();
+    if dashes.len() > 10 {
+        let mut names = vec![id.to_string()];
+        names.extend(dashes.iter().map(|&i| format!("{}/{}", &id[..i], &id[i + 1..])));
+        return names;
+    }
+    (0u32..1 << dashes.len())
+        .map(|mask| {
+            let mut name = id.as_bytes().to_vec();
+            for (bit, &i) in dashes.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    name[i] = b'/';
+                }
+            }
+            String::from_utf8(name).expect("'-' and '/' are both one byte")
+        })
+        .collect()
 }
 
 /// `$XDG_DATA_HOME` first, then `$XDG_DATA_DIRS` (the order that decides which file wins for one desktop id).
@@ -1102,6 +1135,26 @@ fn load_recent_files() -> Vec<(FileCard, (i64, u64))> {
 mod tests {
     use super::*;
 
+    /// A pin that opens `uri`, with no GIO objects behind it.
+    fn uri_entry(name: &str, uri: &str, icon_key: &str) -> Entry {
+        Entry {
+            text: AppText::default(),
+            name: name.to_string(),
+            icon: None,
+            icon_key: icon_key.to_string(),
+            launch: Launch::Uri(uri.to_string()),
+        }
+    }
+
+    #[test]
+    fn signature_sees_a_new_target_or_icon_under_the_same_name() {
+        let with = |entry| Data { pins: vec![entry], ..Data::default() };
+        let old = with(uri_entry("Prism", "file:///apps/prism-1.2.5", "prism-old"));
+        assert_eq!(old.signature(), with(uri_entry("Prism", "file:///apps/prism-1.2.5", "prism-old")).signature());
+        assert_ne!(old.signature(), with(uri_entry("Prism", "file:///apps/prism-1.3.3", "prism-old")).signature(), "new target");
+        assert_ne!(old.signature(), with(uri_entry("Prism", "file:///apps/prism-1.2.5", "dev.prism.manager")).signature(), "new icon");
+    }
+
     #[test]
     fn relative_time_steps() {
         let now = 1_000_000;
@@ -1114,6 +1167,18 @@ mod tests {
         assert_eq!(relative_time(now, now - 86_400), "1 d ago");
         assert_eq!(relative_time(now, now - 10 * 86_400), "10 d ago");
         assert_eq!(relative_time(now, now + 500), "just now", "a clock slightly in the future is not negative");
+    }
+
+    #[test]
+    fn desktop_ids_from_nested_folders_map_to_their_paths() {
+        let wine = id_paths("wine-Programs-Microsoft Word.desktop");
+        assert_eq!(wine[0], "wine-Programs-Microsoft Word.desktop", "the id itself first");
+        assert!(wine.contains(&"wine/Programs/Microsoft Word.desktop".to_string()), "two folders deep");
+        assert!(wine.contains(&"wine/Programs-Microsoft Word.desktop".to_string()));
+        assert_eq!(wine.len(), 4);
+        assert_eq!(id_paths("org.kde.dolphin.desktop"), ["org.kde.dolphin.desktop"]);
+        let many = "a-b-c-d-e-f-g-h-i-j-k-l.desktop";
+        assert_eq!(id_paths(many).len(), 12, "past 10 dashes: the id and its single splits only");
     }
 
     #[test]

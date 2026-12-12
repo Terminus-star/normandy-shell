@@ -11,9 +11,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gdk_pixbuf::Pixbuf;
-use gtk::cairo::{Context, Extend, FillRule, Gradient, LinearGradient, LineCap, LineJoin, Matrix, RadialGradient};
-use gtk::gio::prelude::FileExt;
+use gtk::cairo::{Context, FillRule, LinearGradient, LineJoin, Matrix};
 use normandy_common::draw::{self, Align, Rgb};
+use normandy_common::me_art::{self, *};
+pub(crate) use normandy_common::me_art::trace; // the wheel's shapes (wheel.rs) trace through it
 
 use crate::data::{Data, Entry, FileCard};
 use crate::search::{self, AmsAvail, AmsMode, FileSearch, Hit, KrunnerUse, SearchFiles, SearchState, AMS_MIN_QUERY, MIN_QUERY};
@@ -39,48 +40,12 @@ fn bar_px(g: &Geo) -> f64 {
     15.0 * g.k
 }
 const TEXT_TITLE: Rgb = hex(0xccffff);
-/// Card text: #3199c6 normal, #ff9142 hover (cx r*0+255 g*0+145 b*0+66), #99ffff selected (cx r*0+153 g*0+255 b*0+255).
-const TEXT_NORMAL: Rgb = hex(0x3199c6);
-const TEXT_SELECTED: Rgb = hex(0x99ffff);
-/// Contrast bumps (the 4.5:1 rule for text; measured on the rendered previews with scratch/panel-me1/contrast.py): the
-/// game's colour lightened toward white only as far as needed. Hover text: the game's #ff9142 is 3.3:1 on the orange
-/// card. Idle card text: the game's #3199c6 is 3.0:1 on the idle card body (the tiles' idle text is 5.7:1 on the plate, no bump).
-const TEXT_HOVER: Rgb = hex(0xffbb8a);
-const TEXT_CARD_IDLE: Rgb = hex(0x73bad8);
 /// Button labels: $BioMass 12 px, #cccccc, white when hovered or selected.
 const BTN_TEXT: Rgb = hex(0xcccccc);
 const BTN_TEXT_ON: Rgb = hex(0xffffff);
 
 
-const fn hex(v: u32) -> Rgb {
-    Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
-}
 
-// --- SWF gradients ---------------------------------------------------------------------------------------------------
-/// A SWF gradient lives in a square of -16384..16384 twips (= -819.2..819.2 px) that its matrix maps into the shape's
-/// local space; a linear one runs along x through the middle, a radial one is the circle of that radius.
-const SWF_R: f64 = 819.2;
-/// The first stop of every radial gradient of the screen (ratio 149/255): everything inside it is flat inner colour.
-const INNER: f64 = 0.5843137254901961;
-
-#[derive(Clone, Copy)]
-struct Stop {
-    at: f64,
-    rgb: u32,
-    alpha: f64,
-}
-
-const fn stop(at: f64, rgb: u32, alpha: f64) -> Stop {
-    Stop { at, rgb, alpha }
-}
-
-#[derive(Clone, Copy)]
-enum Ramp {
-    Linear,
-    Radial,
-    /// A SWF focal radial gradient: the circle of radius `SWF_R`, its focus shifted along x by this fraction of the radius.
-    Focal(f64),
-}
 
 /// What sits under the art pieces. In the game every piece lies on the screen's black backdrop, so it looks solid; on a
 /// desktop the sheet is transparent where nothing is drawn, and the pieces' translucent gradients show the windows behind.
@@ -325,125 +290,6 @@ fn draw_backdrop(cr: &Context, backdrop: Backdrop, w: f64, h: f64, fade: f64) {
     }
 }
 
-/// One gradient fill of the movie: kind, the SWF matrix [a b c d tx ty] and the stops.
-#[derive(Clone, Copy)]
-struct Paint {
-    ramp: Ramp,
-    m: [f64; 6],
-    stops: &'static [Stop],
-}
-
-/// The cairo pattern matrix (user space -> pattern space) of a SWF gradient: the inverse of "gradient square ->
-/// shape space (the SWF matrix) -> sheet (`to_sheet`)".
-fn pattern_matrix(to_sheet: Matrix, m: [f64; 6]) -> Matrix {
-    let full = Matrix::multiply(&Matrix::new(m[0], m[1], m[2], m[3], m[4], m[5]), &to_sheet);
-    full.try_invert().unwrap_or_else(|_| Matrix::identity())
-}
-
-/// Sets `p` as the source of `cr`, with the shape space of the path mapped onto the sheet by `to_sheet`.
-fn set_paint(cr: &Context, p: &Paint, to_sheet: Matrix) {
-    let finish = |g: &Gradient| {
-        g.set_extend(Extend::Pad);
-        g.set_matrix(pattern_matrix(to_sheet, p.m));
-        for s in p.stops {
-            let c = hex(s.rgb);
-            g.add_color_stop_rgba(s.at, c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0, s.alpha);
-        }
-    };
-    match p.ramp {
-        Ramp::Linear => {
-            let g = LinearGradient::new(-SWF_R, 0.0, SWF_R, 0.0);
-            finish(&g);
-            // A linear gradient reads only the u axis (a, b). The movie's v axis can be tiny (the strips': 0.01149), which
-            // makes pattern-space v huge (over pixman's fixed-point range once the sheet is wider: the strips then drew
-            // nothing). The same gradient with a unit v axis perpendicular to u keeps the numbers small.
-            let [a, b, _, _, tx, ty] = p.m;
-            let len = a.hypot(b).max(1e-12);
-            g.set_matrix(pattern_matrix(to_sheet, [a, b, -b / len, a / len, tx, ty]));
-            let _ = cr.set_source(&g);
-        }
-        Ramp::Radial => {
-            let g = RadialGradient::new(0.0, 0.0, 0.0, 0.0, 0.0, SWF_R);
-            finish(&g);
-            let _ = cr.set_source(&g);
-        }
-        Ramp::Focal(f) => {
-            let g = RadialGradient::new(f * SWF_R, 0.0, 0.0, 0.0, 0.0, SWF_R);
-            finish(&g);
-            let _ = cr.set_source(&g);
-        }
-    }
-}
-
-// --- shapes --------------------------------------------------------------------------------------------------------------
-/// Appends an ffdec SVG path (absolute M, L, Q and Z only) to the current path, every point sent through `map`.
-/// A quadratic curve becomes the cubic that draws the same curve.
-fn svg_path(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64)) {
-    let spaced: String = d.chars().map(|c| if matches!(c, 'M' | 'L' | 'Q' | 'Z') { format!(" {c} ") } else { c.to_string() }).collect();
-    let mut cmd = 'M';
-    let mut move_pending = false;
-    let mut nums: Vec<f64> = Vec::new();
-    let mut cur = (0.0, 0.0);
-    for tok in spaced.split_whitespace() {
-        match tok {
-            "M" | "L" | "Q" => {
-                cmd = tok.chars().next().unwrap_or('M');
-                move_pending = cmd == 'M';
-                nums.clear();
-            }
-            "Z" => cr.close_path(),
-            n => {
-                nums.push(n.parse().unwrap_or(0.0));
-                match cmd {
-                    'M' | 'L' if nums.len() == 2 => {
-                        let p = map(nums[0], nums[1]);
-                        if move_pending {
-                            cr.move_to(p.0, p.1);
-                            move_pending = false;
-                        } else {
-                            cr.line_to(p.0, p.1);
-                        }
-                        cur = p;
-                        nums.clear();
-                    }
-                    'Q' if nums.len() == 4 => {
-                        let q = map(nums[0], nums[1]);
-                        let p = map(nums[2], nums[3]);
-                        let c1 = (cur.0 + 2.0 / 3.0 * (q.0 - cur.0), cur.1 + 2.0 / 3.0 * (q.1 - cur.1));
-                        let c2 = (p.0 + 2.0 / 3.0 * (q.0 - p.0), p.1 + 2.0 / 3.0 * (q.1 - p.1));
-                        cr.curve_to(c1.0, c1.1, c2.0, c2.1, p.0, p.1);
-                        cur = p;
-                        nums.clear();
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
-/// A new path: `d` through `map` (also the wheel's shapes, `wheel.rs`).
-pub(crate) fn trace(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64)) {
-    cr.new_path();
-    svg_path(cr, d, map);
-}
-
-/// Fills the shape `d` with the gradient `p`.
-fn fill_shape(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64), to_sheet: Matrix, p: &Paint) {
-    trace(cr, d, map);
-    set_paint(cr, p, to_sheet);
-    cr.set_fill_rule(FillRule::EvenOdd);
-    let _ = cr.fill();
-}
-
-fn stroke_shape(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64), rgb: u32, alpha: f64, width: f64) {
-    trace(cr, d, map);
-    draw::set_source(cr, hex(rgb), alpha);
-    cr.set_line_width(width);
-    cr.set_line_cap(LineCap::Round);
-    cr.set_line_join(LineJoin::Round);
-    let _ = cr.stroke();
-}
 
 /// The opaque ground of an art piece: the piece's outline `d` filled with solid black (only for `Backing::Opaque`).
 fn ground_shape(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64), backing: Backing) {
@@ -462,61 +308,6 @@ fn fill_piece(cr: &Context, d: &str, map: &dyn Fn(f64, f64) -> (f64, f64), to_sh
     fill_shape(cr, d, map, to_sheet, p);
 }
 
-/// A plain scale + shift from a shape's local space to the sheet.
-#[derive(Clone, Copy)]
-struct Aff {
-    sx: f64,
-    sy: f64,
-    tx: f64,
-    ty: f64,
-}
-
-impl Aff {
-    fn pt(&self, x: f64, y: f64) -> (f64, f64) {
-        (self.tx + self.sx * x, self.ty + self.sy * y)
-    }
-
-    fn matrix(&self) -> Matrix {
-        Matrix::new(self.sx, 0.0, 0.0, self.sy, self.tx, self.ty)
-    }
-}
-
-/// A one-axis map from a shape's local space to the sheet for shapes whose size changes (cards, buttons): the pieces
-/// near the two ends (local `c <= lo` and `c >= hi`: chamfers, notches, end caps) keep their local size x `u`, the
-/// middle stretches to fill the rest of the sheet extent `s0..s1`.
-#[derive(Clone, Copy)]
-struct Warp {
-    c0: f64,
-    c1: f64,
-    lo: f64,
-    hi: f64,
-    s0: f64,
-    s1: f64,
-    u: f64,
-}
-
-impl Warp {
-    fn at(&self, c: f64) -> f64 {
-        let m0 = self.s0 + (self.lo - self.c0) * self.u;
-        let m1 = self.s1 - (self.c1 - self.hi) * self.u;
-        if c <= self.lo {
-            self.s0 + (c - self.c0) * self.u
-        } else if c >= self.hi {
-            self.s1 - (self.c1 - c) * self.u
-        } else {
-            m0 + (c - self.lo) / (self.hi - self.lo) * (m1 - m0)
-        }
-    }
-
-    /// The plain linear scale of the whole extent (for gradients, which are laid out in the shape's local space).
-    fn scale(&self) -> f64 {
-        (self.s1 - self.s0) / (self.c1 - self.c0)
-    }
-}
-
-fn warp_aff(wx: &Warp, wy: &Warp) -> Aff {
-    Aff { sx: wx.scale(), sy: wy.scale(), tx: wx.s0 - wx.c0 * wx.scale(), ty: wy.s0 - wy.c0 * wy.scale() }
-}
 
 // --- the frame: shape 46 of PC_Loot (LootBox) ----------------------------------------------------------------------------
 // Local origin of the shape on the stage: (643.45, 357.0). The title plate and the strip under it hang from the top, the
@@ -695,134 +486,18 @@ fn draw_rails(cr: &Context, layout: &Layout, backing: Backing) {
     }
 }
 
-// --- the cards: PC_Loot sprite 42 (normal = shape 40, selected = shape 41, hover = shape 38) ---------------------------------
-/// What differs between the card shapes: the local extent, where the body ends and the tab begins, the two shapes with
-/// their gradients, and an optional outline.
-struct CardArt {
-    x0: f64,
-    x1: f64,
-    y0: f64,
-    y1: f64,
-    body_end: f64,
-    body: &'static str,
-    tab: &'static str,
-    body_p: Paint,
-    tab_p: Paint,
-    /// (path, #rrggbb, alpha, hairline)
-    outline: Option<(&'static str, u32, f64, bool)>,
-}
 
-const CARD_NORMAL_BODY: [Stop; 2] = [stop(INNER, 0x174868, 0.5019608), stop(1.0, 0x226e8f, 0.57254905)];
-const CARD_NORMAL_TAB: [Stop; 2] = [stop(INNER, 0x246997, 0.5019608), stop(1.0, 0x84c6e1, 0.57254905)];
-const CARD_SEL_BODY: [Stop; 2] = [stop(INNER, 0x2c82ba, 0.5019608), stop(1.0, 0x53afd7, 0.57254905)];
-const CARD_HOVER_BODY: [Stop; 2] = [stop(INNER, 0x753002, 0.5019608), stop(1.0, 0xdc671b, 0.57254905)];
-const CARD_HOVER_TAB: [Stop; 2] = [stop(INNER, 0xff9142, 0.3529412), stop(1.0, 0xfe944e, 0.7137255)];
-
-/// Normal (idle) card.
-const CARD_NORMAL: CardArt = CardArt {
-    x0: -167.75,
-    x1: 247.65,
-    y0: -51.55,
-    y1: 54.1,
-    body_end: 224.3,
-    body: "M224.3 -51.5 L224.3 -48.45 239.3 -41.35 239.3 44.1 224.3 50.85 224.3 54.1 -151.85 54.05 -167.75 38.15 -167.75 -51.55 224.3 -51.5",
-    tab: "M224.3 54.1 L224.3 50.85 239.3 44.1 239.3 -41.35 224.3 -48.45 224.3 -51.5 247.65 -51.5 247.65 54.1 224.3 54.1",
-    body_p: Paint { ramp: Ramp::Radial, m: [0.67387, 0.0, 0.0, 0.04648, 6.65, 0.0], stops: &CARD_NORMAL_BODY },
-    tab_p: Paint { ramp: Ramp::Radial, m: [0.0, -0.04504, 0.90215, 0.0, -86.5, 0.0], stops: &CARD_NORMAL_TAB },
-    outline: None,
-};
-
-/// Selected card (the game's ActivateDataBlock), with its hairline #93c4e3.
-const CARD_SELECTED: CardArt = CardArt {
-    x0: -167.75,
-    x1: 248.05,
-    y0: -51.55,
-    y1: 54.2,
-    body_end: 205.1,
-    body: "M205.1 -51.5 L205.1 -48.45 220.1 -41.35 220.1 44.2 205.1 50.95 205.1 54.2 -151.85 54.15 -167.75 38.25 -167.75 -51.55 205.1 -51.5",
-    tab: "M205.1 54.2 L205.1 50.95 220.1 44.2 220.1 -41.35 205.1 -48.45 205.1 -51.5 248.05 -51.5 248.05 54.2 205.1 54.2",
-    body_p: Paint { ramp: Ramp::Radial, m: [0.6256, 0.0, 0.0, 0.0524, 6.7, 0.0], stops: &CARD_SEL_BODY },
-    tab_p: Paint { ramp: Ramp::Radial, m: [0.0, -0.0423, 0.8471, 0.0, 6.7, 0.0], stops: &CARD_NORMAL_TAB },
-    outline: Some(("M205.1 54.2 L248.05 54.2 248.05 -51.5 205.15 -51.5 M205.1 -51.5 L-167.75 -51.55 -167.75 38.25 -151.85 54.15 205.1 54.2", 0x93c4e3, 1.0, true)),
-};
-
-/// Hover card (the "opened" frame), with its 1 px #ff9142 a0.5 outline.
-const CARD_HOVER: CardArt = CardArt {
-    x0: -167.55,
-    x1: 247.85,
-    y0: -51.55,
-    y1: 54.0,
-    body_end: 206.5,
-    body: "M206.5 -51.5 L206.5 -48.45 221.5 -41.35 221.5 44.0 206.5 50.75 206.5 54.0 -151.65 53.95 -167.55 38.05 -167.55 -51.55 206.5 -51.5",
-    tab: "M206.5 54.0 L206.5 50.75 221.5 44.0 221.5 -41.35 206.5 -48.45 206.5 -51.5 247.85 -51.5 247.85 54.0 206.5 54.0",
-    body_p: Paint { ramp: Ramp::Radial, m: [0.62558, 0.0, 0.0, 0.05235, 5.55, 1.1], stops: &CARD_HOVER_BODY },
-    tab_p: Paint { ramp: Ramp::Radial, m: [0.0, -0.0423, 0.84714, 0.0, -43.25, 1.1], stops: &CARD_HOVER_TAB },
-    outline: Some((
-        "M206.5 54.0 L206.5 50.75 221.5 44.0 221.5 -41.35 206.5 -48.45 206.5 -51.5 -167.55 -51.55 -167.55 38.05 -151.65 53.95 206.5 54.0 247.85 54.0 247.85 -51.5 206.5 -51.5",
-        0xff9142,
-        0.5019608,
-        false,
-    )),
-};
-
-#[derive(Clone, Copy, PartialEq)]
-enum Look {
-    Idle,
-    Hover,
-    Selected,
-}
-
+// --- the cards live in `normandy_common::me_art` (shared with the desktop layer); these take the launcher's `Rect` / `State` ---
 fn look_of(state: State) -> Look {
-    if state.pressed {
-        Look::Selected
-    } else if state.hovered {
-        Look::Hover
-    } else if state.selected {
-        Look::Selected
-    } else {
-        Look::Idle
-    }
+    Look::of(state.pressed, state.hovered, state.selected)
 }
 
-/// The size unit of a card's chamfers and tab: the game's (K) scaled with the card's height, and kept small enough
-/// that the tab never takes more than 30 % of a narrow card.
 fn card_u(r: Rect) -> f64 {
-    (r.h / 105.65).min(0.3 * r.w / 43.0)
+    me_art::card_u(r.w, r.h)
 }
 
-/// One of the game's cards drawn into `r`: the body (left, chamfered at the lower left) and the tab (right, with the
-/// notched inner edge), their radial gradients laid over the whole card, then the outline if the state has one.
 fn paint_card(cr: &Context, r: Rect, art: &CardArt, u: f64) {
-    let wx = Warp { c0: art.x0, c1: art.x1, lo: art.x0 + 16.1, hi: art.body_end, s0: r.x, s1: r.x + r.w, u };
-    let wy = Warp { c0: art.y0, c1: art.y1, lo: -41.35, hi: 38.0, s0: r.y, s1: r.y + r.h, u };
-    let map = move |x: f64, y: f64| (wx.at(x), wy.at(y));
-    let m = warp_aff(&wx, &wy).matrix();
-    fill_shape(cr, art.body, &map, m, &art.body_p);
-    fill_shape(cr, art.tab, &map, m, &art.tab_p);
-    if let Some((d, rgb, alpha, hairline)) = art.outline {
-        stroke_shape(cr, d, &map, rgb, alpha, if hairline { 1.0 } else { u.max(1.0) });
-    }
-}
-
-fn card_art(look: Look) -> &'static CardArt {
-    match look {
-        Look::Idle => &CARD_NORMAL,
-        Look::Hover => &CARD_HOVER,
-        Look::Selected => &CARD_SELECTED,
-    }
-}
-
-fn card_text(look: Look) -> Rgb {
-    match look {
-        Look::Idle => TEXT_CARD_IDLE,
-        Look::Hover => TEXT_HOVER,
-        Look::Selected => TEXT_SELECTED,
-    }
-}
-
-/// The tiles' name colour: the card's, except idle, where the text sits on the dark plate and needs no bump.
-fn tile_text(look: Look) -> Rgb {
-    if look == Look::Idle { TEXT_NORMAL } else { card_text(look) }
+    me_art::paint_card(cr, r.x, r.y, r.w, r.h, art, u);
 }
 
 // --- the buttons: PC_Loot sprite 72 (base shape 56, hairline 57, body + caps) -------------------------------------------------
@@ -1434,10 +1109,16 @@ impl Ui {
         // (Mode and Target are Debug but not Hash)
         format!("{:?} {:?} {} {} {:?}", self.mode, self.selected_target(), self.can_hibernate, self.files_only, self.files_from).hash(&mut h);
         format!("{:?} {:?} {:?} {:?}", self.scroll, self.backing, self.backdrop, self.wheel).hash(&mut h);
-        format!("{:?} {:?} {} {:?} {:?} {}", self.ams_mode, self.ams_status, self.krunner_fallback, self.geo.m.sizes, self.sorts, self.dragging_pins).hash(&mut h);
+        // Only what is drawn goes in, so a texture made after a hide still matches the next opening (`Running::prerender_hidden`):
+        // Amalgam's status is drawn only as "unavailable or not", and it changes at every hide and show (the server is
+        // stopped and started again); the search's generation counts every reset, but an empty search with nothing pending
+        // draws the same whatever its count.
+        let ams_unavailable = self.ams_status == AmsAvail::Unavailable;
+        format!("{:?} {} {} {:?} {:?} {}", self.ams_mode, ams_unavailable, self.krunner_fallback, self.geo.m.sizes, self.sorts, self.dragging_pins).hash(&mut h);
         (self.geo.sheet_w, self.geo.sheet_h, self.geo.extra.to_bits(), self.geo.extra_h.to_bits()).hash(&mut h);
         let s = &self.search;
-        (&s.query, s.gen, s.selected, s.pending, s.hits.len(), s.app_filter.as_ref().map(Vec::len)).hash(&mut h);
+        let gen = if s.query.is_empty() && s.hits.is_empty() && s.pending == 0 { 0 } else { s.gen };
+        (&s.query, gen, s.selected, s.pending, s.hits.len(), s.app_filter.as_ref().map(Vec::len)).hash(&mut h);
         // the text field: its cursor, selection, focus and the caret's blink (its scroll follows from these and the text)
         (s.field.cursor, s.field.anchor, s.focus == search::Focus::List, self.caret_on).hash(&mut h);
         self.data.signature().hash(&mut h);
@@ -1542,204 +1223,28 @@ impl Ui {
     }
 }
 
-/// Icons from one named icon theme, cut to the pixel size asked for and kept.
-pub struct Icons {
-    theme: gtk::IconTheme,
-    cache: RefCell<HashMap<(String, i32), Option<Pixbuf>>>,
-    /// While true, a tile / card / result icon that is not in the cache yet is NOT decoded by the drawing: it is drawn
-    /// without its icon and nothing is cached for it (a cached None would mean "this icon does not exist"). The opening
-    /// sets it after `idle = trim` dropped the pixbufs, and decodes the visible icons a few per frame itself
-    /// (`warm.rs`; lib.rs `Running::warm_tick`). The power buttons' and the wheel's named icons are not deferred.
-    defer: std::cell::Cell<bool>,
-}
+// `Icons`, `icon_device_px` and `wrap_lines` live in `normandy_common` (shared with the desktop layer).
+pub use normandy_common::draw::wrap_lines;
+pub use normandy_common::icons::{icon_device_px, Icons};
 
-/// The device px an icon `logical` px wide is cut at: the size half of the icon cache's key. The drawing and the opening's
-/// list of visible icons (`warm::visible_wants`) both use it, so they ask for the same cache entries.
-pub fn icon_device_px(logical: f64, scale: f64) -> i32 {
-    (logical * scale).round() as i32
-}
-
-impl Icons {
-    pub fn new(theme_name: &str) -> Self {
-        // Named right away: asking a new, unnamed IconTheme for its name crashes in the gtk4-rs binding (see
-        // panel/src/bar.rs), so the name is only ever set, never read back.
-        let theme = gtk::IconTheme::new();
-        theme.set_theme_name(Some(theme_name));
-        Self { theme, cache: RefCell::new(HashMap::new()), defer: std::cell::Cell::new(false) }
-    }
-
-    /// Defers (true) or allows again (false) the decoding of missing tile / card / result icons by the drawing (`defer`).
-    pub fn set_defer(&self, on: bool) {
-        self.defer.set(on);
-    }
-
-    pub fn deferring(&self) -> bool {
-        self.defer.get()
-    }
-
-    /// Whether the icon cached as `icon_key` at `px` device px has been looked up already (found or not).
-    pub fn has(&self, icon_key: &str, px: i32) -> bool {
-        self.cache.borrow().contains_key(&(icon_key.to_string(), px))
-    }
-
+/// The launcher's two uses of `Icons` that need its own types (the Apps tab's `Entry`, the opening's `IconWant`).
+pub trait IconsExt {
+    /// `entry`'s icon cut to `px` device pixels (see `Icons::pixbuf_of`).
+    fn pixbuf(&self, entry: &Entry, px: i32) -> Option<Pixbuf>;
     /// Decodes `want`'s icon into the cache now (whatever `defer` says); nothing when it is cached already.
-    pub fn decode(&self, want: &crate::warm::IconWant) {
-        if !self.has(&want.key, want.px) {
-            let _ = self.load(&want.icon, &want.key, want.px);
-        }
-    }
+    fn decode(&self, want: &crate::warm::IconWant);
+}
 
-    /// How many (icon, size) entries the cache holds (the log, the tests).
-    pub fn cached(&self) -> usize {
-        self.cache.borrow().len()
-    }
-
-    /// Starts over with `theme_name` (the same or a switched theme): the pixbufs cut so far are dropped, and the SAME
-    /// `gtk::IconTheme` forgets the themes it has read, so the next lookup reads the theme folders again (a changed, new or
-    /// removed icon file shows). Not a new `gtk::IconTheme`: GTK 4.24 keeps the index of a theme a finalized IconTheme had
-    /// read (about 14 MiB for YAMIS-Citadel + Papirus-Dark, which have no icon-theme.cache), so every reload made that way
-    /// leaked it (scratch/launcher-live, 2026-11-21: `reload_parts_growth`). Setting the search path, even to the same
-    /// folders, is what makes GTK drop the loaded themes (its `do_theme_change`); that path frees them.
-    pub fn reload(&mut self, theme_name: &str) {
-        self.cache.borrow_mut().clear();
-        self.theme.set_theme_name(Some(theme_name));
-        let path = self.theme.search_path();
-        let path: Vec<&std::path::Path> = path.iter().map(|p| p.as_path()).collect();
-        self.theme.set_search_path(&path);
-    }
-
-    /// Drops the decoded pixbufs only (`idle = trim`): the `gtk::IconTheme` keeps the theme index it has read, so the
-    /// next lookup does not read the theme folders again (with no icon-theme.cache, as here, that is one 150 - 230 ms step,
-    /// measured by `warm_costs`). `reload` drops both.
-    pub fn drop_pixels(&self) {
-        self.cache.borrow_mut().clear();
-    }
-
-    /// `named` for the tests (the reload test looks one icon up).
-    #[cfg(test)]
-    pub fn named_for_test(&self, name: &str, px: i32) -> Option<Pixbuf> {
-        self.named(&[name], px)
-    }
-
-    /// The icon theme and the pixbufs cut so far (for the tests that check a dropped `Icons` frees them).
-    #[cfg(test)]
-    pub fn parts_for_test(&self) -> (gtk::IconTheme, Vec<Pixbuf>) {
-        (self.theme.clone(), self.cache.borrow().values().flatten().cloned().collect())
-    }
-
-    /// The first of `names` the theme has, cut to `px` x `px` device pixels (None when the theme has none of them).
-    /// `has_icon` is checked first because `lookup_icon` hands back the "image-missing" fallback for an unknown name.
-    fn named(&self, names: &[&str], px: i32) -> Option<Pixbuf> {
-        let key = (names.join("|"), px);
-        if let Some(hit) = self.cache.borrow().get(&key) {
-            return hit.clone();
-        }
-        let loaded = names.iter().find(|n| self.theme.has_icon(n)).and_then(|n| {
-            let paintable = self.theme.lookup_icon(n, &[], px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
-            paintable.file().and_then(|f| f.path()).and_then(|p| Pixbuf::from_file_at_size(p, px, px).ok())
-        });
-        self.cache.borrow_mut().insert(key, loaded.clone());
-        loaded
-    }
-
+impl IconsExt for Icons {
     fn pixbuf(&self, entry: &Entry, px: i32) -> Option<Pixbuf> {
         self.pixbuf_of(&entry.icon, &entry.icon_key, px)
     }
 
-    /// The icon `icon` (serialised as `icon_key`, the cache key) cut to `px` device pixels; the generic executable icon
-    /// when there is none.
-    /// The file `icon` resolves to at 48 px, with or without KDE's dash fallbacks (for the check that lists what they change).
-    #[cfg(test)]
-    pub fn resolved_path(&self, icon: &gtk::gio::Icon, kde_fallbacks: bool) -> Option<std::path::PathBuf> {
-        let icon = if kde_fallbacks { with_kde_fallbacks(icon) } else { icon.clone() };
-        let paintable = self.theme.lookup_by_gicon(&icon, 48, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty());
-        paintable.file().and_then(|f| f.path())
-    }
-
-    fn pixbuf_of(&self, icon: &Option<gtk::gio::Icon>, icon_key: &str, px: i32) -> Option<Pixbuf> {
-        let key = (icon_key.to_string(), px);
-        if let Some(hit) = self.cache.borrow().get(&key) {
-            return hit.clone();
-        }
-        if self.defer.get() {
-            return None;
-        }
-        self.load(icon, icon_key, px)
-    }
-
-    /// Looks `icon` up in the theme, decodes it at `px` and caches the result (None too: the theme has no such icon).
-    fn load(&self, icon: &Option<gtk::gio::Icon>, icon_key: &str, px: i32) -> Option<Pixbuf> {
-        let key = (icon_key.to_string(), px);
-        let paintable = match icon {
-            Some(icon) => self.theme.lookup_by_gicon(&with_kde_fallbacks(icon), px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty()),
-            None => self.theme.lookup_icon("application-x-executable", &[], px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty()),
-        };
-        let loaded = paintable.file().and_then(|f| f.path()).and_then(|p| Pixbuf::from_file_at_size(p, px, px).ok());
-        self.cache.borrow_mut().insert(key, loaded.clone());
-        loaded
-    }
-}
-
-/// A themed icon looked up the way KDE's KIconLoader does it (what Kickoff and KMenuEdit show): within EACH theme of the
-/// chain, the name and then the name with its last `-part` cut off, again and again (`jetbrains-clion-6a56…-07fa` …
-/// `jetbrains-clion` … `jetbrains`), before the next inherited theme and hicolor last. GTK does the same with a ThemedIcon
-/// "with default fallbacks" (GTK 4 tries every name of the icon in a theme before going to the next theme). Without it,
-/// JetBrains Toolbox's `Icon=jetbrains-clion-<uuid>` fell through to its own hicolor SVG while KDE showed the theme's
-/// jetbrains-clion (owner, 2026-11-21). Not a guess of ours: KDE's rule, so the launcher shows what Kickoff shows.
-/// Icons that are not themed names (a file, bytes) are returned as they are.
-pub fn with_kde_fallbacks(icon: &gtk::gio::Icon) -> gtk::gio::Icon {
-    use gtk::prelude::Cast;
-    let Some(themed) = icon.downcast_ref::<gtk::gio::ThemedIcon>() else { return icon.clone() };
-    let names: Vec<String> = themed.names().iter().map(|n| n.to_string()).collect();
-    let Some(first) = names.first() else { return icon.clone() };
-    let expanded = gtk::gio::ThemedIcon::with_default_fallbacks(first);
-    // any further names the icon already had stay after the first name's fallbacks
-    for name in names.iter().skip(1) {
-        expanded.append_name(name);
-    }
-    expanded.upcast()
-}
-
-/// Splits `text` into at most `max_lines` lines no wider than `max_w` (measured by `width_of`). Words stay whole unless
-/// one alone is too wide; what does not fit is cut off with an ellipsis.
-pub fn wrap_lines(text: &str, max_lines: usize, width_of: &dyn Fn(&str) -> f64, max_w: f64) -> Vec<String> {
-    // `s` shortened (never lengthened) until it, plus an ellipsis if anything was cut, fits.
-    let fit = |s: &str| -> String {
-        if width_of(s) <= max_w {
-            return s.to_string();
-        }
-        let mut out = String::new();
-        for ch in s.chars() {
-            let candidate = format!("{out}{ch}");
-            if width_of(&format!("{candidate}…")) > max_w {
-                break;
-            }
-            out = candidate;
-        }
-        format!("{out}…")
-    };
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if current.is_empty() {
-            current = word.to_string();
-        } else if width_of(&format!("{current} {word}")) <= max_w {
-            current = format!("{current} {word}");
-        } else {
-            lines.push(std::mem::replace(&mut current, word.to_string()));
+    fn decode(&self, want: &crate::warm::IconWant) {
+        if !self.has(&want.key, want.px) {
+            let _ = self.load(&want.icon, &want.key, want.px);
         }
     }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    let overflow = lines.len() > max_lines;
-    lines.truncate(max_lines);
-    let last = lines.len().saturating_sub(1);
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| if overflow && i == last { fit(&format!("{line}…")) } else { fit(&line) })
-        .collect()
 }
 
 /// The two texts of the bottom bar at rest: the count at the left, the tab's sort order at the right (`sorts`, what the
@@ -1934,12 +1439,32 @@ pub fn render_with(cr: &Context, ui: &Ui, layout: &Layout, icons: &Icons, font: 
 /// with `Backdrop::None` the rest stays transparent), then the sheet centred in it (`layout::sheet_offset`). The surface fills
 /// the output whatever the backdrop is (a surface the size of the sheet centres to offset 0).
 #[allow(clippy::too_many_arguments)]
+///
+/// The sheet is drawn onto an image at the device scale first (`sheet_image`, the same drawing the animation's texture
+/// holds) and that image is painted 1:1, instead of drawing straight onto `cr`. GTK records `cr` at scale 1 and replays it
+/// at the output's scale, so text drawn straight onto it gets its letters placed on the scale-1 grid, while the texture's
+/// were placed on the device grid: the text looked different during the opening and at rest (launcher test
+/// `live_and_texture_text`: 76,233 pixels differed at scale 2). The direct drawing stays as the fallback if the image
+/// cannot be made.
+#[allow(clippy::too_many_arguments)]
 pub fn render_in_surface(cr: &Context, ui: &Ui, layout: &Layout, icons: &Icons, font: &str, scale: f64, surface_w: f64, surface_h: f64) {
     draw_backdrop(cr, ui.backdrop, surface_w, surface_h, 1.0);
     let (ox, oy) = ui.sheet_offset((surface_w, surface_h));
     let _ = cr.save();
-    cr.translate(ox, oy);
-    render(cr, ui, layout, icons, font, scale);
+    match sheet_image(ui, layout, icons, font, scale, [false; 2]) {
+        Some(image) => {
+            // on whole device pixels, with no filtering, so the image's pixels are the screen's pixels
+            let snap = |v: f64| (v * scale).round() / scale;
+            if cr.set_source_surface(&image, snap(ox), snap(oy)).is_ok() {
+                cr.source().set_filter(gtk::cairo::Filter::Nearest);
+                let _ = cr.paint();
+            }
+        }
+        None => {
+            cr.translate(ox, oy);
+            render(cr, ui, layout, icons, font, scale);
+        }
+    }
     let _ = cr.restore();
 }
 
@@ -2016,20 +1541,28 @@ pub fn sheet_texture(ui: &Ui, layout: &Layout, icons: &Icons, font: &str, scale:
     sheet_texture_with(ui, layout, icons, font, scale, [false; 2])
 }
 
-/// `sheet_texture` without the bar's emblems marked in `skip_emblems`: the still part of the sheet while an emblem spins.
-pub fn sheet_texture_with(ui: &Ui, layout: &Layout, icons: &Icons, font: &str, scale: f64, skip_emblems: [bool; 2]) -> Option<gtk::gdk::Texture> {
+/// The sheet drawn by cairo straight onto an image at `scale` device px per logical px: what the animation's texture holds
+/// (`sheet_texture_with`) and what the window paints at rest (`render_in_surface`), so the two look the same to the pixel.
+pub fn sheet_image(ui: &Ui, layout: &Layout, icons: &Icons, font: &str, scale: f64, skip_emblems: [bool; 2]) -> Option<gtk::cairo::ImageSurface> {
     use gtk::cairo::{Format, ImageSurface};
-    use gtk::gdk::{MemoryFormat, MemoryTexture};
-    use gtk::prelude::Cast;
     let g = &layout.geo;
     let (w, h) = ((g.sheet_w as f64 * scale).ceil() as i32, (g.sheet_h as f64 * scale).ceil() as i32);
-    let mut surface = ImageSurface::create(Format::ARgb32, w, h).ok()?;
+    let surface = ImageSurface::create(Format::ARgb32, w, h).ok()?;
     surface.set_device_scale(scale, scale);
     {
         let cr = Context::new(&surface).ok()?;
         render_with(&cr, ui, layout, icons, font, scale, skip_emblems);
     }
     surface.flush();
+    Some(surface)
+}
+
+/// `sheet_texture` without the bar's emblems marked in `skip_emblems`: the still part of the sheet while an emblem spins.
+pub fn sheet_texture_with(ui: &Ui, layout: &Layout, icons: &Icons, font: &str, scale: f64, skip_emblems: [bool; 2]) -> Option<gtk::gdk::Texture> {
+    use gtk::gdk::{MemoryFormat, MemoryTexture};
+    use gtk::prelude::Cast;
+    let mut surface = sheet_image(ui, layout, icons, font, scale, skip_emblems)?;
+    let (w, h) = (surface.width(), surface.height());
     let stride = surface.stride() as usize;
     let bytes = gtk::glib::Bytes::from(&*surface.data().ok()?);
     // cairo's ARgb32 is premultiplied, native-endian 32-bit words: B, G, R, A in memory on a little-endian machine
@@ -2717,17 +2250,8 @@ fn draw_bar_content(cr: &Context, g: &Geo, r: Rect, left: &str, right: &str, fon
     text_cy(cr, right, g.sx(821.0 - 2.0), ty, bar_px(g), Align::Right, &fonts.body, TEXT_TITLE);
 }
 
-/// Draws `pixbuf` into `r` at full output resolution: resampled to `r` x `scale` device pixels (cached) and marked with
-/// that scale, because GTK4 hands a draw function a scale-1 context and replays it at the output's scale (the same
-/// trick as `blit` in panel/src/bar.rs).
 fn blit(cr: &Context, pixbuf: &Pixbuf, r: Rect, scale: f64) {
-    let (pw, ph) = ((r.w * scale).round().max(1.0) as i32, (r.h * scale).round().max(1.0) as i32);
-    let Some(surface) = draw::scaled_surface(pixbuf, pw, ph) else { return };
-    surface.set_device_scale(scale, scale);
-    let _ = cr.save();
-    let _ = cr.set_source_surface(&surface, r.x, r.y);
-    let _ = cr.paint();
-    let _ = cr.restore();
+    draw::blit(cr, pixbuf, r.x, r.y, r.w, r.h, scale);
 }
 
 /// The frame alone (panel, strips, plate, bar, rails, emblems; Search's bar) on a transparent surface `scale` x the sheet:
@@ -2752,6 +2276,30 @@ pub fn render_frame_only(g: &Geo, backing: Backing, scale: f64) -> gtk::cairo::I
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texture rendered after a hide is kept for the next opening only if the opening's stamp is the same: a second reset
+    /// of an empty search, and Amalgam going from ready to starting, must not change it; what is drawn still must.
+    #[test]
+    fn the_sheet_stamp_follows_only_what_is_drawn() {
+        let mut ui = Ui::new();
+        ui.search.query = "fire".into();
+        ui.search.reset(); // the hide's reset
+        let after_hide = ui.stamp();
+        ui.search.reset(); // the show's reset raises the counter again
+        assert_eq!(ui.stamp(), after_hide, "an empty search draws the same whatever its count");
+        ui.ams_status = AmsAvail::Ready;
+        let ready = ui.stamp();
+        ui.ams_status = AmsAvail::Starting;
+        assert_eq!(ui.stamp(), ready, "ready and starting look the same");
+        ui.ams_status = AmsAvail::Unavailable;
+        assert_ne!(ui.stamp(), ready, "unavailable dims the search: drawn, so it counts");
+        ui.ams_status = AmsAvail::Starting;
+        ui.search.query = "f".into();
+        let typed = ui.stamp();
+        assert_ne!(typed, after_hide, "a typed letter is drawn");
+        ui.search.gen += 1;
+        assert_ne!(ui.stamp(), typed, "with a query, a new generation (new answers) still counts");
+    }
 
     fn width(s: &str) -> f64 {
         s.chars().count() as f64 * 7.0

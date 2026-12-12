@@ -32,7 +32,7 @@ use data::{Data, Launch};
 use layout::{Action, Geo, Grip, Mode, Target};
 use search::{Event, HitSource, KeyCmd};
 use sheet_area::SheetArea;
-use view::Backing;
+use view::{Backing, IconsExt};
 
 thread_local! {
     /// When the last show was requested, and whether its first frame has been logged yet (the latency log: see `mark`).
@@ -300,6 +300,8 @@ pub const CONTROL_IFACE: &str = "io.github.terminus_star.NormandyLauncher.Contro
 const CONTROL_XML: &str = "<node><interface name='io.github.terminus_star.NormandyLauncher.Control'>\
     <method name='Toggle'/><method name='Show'/><method name='Hide'/><method name='ReloadIcons'/>\
     <method name='SetPanels'><arg type='s' name='panels' direction='in'/></method>\
+    <!-- normandy-panel's own panels, same records as SetPanels; replaces only this list -->\
+    <method name='SetOwnPanels'><arg type='s' name='panels' direction='in'/></method>\
     <method name='Dismiss'><arg type='s' name='why' direction='in'/><arg type='b' name='popup' direction='in'/></method>\
     <method name='PopupClosed'/>\
     <method name='ShowFrom'><arg type='i' name='x' direction='in'/><arg type='i' name='y' direction='in'/><arg type='s' name='output' direction='in'/></method>\
@@ -329,6 +331,17 @@ struct PanelRect {
 thread_local! {
     /// The panels KWin last reported. Kept apart from the window: the script's first push can arrive before the window exists.
     static PANELS: RefCell<Vec<PanelRect>> = const { RefCell::new(Vec::new()) };
+    /// Our own panels (normandy-panel's `SetOwnPanels`): KWin reports layer-shell panels as ordinary untitled windows, so its
+    /// script cannot list them; the panel module knows their rectangles itself and sends them. Kept apart from `PANELS` so
+    /// each sender only ever replaces its own list.
+    static OWN_PANELS: RefCell<Vec<PanelRect>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Every panel the launcher must let clicks through to: KWin's (Plasma's) and our own, in that order.
+fn all_panels() -> Vec<PanelRect> {
+    let mut all = PANELS.with(|p| p.borrow().clone());
+    all.extend(OWN_PANELS.with(|p| p.borrow().clone()));
+    all
 }
 
 /// The panels in a `SetPanels` payload (see `CONTROL_XML`). A record that is not `output, x, y, w, h` with a positive size is
@@ -375,7 +388,10 @@ fn dismiss_allowed(shown_for: Option<std::time::Duration>) -> bool {
 
 /// The plugin name the panels script is loaded under, and where it is (next to the sources, as the tab bar's script is).
 const PANELS_SCRIPT_PLUGIN: &str = "io.github.terminus_star.NormandyLauncherPanels";
-const PANELS_SCRIPT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/kwin-script/panels.js");
+fn panels_script_path() -> String {
+    let dev = concat!(env!("CARGO_MANIFEST_DIR"), "/kwin-script/panels.js");
+    normandy_common::source_path("launcher/kwin-script/panels.js", dev).to_string_lossy().into_owned()
+}
 
 /// Loads launcher/kwin-script/panels.js into KWin and runs it (nothing is installed in KWin's folders). A copy left from a
 /// launcher that was killed is unloaded first: KWin refuses a second script under the same plugin name. Failure only costs
@@ -391,7 +407,7 @@ fn load_panels_script() {
         "/Scripting",
         "org.kde.kwin.Scripting",
         "loadScript",
-        Some(&(PANELS_SCRIPT_PATH, PANELS_SCRIPT_PLUGIN).to_variant()),
+        Some(&(panels_script_path(), PANELS_SCRIPT_PLUGIN).to_variant()),
         None,
         gio::DBusCallFlags::NONE,
         -1,
@@ -684,7 +700,7 @@ struct Drag {
 /// What the window's callbacks share.
 struct State {
     ui: view::Ui,
-    icons: view::Icons,
+    icons: Rc<view::Icons>, // the process-wide one (normandy_common::icons::shared)
     settings: KdeSettings,
     font: String,
     /// Where the pointer last was, in SHEET coordinates (to decide which area a wheel notch scrolls).
@@ -1000,7 +1016,7 @@ impl Running {
         let geometry = monitor.geometry();
         let st = self.state.borrow();
         let (width, height) = self.surface_size(&st);
-        let holes = PANELS.with(|p| panel_holes(&p.borrow(), &connector, (geometry.x(), geometry.y()), (width, height)));
+        let holes = panel_holes(&all_panels(), &connector, (geometry.x(), geometry.y()), (width, height));
         if holes.is_empty() {
             return None;
         }
@@ -1967,7 +1983,8 @@ impl Running {
 
     /// The end of the fold (or a hide with nothing to fold): the blur surface is unmapped (kept, not destroyed) and the window.
     fn unmap(&self) {
-        // the cached sheet (15 MB at 2x) goes with the window; the next opening makes a new one
+        // the cached sheet (~8 MB at 2x, plus its GPU copy) goes with the window; in `idle = resident` a new one for the next
+        // opening is made just below, a moment after the hide (`prerender_hidden`)
         self.sheet_area.set_frame(None);
         self.sheet_area.set_texture(None);
         let mut f = self.fold.get();
@@ -2001,7 +2018,44 @@ impl Running {
                     }
                 }
             });
+        } else {
+            // resident: the next opening's sheet is rendered now, while nobody waits for it, at the same moment trim would run
+            // (GTK has let go of the window's buffers by then). Not when a show came meanwhile: it renders its own.
+            let weak = self.me.borrow().clone();
+            let generation = self.show_gen.get();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+                if let Some(r) = weak.upgrade() {
+                    if r.show_gen.get() == generation {
+                        r.prerender_hidden();
+                    }
+                }
+            });
         }
+    }
+
+    /// `idle = resident`, a moment after a hide: puts the sheet in the state a normal opening starts from (the resets `show`
+    /// makes: Search tab, top of the scroll, nothing hovered or pressed, an empty search, the normal sheet rather than the
+    /// files-only pop-up) and renders its texture now, so that opening's first frame is drawn from it instead of waiting
+    /// ~20 ms for a render. `show` repeats the resets; they change nothing then, the stamp matches (`Ui::stamp` counts only
+    /// what is drawn) and `ensure_texture` keeps this texture. New pins, apps or recent files are still read after the
+    /// opening's first frame (`refresh_data`), which renders again only when something changed. A parked launcher (still
+    /// mapped) is skipped.
+    fn prerender_hidden(self: &Rc<Self>) {
+        if self.window.is_visible() {
+            return;
+        }
+        self.set_files_mode(false);
+        {
+            let mut st = self.state.borrow_mut();
+            st.ui.mode = Mode::Search;
+            st.ui.scroll = [0.0; 3];
+            st.ui.hover = None;
+            st.ui.pressed = None;
+        }
+        self.cancel_search();
+        self.state.borrow_mut().ui.refresh_local();
+        mark("pre-rendering the next opening's sheet (idle = resident)");
+        self.ensure_texture();
     }
 }
 
@@ -2540,6 +2594,17 @@ impl LauncherModule {
         }
     }
 
+    /// normandy-panel reports its own panels (`SetOwnPanels`, same records): only that list is replaced, and the input region
+    /// follows at once.
+    fn set_own_panels(&self, payload: &str) {
+        let panels = parse_panels(payload);
+        eprintln!("normandy-launcher: own panels: {}", if panels.is_empty() { "none".to_string() } else { panels.iter().map(|p| format!("{} {},{} {}x{}", p.output, p.x, p.y, p.w, p.h)).collect::<Vec<_>>().join("; ") });
+        OWN_PANELS.with(|p| *p.borrow_mut() = panels);
+        if let Some(r) = self.running.borrow().as_ref() {
+            r.update_input_region();
+        }
+    }
+
     /// Another window appeared or took over (KWin's script, `Dismiss`): the launcher hides, if it is shown (not folding) and
     /// has been for `DISMISS_GRACE`.
     fn dismiss(&self, why: &str, popup: bool) {
@@ -2615,6 +2680,10 @@ impl LauncherModule {
                                 "SetPanels" => {
                                     let (payload,) = params.get::<(String,)>().unwrap_or_default();
                                     m.set_panels(&payload);
+                                }
+                                "SetOwnPanels" => {
+                                    let (payload,) = params.get::<(String,)>().unwrap_or_default();
+                                    m.set_own_panels(&payload);
                                 }
                                 "Dismiss" => {
                                     let (why, popup) = params.get::<(String, bool)>().unwrap_or_default();
@@ -2829,7 +2898,7 @@ fn build_window(app: &Application) -> Rc<Running> {
     );
     let state = Rc::new(RefCell::new(State {
         ui,
-        icons: view::Icons::new(&settings.icon_theme),
+        icons: normandy_common::icons::shared(&settings.icon_theme),
         font: settings.font_family.clone(),
         settings,
         pointer: (-1.0, -1.0),
@@ -4124,8 +4193,11 @@ impl Running {
             return;
         }
         let mut ctx = self.menu_ctx();
-        // the display's launch context gives a started program its startup notification / activation token
-        ctx.launch_context = Some(WidgetExt::display(&self.window).app_launch_context().upcast::<gio::AppLaunchContext>());
+        // the display's launch context gives a started program its startup notification / activation token; the own scope
+        // keeps what the menus start out of our unit, so a restart or crash of the launcher or the host does not take it along
+        let context = WidgetExt::display(&self.window).app_launch_context();
+        own_scope_for_launched(&context);
+        ctx.launch_context = Some(context.upcast::<gio::AppLaunchContext>());
         let (effects, outcome) = menu::plan(item, &ctx);
         eprintln!("normandy-launcher: menu {request}: chose {:?} ({} effects, {outcome:?})", item.replace('\u{1f}', " | "), effects.len());
         if outcome == menu::Outcome::Close {
@@ -4703,6 +4775,7 @@ fn query_can_hibernate(state: &Rc<RefCell<State>>, area: &DrawingArea) {
 /// started program gets a startup notification / activation token).
 fn launch(window: &ApplicationWindow, what: &Launch) {
     let context = WidgetExt::display(window).app_launch_context();
+    own_scope_for_launched(&context);
     let result = match what {
         Launch::App(app) => {
             if let Some(id) = app.id() {
@@ -4719,6 +4792,40 @@ fn launch(window: &ApplicationWindow, what: &Launch) {
     if let Err(e) = result {
         eprintln!("normandy-launcher: could not launch: {e}");
     }
+}
+
+/// Moves each program `context` starts into a systemd scope of its own, as Kickoff and GNOME Shell do. Otherwise it stays in
+/// the launcher's own unit: System Monitor then counts its memory and network traffic as the launcher's, and systemd stops
+/// it along with the launcher when the launcher exits. A child the program forks before the move stays behind (the same
+/// small race Kickoff has).
+fn own_scope_for_launched(context: &impl IsA<gio::AppLaunchContext>) {
+    context.as_ref().connect_launched(|_, info, platform_data| {
+        // GIO's platform data is an a{sv} dictionary; "pid" is the started program's process id.
+        let pid = glib::VariantDict::new(Some(platform_data)).lookup::<i32>("pid").ok().flatten();
+        let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) else {
+            return;
+        };
+        let unit = app_scope_name(info.id().as_deref(), &glib::uuid_string_random());
+        let properties: Vec<(String, glib::Variant)> = vec![
+            ("PIDs".into(), vec![pid].to_variant()),
+            ("Description".into(), format!("Application launched by normandy-launcher: {}", info.name()).to_variant()),
+            // Gone once its programs exit, failed or not, so failed scopes don't pile up.
+            ("CollectMode".into(), "inactive-or-failed".to_variant()),
+        ];
+        let aux: Vec<(String, Vec<(String, glib::Variant)>)> = Vec::new();
+        let parameters = (unit, "fail".to_string(), properties, aux).to_variant();
+        call(gio::BusType::Session, "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", Some(parameters));
+    });
+}
+
+/// A transient scope's name for a program started from `desktop_id` (`org.kde.dolphin.desktop`), Kickoff's pattern:
+/// `app-<id>-<random>.scope`. Unit names allow only ASCII letters, digits and `:_.-`; anything else becomes `_`, and
+/// `random` (a UUID) loses its dashes.
+fn app_scope_name(desktop_id: Option<&str>, random: &str) -> String {
+    let id = desktop_id.map(|d| d.strip_suffix(".desktop").unwrap_or(d)).filter(|d| !d.is_empty()).unwrap_or("normandy-launcher-child");
+    let id: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || ":_.-".contains(c) { c } else { '_' }).collect();
+    let random: String = random.chars().filter(char::is_ascii_hexdigit).collect();
+    format!("app-{id}-{random}.scope")
 }
 
 /// Tells KDE's activity statistics an application was used (so Kickoff's History / Frequently Used pick it up), the way
@@ -4738,6 +4845,7 @@ fn activation_token(window: &ApplicationWindow) -> Option<String> {
 /// Runs the Exec line of a jump-list action (GIO drops the field codes).
 fn launch_command(window: &ApplicationWindow, commandline: &str, name: &str) {
     let context = WidgetExt::display(window).app_launch_context();
+    own_scope_for_launched(&context);
     match gio::AppInfo::create_from_commandline(commandline, Some(name), gio::AppInfoCreateFlags::NONE) {
         Ok(app) => {
             if let Err(e) = app.launch(&[], Some(&context)) {
@@ -4788,6 +4896,18 @@ mod tests {
     use super::*;
     use gtk::cairo::{Context, Format, ImageSurface};
     use normandy_common::draw;
+
+    #[test]
+    fn app_scope_names_follow_kickoff_and_stay_valid_unit_names() {
+        let uuid = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+        assert_eq!(app_scope_name(Some("org.kde.dolphin.desktop"), uuid), "app-org.kde.dolphin-0f1e2d3c4b5a69788796a5b4c3d2e1f0.scope");
+        assert_eq!(app_scope_name(Some("Prism.desktop"), uuid), "app-Prism-0f1e2d3c4b5a69788796a5b4c3d2e1f0.scope");
+        // Characters systemd refuses in a unit name become '_'.
+        assert_eq!(app_scope_name(Some("my app+1.desktop"), uuid), "app-my_app_1-0f1e2d3c4b5a69788796a5b4c3d2e1f0.scope");
+        // A command or file with no desktop id still gets a name.
+        assert_eq!(app_scope_name(None, uuid), "app-normandy-launcher-child-0f1e2d3c4b5a69788796a5b4c3d2e1f0.scope");
+        assert_eq!(app_scope_name(Some(""), uuid), "app-normandy-launcher-child-0f1e2d3c4b5a69788796a5b4c3d2e1f0.scope");
+    }
 
     /// This process's anonymous memory (RssAnon + VmSwap) in kB, after giving freed heap back (`malloc_trim`), so what is
     /// counted is memory still in use, not glibc keeping freed pages.
@@ -4855,7 +4975,7 @@ mod tests {
         }
         report.push(("Icons::new + render all modes", growth_per_call(n, || render_all(&mut ui, &view::Icons::new(&theme)))));
         {
-            let mut icons = view::Icons::new(&theme);
+            let icons = view::Icons::new(&theme);
             report.push(("Icons::reload only (no render)", growth_per_call(n, || icons.reload(&theme))));
             // the live launcher grew only with a pause between reloads (reload-leak-test.sh sleeps 1 s): the same here
             let slow = |part: &mut dyn FnMut()| {
@@ -4989,7 +5109,7 @@ mod tests {
         let mut ui = view::Ui::new();
         ui.data = Data::load();
         ui.geo = Geo::with_extras(&layout::Metrics::reference(), 388.0, 64.0);
-        let mut icons = view::Icons::new(&settings.icon_theme);
+        let icons = view::Icons::new(&settings.icon_theme);
         let mut reload_and_draw = || {
             icons.reload(&settings.icon_theme);
             let surface = ImageSurface::create(Format::ARgb32, ui.geo.sheet_w, ui.geo.sheet_h).unwrap();
@@ -5029,7 +5149,7 @@ mod tests {
             std::fs::rename(&new, &aside).unwrap();
         }
         let red_of = |p: &gdk_pixbuf::Pixbuf| p.read_pixel_bytes()[0];
-        let mut icons = view::Icons::new("NormandyReloadTest");
+        let icons = view::Icons::new("NormandyReloadTest");
         icons.parts_for_test().0.add_search_path(&root);
         assert_eq!(icons.named_for_test("normandy-probe-changed", 48).map(|p| red_of(&p)), Some(255), "red at first");
         assert!(icons.named_for_test("normandy-probe-new", 48).is_none(), "the new icon is not there yet");
@@ -5069,7 +5189,7 @@ mod tests {
         draw::load_bundled_font();
         let settings = kde_settings::load();
         let font = settings.font_family.clone();
-        let mut icons = view::Icons::new(&settings.icon_theme);
+        let icons = view::Icons::new(&settings.icon_theme);
         let mut ui = view::Ui::new();
         ui.data = Data::load();
         ui.geo = Geo::with_extras(&layout::Metrics::reference(), 388.0, 64.0);
@@ -5131,7 +5251,7 @@ mod tests {
         draw::load_bundled_font();
         let settings = kde_settings::load();
         let font = settings.font_family.clone();
-        let mut icons = view::Icons::new(&settings.icon_theme);
+        let icons = view::Icons::new(&settings.icon_theme);
         let mut ui = view::Ui::new();
         ui.data = Data::load();
         // the owner's launcher.conf: scale 0.75 and the pins at size level 1 (the live log's "icon sizes pins 1")
@@ -5207,7 +5327,7 @@ mod tests {
         let lookup_all = |t: &gtk::IconTheme| -> Vec<std::path::PathBuf> {
             gicons
                 .iter()
-                .filter_map(|i| t.lookup_by_gicon(&view::with_kde_fallbacks(i), px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty()).file().and_then(|f| f.path()))
+                .filter_map(|i| t.lookup_by_gicon(&normandy_common::icons::with_kde_fallbacks(i), px, 1, gtk::TextDirection::None, gtk::IconLookupFlags::empty()).file().and_then(|f| f.path()))
                 .collect()
         };
         let paths = lookup_all(&new_theme());
@@ -5279,6 +5399,28 @@ mod tests {
         assert!(!dismiss_allowed(Some(ms(499))));
         assert!(dismiss_allowed(Some(ms(500))));
         assert!(dismiss_allowed(Some(ms(60_000))));
+    }
+
+    #[test]
+    fn our_own_panels_join_kwins_and_each_list_is_replaced_on_its_own() {
+        let kwin = parse_panels("eDP-1\u{1f}0\u{1f}760\u{1f}1280\u{1f}40");
+        let ours = parse_panels("eDP-1\u{1f}0\u{1f}0\u{1f}1280\u{1f}30\u{1e}eDP-1\u{1f}1228\u{1f}250\u{1f}52\u{1f}300");
+        PANELS.with(|p| *p.borrow_mut() = kwin.clone());
+        OWN_PANELS.with(|p| *p.borrow_mut() = ours.clone());
+        assert_eq!(all_panels().len(), 3, "KWin's one and our two");
+        // a new KWin list does not drop ours, and an empty one of ours does not drop KWin's
+        PANELS.with(|p| *p.borrow_mut() = Vec::new());
+        assert_eq!(all_panels(), ours);
+        PANELS.with(|p| *p.borrow_mut() = kwin.clone());
+        OWN_PANELS.with(|p| *p.borrow_mut() = Vec::new());
+        assert_eq!(all_panels(), kwin);
+        // both lists cut holes on the same output
+        OWN_PANELS.with(|p| *p.borrow_mut() = ours);
+        let holes = panel_holes(&all_panels(), "eDP-1", (0, 0), (1280, 800));
+        assert_eq!(holes.len(), 3);
+        assert!(CONTROL_XML.contains("<method name='SetOwnPanels'><arg type='s' name='panels' direction='in'/></method>"));
+        PANELS.with(|p| p.borrow_mut().clear());
+        OWN_PANELS.with(|p| p.borrow_mut().clear());
     }
 
     #[test]
@@ -5612,6 +5754,91 @@ mod tests {
             assert!(settle(m, 2000) > m, "a watched single file is heard");
         })
         .unwrap();
+    }
+
+    /// The two routes text takes at the owner's scale 2, compared pixel by pixel. Live (at rest): GTK records the draw
+    /// function's cairo calls on a scale-1 recording surface and replays them at scale 2; texture (during the animation):
+    /// cairo draws straight onto a scale-2 image (`view::sheet_texture`). Prints the differing pixels with cairo's default
+    /// font options and with glyph positions not rounded to the grid (hint metrics off), which is what a fix would set.
+    /// `cargo test --release -p normandy-launcher --lib -- --ignored --nocapture --test-threads=1 live_and_texture_text`
+    #[test]
+    #[ignore]
+    fn live_and_texture_text() {
+        use gtk::cairo::{Content, FontOptions, HintMetrics, HintStyle, RecordingSurface};
+        gtk::init().expect("GTK needs a display for the icon theme");
+        draw::load_bundled_font();
+        let settings = kde_settings::load();
+        let icons = view::Icons::new(&settings.icon_theme);
+        let mut ui = view::Ui::new();
+        ui.data = Data::load();
+        ui.mode = Mode::Search;
+        ui.geo = Geo::with_extras(&layout::Metrics::reference(), 388.0, 64.0);
+        let layout = ui.layout();
+        let font = settings.font_family.clone();
+        let scale = 2.0;
+        let (w, h) = ((ui.geo.sheet_w as f64 * scale).ceil() as i32, (ui.geo.sheet_h as f64 * scale).ceil() as i32);
+        let draw = |options: Option<(HintMetrics, HintStyle)>, recorded: bool| -> Vec<u8> {
+            let mut out = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+            out.set_device_scale(scale, scale);
+            let paint = |cr: &Context| {
+                if let Some((m, s)) = options {
+                    let mut o = FontOptions::new().unwrap();
+                    o.set_hint_metrics(m);
+                    o.set_hint_style(s);
+                    cr.set_font_options(&o);
+                }
+                view::render(cr, &ui, &layout, &icons, &font, scale);
+            };
+            if recorded {
+                let rec = RecordingSurface::create(Content::ColorAlpha, None).unwrap();
+                paint(&Context::new(&rec).unwrap());
+                let cr = Context::new(&out).unwrap();
+                cr.set_source_surface(&rec, 0.0, 0.0).unwrap();
+                let _ = cr.paint();
+            } else {
+                paint(&Context::new(&out).unwrap());
+            }
+            out.flush();
+            let data = out.data().unwrap().to_vec();
+            data
+        };
+        let differing = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+        for (name, options) in [
+            ("cairo defaults", None),
+            ("hint metrics off", Some((HintMetrics::Off, HintStyle::Default))),
+            ("hint metrics off, hint style none", Some((HintMetrics::Off, HintStyle::None))),
+        ] {
+            let (live, texture) = (draw(options, true), draw(options, false));
+            // what ships now: `render_in_surface` paints `sheet_image` (recorded, then replayed at 2x, as GTK does)
+            if options.is_none() {
+                let rec = RecordingSurface::create(Content::ColorAlpha, None).unwrap();
+                view::render_in_surface(&Context::new(&rec).unwrap(), &ui, &layout, &icons, &font, scale, ui.geo.sheet_w as f64, ui.geo.sheet_h as f64);
+                let mut out = ImageSurface::create(Format::ARgb32, w, h).unwrap();
+                out.set_device_scale(scale, scale);
+                let cr = Context::new(&out).unwrap();
+                cr.set_source_surface(&rec, 0.0, 0.0).unwrap();
+                let _ = cr.paint();
+                drop(cr);
+                out.flush();
+                let shipped = out.data().unwrap().to_vec();
+                println!("shipped (at rest = the texture's image): {} of {} pixels differ from the texture", differing(&shipped, &texture), w * h);
+            }
+            // where the differing pixels are (in 100 x 100 device-px blocks) and how big the largest difference is
+            let stride = (w * 4) as usize;
+            let mut blocks = std::collections::BTreeMap::new();
+            let mut max = 0u8;
+            for (i, (x, y)) in live.chunks(4).zip(texture.chunks(4)).enumerate() {
+                if x != y {
+                    let (px, py) = ((i * 4 % stride) / 4, i * 4 / stride);
+                    *blocks.entry((py / 100, px / 100)).or_insert(0usize) += 1;
+                    max = max.max(x.iter().zip(y).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+                }
+            }
+            let mut top: Vec<_> = blocks.into_iter().collect();
+            top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            println!("  largest channel difference {max}; busiest 100 px blocks (row, col): {:?}", &top[..top.len().min(6)]);
+            println!("{name}: live (recorded at 1x, replayed at 2x) vs texture (drawn at 2x): {} of {} pixels differ", differing(&live, &texture), w * h);
+        }
     }
 
     /// The scroll animation, drawn: 8 frames of the opening (0, 30, 60, 90, 120, 160, 220, 350 ms) and 4 of the closing (from a
