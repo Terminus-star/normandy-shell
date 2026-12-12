@@ -1,0 +1,57 @@
+#!/bin/bash
+# steam-gs-launch — start one Steam game through a gamescope Big Picture session.
+#
+#   steam-gs-launch GAMEID
+#
+# GAMEID is what steam://rungameid/ takes: a Steam appid, or the 64-bit game id
+# of a non-Steam shortcut (sync-steam-desktop computes it). Used as the Exec of
+# the .desktop entries sync-steam-desktop maintains, so games found in the
+# launcher's search start in gamescope instead of desktop Steam.
+#
+# Steam is single-instance. So:
+#   Steam not running -> start the gamescope session with the game queued on
+#                        Steam's command line; Big Picture comes up and launches it.
+#   Steam running     -> hand the game to the running client, wherever it runs.
+#                        If that is desktop Steam the game starts outside gamescope
+#                        this once: restarting Steam behind the user's back would
+#                        interrupt downloads and other games, so it is not done.
+#
+# The gamescope session itself is started by a separate script, steam-bigpicture
+# (from wine-hidpi), called as an ordinary command. It must accept Steam's
+# arguments in SBP_STEAM_ARGS.
+#
+# Env:
+#   STEAM_GS_BIGPICTURE=path   the session script to run. Default: steam-bigpicture
+#                              on PATH, else ~/.local/share/wine-hidpi/steam-bigpicture.
+
+set -uo pipefail
+
+id="${1:-}"
+case "$id" in
+    ''|*[!0-9]*)
+        echo "usage: steam-gs-launch GAMEID   (digits only, as in steam://rungameid/GAMEID)" >&2
+        exit 2
+        ;;
+esac
+url="steam://rungameid/$id"
+
+# Any Steam client counts: a second one would only hand off to it anyway.
+if pgrep -x steam >/dev/null 2>&1; then
+    exec steam "$url"
+fi
+
+session="${STEAM_GS_BIGPICTURE:-}"
+if [ -z "$session" ]; then
+    session=$(command -v steam-bigpicture 2>/dev/null || true)
+    [ -n "$session" ] || session=~/.local/share/wine-hidpi/steam-bigpicture
+fi
+if [ ! -x "$session" ]; then
+    echo "steam-gs-launch: no gamescope session script found ($session);" >&2
+    echo "  set STEAM_GS_BIGPICTURE, or starting the game in normal Steam instead." >&2
+    exec steam "$url"
+fi
+
+# steam-bigpicture splits SBP_STEAM_ARGS into the Steam client's argv, so the URL
+# rides along after its usual flags.
+export SBP_STEAM_ARGS="${SBP_STEAM_ARGS:--steamos3 -gamepadui} $url"
+exec "$session"

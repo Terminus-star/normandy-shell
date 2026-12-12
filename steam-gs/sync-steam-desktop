@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""sync-steam-desktop -- make every installed Steam game and non-Steam shortcut
+searchable in the desktop launcher, and start it through steam-gs-launch
+(the gamescope Big Picture session) instead of desktop Steam.
+
+    sync-steam-desktop             apply
+    sync-steam-desktop --dry-run   print what would change, write nothing
+    sync-steam-desktop --self-test check the shortcuts.vdf reader, write nothing
+
+For each game:
+  * an entry already in ~/.local/share/applications that launches it (Steam's own
+    "Add desktop shortcut" files run `steam steam://rungameid/ID`) keeps its name
+    and icon; only its Exec= line is pointed at steam-gs-launch. The original is
+    copied once to ~/.local/share/steam-gs/desktop-backup/ before the first change.
+  * a game without one gets steam-gs-<ID>.desktop, with Steam's icon if Steam has
+    one in the icon theme (steam_icon_<ID>), a non-Steam shortcut's own icon file,
+    or the generic steam icon.
+
+Run it again after installing games or adding shortcuts in Steam; it is idempotent.
+Steam's own "Add desktop shortcut" is the way to get a game's full-size icon: it
+writes the icon set, and the next sync rewires that entry.
+"""
+import glob
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+HOME = os.path.expanduser('~')
+STEAM = os.path.join(HOME, '.local/share/Steam')
+APPS = os.path.join(HOME, '.local/share/applications')
+# shortcut: assumes the desktop folder is ~/Desktop; read `xdg-user-dir DESKTOP` if it is ever localised or moved.
+DESKTOP = os.path.join(HOME, 'Desktop')
+ICONS = os.path.join(HOME, '.local/share/icons/hicolor')
+HERE = os.path.dirname(os.path.realpath(__file__))
+LAUNCH = os.path.join(HERE, 'steam-gs-launch')
+BACKUP = os.path.join(HOME, '.local/share/steam-gs/desktop-backup')
+CACHE = os.path.join(STEAM, 'appcache/librarycache')
+ICON_DIR = os.path.join(HOME, '.local/share/steam-gs/icons')
+PNG_SIG = b'\x89PNG\r\n\x1a\n'
+
+# Not games: runtimes, compatibility tools, and utilities you would not start through Big Picture.
+SKIP_NAME = re.compile(r'Proton|Steam Linux Runtime|Steamworks|SteamVR|Legacy Steam Runtime|Redistributable', re.I)
+SKIP_APPID = {'993090', '431960', '1777510'}   # Lossless Scaling, Wallpaper Engine, Game Pauser
+
+
+# --- Steam data ------------------------------------------------------------------
+
+def installed_games():
+    """{appid: name} from every library's appmanifest, skipping tools."""
+    try:
+        vdf = open(os.path.join(STEAM, 'steamapps/libraryfolders.vdf'), errors='replace').read()
+    except OSError:
+        return {}
+    games = {}
+    for lib in re.findall(r'"path"\s+"([^"]+)"', vdf):
+        for m in glob.glob(os.path.join(lib, 'steamapps', 'appmanifest_*.acf')):
+            try:
+                t = open(m, errors='replace').read()
+            except OSError:
+                continue
+            a = re.search(r'"appid"\s+"(\d+)"', t)
+            n = re.search(r'"name"\s+"([^"]*)"', t)
+            if a and n and a.group(1) not in SKIP_APPID and not SKIP_NAME.search(n.group(1)):
+                games[a.group(1)] = n.group(1)
+    return games
+
+
+def parse_binary_vdf(data):
+    """Steam's binary KeyValues: 0x00 nested map, 0x01 string, 0x02 int32, 0x08 end of map.
+    Returns a dict; keys lower-cased (Steam writes both AppName and appname)."""
+    pos = 0
+
+    def cstr():
+        nonlocal pos
+        end = data.index(b'\x00', pos)
+        s = data[pos:end].decode('utf-8', errors='replace')
+        pos = end + 1
+        return s
+
+    def read_map():
+        nonlocal pos
+        out = {}
+        while pos < len(data):
+            t = data[pos]
+            pos += 1
+            if t == 0x08:
+                return out
+            key = cstr().lower()
+            if t == 0x00:
+                out[key] = read_map()
+            elif t == 0x01:
+                out[key] = cstr()
+            elif t == 0x02:
+                out[key] = struct.unpack_from('<i', data, pos)[0]
+                pos += 4
+            elif t == 0x07:                      # uint64, seldom used; skip its value
+                pos += 8
+            else:
+                raise ValueError(f'unknown binary VDF type 0x{t:02x} at byte {pos - 1}')
+        return out
+
+    return read_map()
+
+
+def shortcut_gameid(appid32):
+    """steam://rungameid/ id of a non-Steam shortcut: the 32-bit appid in the top half,
+    0x02000000 (the 'shortcut' game type) in the bottom half."""
+    return ((appid32 & 0xFFFFFFFF) << 32) | 0x02000000
+
+
+def non_steam_shortcuts():
+    """{gameid: (name, icon_path_or_None)} from every user's shortcuts.vdf."""
+    out = {}
+    for f in glob.glob(os.path.join(STEAM, 'userdata', '*', 'config', 'shortcuts.vdf')):
+        try:
+            root = parse_binary_vdf(open(f, 'rb').read())
+        except (OSError, ValueError) as e:
+            print(f'sync-steam-desktop: skipping {f}: {e}', file=sys.stderr)
+            continue
+        for sc in root.get('shortcuts', {}).values():
+            if not isinstance(sc, dict) or 'appid' not in sc:
+                continue
+            name = sc.get('appname', '').strip()
+            if not name:
+                continue
+            icon = sc.get('icon', '').strip().strip('"')
+            out[str(shortcut_gameid(sc['appid']))] = (name, icon if icon and os.path.isfile(icon) else None)
+    return out
+
+
+# --- desktop entries -------------------------------------------------------------
+
+def existing_entries(folder=APPS):
+    """{gameid: path} of .desktop files in folder that already launch a game, by Steam or by us."""
+    found = {}
+    for path in glob.glob(os.path.join(folder, '*.desktop')):
+        try:
+            text = open(path, errors='replace').read()
+        except OSError:
+            continue
+        m = re.search(r'^Exec=.*?(?:steam://rungameid/|steam-gs-launch )(\d+)', text, re.M)
+        if m:
+            # Prefer Steam's own entry over one we generated, so a game never shows twice.
+            if m.group(1) not in found or os.path.basename(found[m.group(1)]).startswith('steam-gs-'):
+                found[m.group(1)] = path
+    return found
+
+
+def hide_generated_duplicate(gameid, kept, dry):
+    """A game whose Steam-made entry now exists may still have our older steam-gs-<ID>.desktop;
+    mark ours NoDisplay=true so the game is listed once (hidden, not deleted)."""
+    ours = os.path.join(APPS, f'steam-gs-{gameid}.desktop')
+    if os.path.realpath(kept) == os.path.realpath(ours) or not os.path.exists(ours):
+        return False
+    text = open(ours, errors='replace').read()
+    if re.search(r'^NoDisplay=true$', text, re.M):
+        return False
+    if not dry:
+        with open(ours + '.tmp', 'w') as f:
+            f.write(text.rstrip('\n') + '\nNoDisplay=true\n')
+        os.replace(ours + '.tmp', ours)
+    return True
+
+
+def largest_png(data):
+    """(png_bytes, width) of the biggest image in a PNG, or in an ICO's PNG frames; None otherwise.
+    shortcut: ICO frames stored as BMP are ignored; add a BMP->PNG step if a custom icon needs it."""
+    if data[:8] == PNG_SIG:
+        return data, struct.unpack('>I', data[16:20])[0]
+    if data[:4] != b'\x00\x00\x01\x00':
+        return None
+    best = None
+    for i in range(struct.unpack_from('<H', data, 4)[0]):
+        size, offset = struct.unpack_from('<II', data, 6 + 16 * i + 8)   # ICONDIRENTRY: ..., bytes, offset
+        frame = data[offset:offset + size]
+        if frame[:8] == PNG_SIG:
+            width = struct.unpack('>I', frame[16:20])[0]
+            if best is None or width > best[1]:
+                best = (frame, width)
+    return best
+
+
+def custom_icon(gameid, dry):
+    """Path of the icon you set for a Steam game with Decky's SteamGridDB plugin, or None.
+    The plugin overwrites Steam's cached client icon, librarycache/<ID>/<sha1>.jpg (as PNG or ICO
+    despite the name); Steam's stock one there is a JPEG, which largest_png already rejects, so any
+    PNG or ICO counts, whatever its size (16 px pixel art such as CrossCode's is a real choice; checked
+    2026-12-12: all 412 stock icons in librarycache are JPEG, the 3 custom ones PNG or ICO)."""
+    best = None
+    for f in glob.glob(os.path.join(CACHE, gameid, '*.jpg')):
+        if not re.fullmatch(r'[0-9a-f]{40}\.jpg', os.path.basename(f)):
+            continue
+        try:
+            got = largest_png(open(f, 'rb').read())
+        except (OSError, struct.error):
+            continue
+        if got and (best is None or got[1] > best[1]):
+            best = got
+    if best is None:
+        return None
+    out = os.path.join(ICON_DIR, f'{gameid}.png')
+    if not dry and not (os.path.exists(out) and open(out, 'rb').read() == best[0]):
+        os.makedirs(ICON_DIR, exist_ok=True)
+        with open(out + '.tmp', 'wb') as f:
+            f.write(best[0])
+        os.replace(out + '.tmp', out)
+    return out
+
+
+def has_theme_icon(name):
+    return any(glob.glob(os.path.join(ICONS, '*', 'apps', name + '.png')))
+
+
+def desktop_escape(s):
+    return s.replace('\\', '\\\\').replace('\n', ' ')
+
+
+def rewire(path, gameid, icon, dry, backup_dir=BACKUP):
+    """Point an existing entry's Exec= at steam-gs-launch, and its Icon= at your custom icon
+    when there is one; leave everything else alone."""
+    text = open(path, errors='replace').read()
+    wanted = {'Exec=': f'Exec={LAUNCH} {gameid}'}
+    if icon:
+        wanted['Icon='] = f'Icon={icon}'
+    lines = text.splitlines()
+    changed = False
+    in_main = False
+    for i, line in enumerate(lines):
+        if line.startswith('['):
+            in_main = line.strip() == '[Desktop Entry]'
+        elif in_main and line[:5] in wanted and line != wanted[line[:5]]:
+            lines[i] = wanted[line[:5]]
+            changed = True
+    if not changed:
+        return 'ok'
+    if not dry:
+        os.makedirs(backup_dir, exist_ok=True)
+        backup = os.path.join(backup_dir, os.path.basename(path))
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+        with open(path + '.tmp', 'w') as f:
+            f.write('\n'.join(lines) + '\n')
+        shutil.copymode(path, path + '.tmp')   # KDE runs desktop-folder shortcuts only if they stay executable
+        os.replace(path + '.tmp', path)
+    return 'rewired'
+
+
+def create(gameid, name, icon, dry):
+    path = os.path.join(APPS, f'steam-gs-{gameid}.desktop')
+    body = (
+        '[Desktop Entry]\n'
+        '# Written by sync-steam-desktop (steam-gs); rerun it rather than editing.\n'
+        'Type=Application\n'
+        f'Name={desktop_escape(name)}\n'
+        'Comment=Play in Steam Big Picture (gamescope)\n'
+        f'Exec={LAUNCH} {gameid}\n'
+        f'Icon={icon}\n'
+        'Terminal=false\n'
+        'Categories=Game;\n'
+    )
+    if not dry:
+        with open(path + '.tmp', 'w') as f:
+            f.write(body)
+        os.replace(path + '.tmp', path)
+    return path
+
+
+def sync(dry):
+    games = {gid: (name, None) for gid, name in installed_games().items()}
+    steam_ids = set(games)
+    games.update(non_steam_shortcuts())
+    entries = existing_entries()
+    counts = {'ok': 0, 'rewired': 0, 'created': 0}
+    customs = {}
+    for gid, (name, own_icon) in sorted(games.items(), key=lambda kv: kv[1][0].lower()):
+        custom = custom_icon(gid, dry) if gid in steam_ids else None
+        customs[gid] = custom
+        if custom:
+            print(f'custom icon: {name}  ({custom})')
+        if gid in entries:
+            state = rewire(entries[gid], gid, custom, dry)
+            counts[state] += 1
+            if state != 'ok':
+                print(f'{"would rewire" if dry else "rewired"}: {name}  ({os.path.basename(entries[gid])})')
+            if hide_generated_duplicate(gid, entries[gid], dry):
+                print(f'{"would hide" if dry else "hid"}: steam-gs-{gid}.desktop (Steam\'s own entry now exists)')
+            continue
+        icon = custom or (f'steam_icon_{gid}' if has_theme_icon(f'steam_icon_{gid}') else (own_icon or 'steam'))
+        create(gid, name, icon, dry)
+        counts['created'] += 1
+        if icon != 'steam':
+            note = ''
+        elif gid in steam_ids:
+            note = '  [generic icon: add a desktop shortcut in Steam, then rerun]'
+        else:
+            note = "  [generic icon: set an icon in the shortcut's Properties in Steam, then rerun]"
+        print(f'{"would create" if dry else "created"}: {name}  (steam-gs-{gid}.desktop){note}')
+    # Shortcuts on the desktop: rewire those that exist (Steam's "Add desktop shortcut" puts them
+    # there); none are created, so the desktop holds only the games you chose.
+    for gid, path in existing_entries(DESKTOP).items():
+        if gid not in games:
+            continue
+        icon = customs.get(gid) or (f'steam_icon_{gid}' if has_theme_icon(f'steam_icon_{gid}') else None)
+        state = rewire(path, gid, icon, dry, backup_dir=os.path.join(BACKUP, 'Desktop'))
+        counts[state] += 1
+        if state != 'ok':
+            print(f'{"would rewire" if dry else "rewired"}: {games[gid][0]}  (~/Desktop/{os.path.basename(path)})')
+    if not dry:
+        subprocess.run(['update-desktop-database', APPS], stderr=subprocess.DEVNULL, check=False)
+        # KDE's menu and search read their own cache (ksycoca), not the files; rebuild it.
+        if shutil.which('kbuildsycoca6'):
+            subprocess.run(['kbuildsycoca6'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    print(f'sync-steam-desktop: {counts["created"]} created, {counts["rewired"]} rewired, '
+          f'{counts["ok"]} already up to date{" (dry run, nothing written)" if dry else ""}')
+
+
+def self_test():
+    """Checks the two parts that are easy to get subtly wrong. Writes nothing."""
+    def kv_str(k, v):
+        return b'\x01' + k.encode() + b'\x00' + v.encode() + b'\x00'
+
+    def kv_int(k, v):
+        return b'\x02' + k.encode() + b'\x00' + struct.pack('<i', v)
+
+    blob = (b'\x00shortcuts\x00'
+            b'\x000\x00' + kv_int('appid', -1071371060) + kv_str('AppName', 'Stellar Blade')
+            + kv_str('icon', '') + b'\x00tags\x00' + kv_str('0', 'fav') + b'\x08' + b'\x08'
+            b'\x08\x08')
+    root = parse_binary_vdf(blob)
+    sc = root['shortcuts']['0']
+    assert sc['appname'] == 'Stellar Blade', sc
+    assert sc['tags'] == {'0': 'fav'}, sc
+    # The game id Steam itself used for this shortcut, as seen in its launch logs.
+    assert shortcut_gameid(sc['appid']) == 13845240409162252288, shortcut_gameid(sc['appid'])
+    assert shortcut_gameid(-1071371060) == 13845240409162252288
+
+    # ICO as the SteamGridDB plugin writes it: small BMP frames plus one big PNG frame.
+    def fake_png(w):
+        return PNG_SIG + struct.pack('>I4sII', 13, b'IHDR', w, w) + b'rest'
+    bmp, png = b'BMPDATA!', fake_png(256)
+    head = struct.pack('<HHH', 0, 1, 2)
+    off = len(head) + 2 * 16
+    ent1 = struct.pack('<BBBBHHII', 48, 48, 0, 0, 1, 32, len(bmp), off)
+    ent2 = struct.pack('<BBBBHHII', 0, 0, 0, 0, 1, 32, len(png), off + len(bmp))
+    assert largest_png(head + ent1 + ent2 + bmp + png) == (png, 256)
+    assert largest_png(fake_png(32)) == (fake_png(32), 32)
+    assert largest_png(b'\xff\xd8\xff\xe0 jpeg') is None
+    print('sync-steam-desktop: self-test passed')
+
+
+if __name__ == '__main__':
+    if '--self-test' in sys.argv:
+        self_test()
+    else:
+        sync(dry='--dry-run' in sys.argv)
