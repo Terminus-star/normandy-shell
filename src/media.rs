@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::compositor::{self, WindowHint};
@@ -1126,6 +1126,11 @@ impl MediaState {
         !members.iter().any(|p| p.supports_loop()) && self.timing_members().iter().any(|p| p.can_seek && p.length_us > 0)
     }
 
+    /// Whether any playback has a HUD-run loop switched on: only then does the soft-loop clock need to run.
+    pub fn soft_loop_on(&self) -> bool {
+        self.players.iter().any(|p| p.soft_loop)
+    }
+
     /// The loops the HUD runs itself that have reached the end of the video and must jump back to
     /// the start now, as (bus name of the entry to seek, its track id, its position). Covers every
     /// playback, selected or not: a second tab keeps looping while another one is shown.
@@ -1621,8 +1626,10 @@ pub struct Media {
     /// The entry a Play was sent to while its tab is asleep, loading or being woken, until it plays, gives up or is
     /// declared dead (`watch_start`). While set, the owner keeps the widget popped up and the entry selected.
     waiting: RefCell<Option<String>>,
-    /// The soft-loop clock (see `start`), kept so `shutdown` can remove it.
+    /// The soft-loop clock (`ensure_soft_loop_timer`), kept so `shutdown` can remove it. Only runs while a HUD-run loop is on.
     soft_loop_timer: RefCell<Option<glib::SourceId>>,
+    /// This client itself, weakly, so a method can start a timer that calls back into it.
+    me: Weak<Media>,
 }
 
 impl Media {
@@ -1649,7 +1656,7 @@ impl Media {
     /// session bus (the widget then just shows "No player").
     pub fn start(on_change: impl Fn() + 'static) -> Option<Rc<Self>> {
         let connection = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
-        let media = Rc::new(Self {
+        let media = Rc::new_cyclic(|me| Self {
             connection,
             state: RefCell::new(MediaState::default()),
             on_change: Box::new(on_change),
@@ -1657,19 +1664,11 @@ impl Media {
             dead_press: Cell::new(false),
             waiting: RefCell::new(None),
             soft_loop_timer: RefCell::new(None),
+            me: me.clone(),
         });
         media.subscribe();
         media.discover();
-        // The HUD-run loop needs a clock; a weak reference so this timer never keeps `Media` alive.
-        let weak = Rc::downgrade(&media);
-        let timer = glib::timeout_add_local(Duration::from_millis(SOFT_LOOP_TICK_MS), move || match weak.upgrade() {
-            Some(media) => {
-                media.soft_loop_tick();
-                glib::ControlFlow::Continue
-            }
-            None => glib::ControlFlow::Break,
-        });
-        *media.soft_loop_timer.borrow_mut() = Some(timer);
+        // No soft-loop clock yet: `toggle_soft_loop` starts it when a HUD-run loop is switched on.
         Some(media)
     }
 
@@ -1734,7 +1733,32 @@ impl Media {
                 st.players[i].soft_jump = None;
             }
         }
+        if self.state.borrow().soft_loop_on() {
+            self.ensure_soft_loop_timer();
+        }
         self.changed();
+    }
+
+    /// Starts the soft-loop clock unless it runs: every SOFT_LOOP_TICK_MS it jumps the playbacks whose HUD-run loop reached
+    /// the end (`soft_loop_tick`), and it stops by itself once no playback has one (switched off, or a different video ended
+    /// it, see `apply_metadata`), so an idle HUD has no 4-a-second wakeup. A weak reference: it never keeps `Media` alive.
+    fn ensure_soft_loop_timer(&self) {
+        if self.soft_loop_timer.borrow().is_some() {
+            return;
+        }
+        let weak = self.me.clone();
+        let timer = glib::timeout_add_local(Duration::from_millis(SOFT_LOOP_TICK_MS), move || {
+            let Some(media) = weak.upgrade() else { return glib::ControlFlow::Break };
+            media.soft_loop_tick();
+            if media.state.borrow().soft_loop_on() {
+                glib::ControlFlow::Continue
+            } else {
+                // returning Break ends the source; forget its id so `shutdown` does not remove it a second time
+                *media.soft_loop_timer.borrow_mut() = None;
+                glib::ControlFlow::Break
+            }
+        });
+        *self.soft_loop_timer.borrow_mut() = Some(timer);
     }
 
     /// Runs every SOFT_LOOP_TICK_MS: jumps the playbacks whose HUD-run loop reached the end back to 0.
@@ -3409,7 +3433,9 @@ mod tests {
         assert!(!st.loop_playlist_available());
         assert!(st.soft_loop_due().is_empty());
 
+        assert!(!st.soft_loop_on(), "no HUD-run loop: the soft-loop clock does not run");
         st.players[0].soft_loop = true;
+        assert!(st.soft_loop_on(), "one switched on: the clock runs");
         assert_eq!(st.current_view().unwrap().loop_mode, Some(Loop::Track), "on");
         assert!(st.soft_loop_due().is_empty(), "far from the end");
 

@@ -117,7 +117,8 @@ function pushState() {
         // w.output.name is the connector string ("eDP-1", "HDMI-A-1", ...) — confirmed
         // empirically to match GDK's own Monitor.connector() exactly, which is how the
         // Rust side pairs each window up with the gtk4-layer-shell bar for that output.
-        records.push([w.internalId, w.caption, w.active ? "1" : "0", w.output.name].join(US));
+        // 5th field (added for the wallpaper): maximized in both directions (KWin MaximizeMode 3 = MaximizeFull).
+        records.push([w.internalId, w.caption, w.active ? "1" : "0", w.output.name, w.maximizeMode === 3 ? "1" : "0"].join(US));
     }
     var fsList = Object.keys(fullscreenOutputs).join(US);
     var payload = [switched ? "S" : "-", fsList].concat(records).join(RS);
@@ -132,6 +133,8 @@ function pushState() {
     // call simply fails and nothing else happens.
     callDBus(HUD_SERVICE, HUD_PATH, HUD_IFACE, "UpdateWindows", payload, function () {});
     callDBus(SHELL_SERVICE, SHELL_PATH, SHELL_IFACE, "UpdateWindows", payload, function () {});
+    // normandy-wallpaper (wallpaper/) pauses its video per output from this report; fails silently when it is not running.
+    callDBus("io.github.terminus_star.NormandyWallpaper", "/io/github/terminus_star/NormandyWallpaper/Windows", "io.github.terminus_star.NormandyWallpaper.Windows", "UpdateWindows", payload, function () {});
     // normandy-notify (notify/dbus/io.github.terminus_star.NormandyNotify.xml, UpdateWindows) keeps its popups off a fullscreen output.
     // No .service file exists for the name, so the call cannot start anything; when it is absent the call just fails.
     callDBus("io.github.terminus_star.NormandyNotify", "/io/github/terminus_star/NormandyNotify", "io.github.terminus_star.NormandyNotify", "UpdateWindows", payload, function () {});
@@ -170,6 +173,8 @@ function hookWindow(w) {
     w.fullScreenChanged.connect(pushState);
     // Minimizing or restoring a window changes both lists above (fullscreen check, isRealAppWindow).
     w.minimizedChanged.connect(pushState);
+    // Maximizing or restoring (the wallpaper's "maximized" pause mode).
+    w.maximizedChanged.connect(pushState);
 }
 
 workspace.windowAdded.connect(function (w) {
@@ -187,6 +192,16 @@ var initial = workspace.windowList();
 for (var i = 0; i < initial.length; i++) {
     hookWindow(initial[i]);
 }
+
+// The top-right screen corner pops the HUD's media widget up (where the widget lies). KWin's own electric border:
+// pushing the pointer into the corner fires the callback once, with KWin's activation delay and re-arm time, and the
+// HUD decides what that means (nothing when it is not running or has no media widget). The number is KWin's
+// ElectricBorder enum (0 top, 1 top-right, 2 right, 3 bottom-right, 4 bottom, 5 bottom-left, 6 left, 7 top-left),
+// the same integers kwinrc's BorderActivate keys hold. The border belongs to this script until it is unloaded.
+const TOP_RIGHT_BORDER = 1;
+registerScreenEdge(TOP_RIGHT_BORDER, function () {
+    callDBus(HUD_SERVICE, HUD_PATH, HUD_IFACE, "EdgeHover", function () {});
+});
 
 // Push once immediately on load so a freshly (re)started indicator has real state
 // right away instead of waiting for the next window event.

@@ -14,7 +14,7 @@ name = "normandy-hud"
 path = "src/main.rs"
 
 [dependencies]
-gtk = { package = "gtk4", version = "0.11" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_8"] } # v4_8: EventControllerScroll::unit (touchpad vs wheel)
 glib = "0.22"
 gdk-pixbuf = "0.22"
 gtk4-layer-shell = "0.8"

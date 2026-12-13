@@ -9,8 +9,11 @@
 //! Two animations, kept apart so they can be compared (`Style`):
 //! * `Sddm`: the login theme's menu slide. The Mass Effect menu's rows move over 8 frames at 30 fps, each frame at
 //!   the game's own eased step (0.23, 0.44, 0.61, 0.75, 0.86, 0.94, 0.98, 1); the widget comes in on those steps
-//!   from the display edge (one whole width out, opaque), and goes out over 6 frames with the menu's own 46.5 px
-//!   slide and fade (numbers: SDDM/app/MECHANICS.md, "Fade-in").
+//!   from the display edge (one whole width out, opaque), and goes out over 6 frames with the menu's slide and fade,
+//!   scaled to the widget: the rows slide 46.5 of their 414 units, so the widget slides that share of its own width
+//!   (numbers: SDDM/app/MECHANICS.md, "Fade-in").
+//! * `Panel`: Plasma's panel show / hide, KWin's sliding-popups effect, scaled the same way: a panel slides its whole
+//!   thickness (fully off screen, opaque) in a fixed 200 ms, so the widget slides its whole width in 200 ms.
 //! * `Kde`: KDE Plasma's notification slide. KWin's "Sliding notifications" effect moves a top-right popup in from
 //!   the right edge with a critically damped spring (no overshoot) while its opacity follows a second, stiffer
 //!   spring, and plays the same thing in reverse on the way out (src/plugins/slidingnotifications in KWin; the
@@ -23,7 +26,11 @@ use normandy_common::spring;
 /// Frames per second of the games' menu movies, which the SDDM animation counts in.
 const FPS: f64 = 30.0;
 /// How far the SDDM menu rows slide, in pixels (used for the slide-OUT; the slide-in comes from the display edge).
+/// The same slide as a share of what moves: the menu rows are 414 units wide (their text box, SDDM/app/MECHANICS.md) and
+/// slide 46.5 of them, so the widget slides 46.5/414 of its own width (about 34 px for 306), not 46.5 px.
+const SDDM_SLIDE_FRACTION: f64 = SDDM_SLIDE_PX / SDDM_ROW_W;
 const SDDM_SLIDE_PX: f64 = 46.5;
+const SDDM_ROW_W: f64 = 414.0;
 /// The game's eased progress at frame 0..=8 of the 8-frame fade-in.
 const SDDM_EASE: [f64; 9] = [0.0, 0.23, 0.44, 0.61, 0.75, 0.86, 0.94, 0.98, 1.0];
 const SDDM_IN_FRAMES: f64 = 8.0;
@@ -177,6 +184,29 @@ impl PauseWatch {
 pub enum Style {
     Sddm,
     Kde,
+    /// Plasma's panel show / hide (read 2026-11-29 in KDE's sources): plasmashell marks its panels with
+    /// `KWindowEffects::slideWindow(edge)`, hands auto-hide to KWin (`kde_auto_hide_screen_edge_v1`), KWin hides and shows
+    /// the window (`setHidden`), and its sliding-popups effect plays each hide and show.
+    Panel,
+}
+
+/// KWin's sliding-popups duration, in and out alike, whatever the window's size (its fallback when slideInTime /
+/// slideOutTime are unset: 200 ms, "kept in sync with Kirigami.Units.longDuration"); KDE's animation speed is applied
+/// by `Tuning::scaled`.
+const PANEL_SECS: f64 = 0.2;
+
+/// Qt's QEasingCurve::OutCubic.
+fn out_cubic(x: f64) -> f64 {
+    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+}
+
+/// The panel slide's frame for the timeline value `v` (0 = slid away, 1 = at rest), for a widget `width` px wide.
+/// KWin moves a window `min(size, 8 font lines)` and fades it only when that falls short of its size; a panel is always
+/// shorter than 8 lines, so a panel slides its whole thickness, fully off screen, opaque. The widget does the same at its
+/// own size: its whole width, opaque (the 8-line cap is not taken over: it would cut a wide widget's slide short and
+/// fade it, which a panel never does). The part past the screen edge is cut off by the screen, as KWin clips it.
+fn panel_frame(v: f64, width: f64) -> (f64, f64) {
+    (width * (1.0 - v), 1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +270,8 @@ impl Style {
             // distance, while fading in, so most of the widget appeared in the middle of the screen at once.)
             Style::Sddm => (width * (1.0 - sddm_in_progress(t)), 1.0),
             Style::Kde => spring::entry(t, width, 1.0),
+            // the timeline runs forward through OutCubic
+            Style::Panel => panel_frame(out_cubic(t / PANEL_SECS), width),
         }
     }
 
@@ -248,10 +280,12 @@ impl Style {
         match self {
             Style::Sddm => {
                 let p = sddm_out_progress(t);
-                (SDDM_SLIDE_PX * (1.0 - p), p)
+                (width * SDDM_SLIDE_FRACTION * (1.0 - p), p)
             }
             // the same springs, run the other way: it moves away and fades out
             Style::Kde => spring::exit(t, width, 1.0),
+            // KWin runs the same timeline backward with the same OutCubic curve ("effectively InCubic")
+            Style::Panel => panel_frame(out_cubic(1.0 - t / PANEL_SECS), width),
         }
     }
 
@@ -259,6 +293,7 @@ impl Style {
         match self {
             Style::Sddm => t * FPS >= SDDM_IN_FRAMES,
             Style::Kde => spring::entry_done(t, width, 1.0),
+            Style::Panel => t >= PANEL_SECS,
         }
     }
 
@@ -266,6 +301,7 @@ impl Style {
         match self {
             Style::Sddm => t * FPS >= SDDM_OUT_FRAMES,
             Style::Kde => spring::exit_done(t, width, 1.0),
+            Style::Panel => t >= PANEL_SECS,
         }
     }
 }
@@ -460,6 +496,48 @@ mod tests {
     const W: f64 = 300.0;
 
     #[test]
+    fn the_panel_slide_in_is_the_whole_width_in_kwins_200_ms_out_cubic_opaque() {
+        let s = Style::Panel;
+        assert_eq!(s.in_frame(0.0, W), (W, 1.0), "it starts one whole width out, fully off screen, opaque (as a panel)");
+        // half way in time, OutCubic is 1 - 0.5^3 = 0.875 of the way
+        let (o, a) = s.in_frame(0.1, W);
+        assert!((o - W * 0.125).abs() < 1e-9 && a == 1.0, "{o} {a}");
+        assert_eq!(s.in_frame(0.2, W), (0.0, 1.0));
+        assert!(!s.in_done(0.199, W) && s.in_done(0.2, W));
+    }
+
+    #[test]
+    fn the_panel_slide_out_runs_the_same_curve_backward() {
+        let s = Style::Panel;
+        assert_eq!(s.out_frame(0.0, W), (0.0, 1.0));
+        // half way: the backward timeline is at 0.5, OutCubic(0.5) = 0.875, so only 12.5 % has gone (slow start, as InCubic)
+        let (o, a) = s.out_frame(0.1, W);
+        assert!((o - W * 0.125).abs() < 1e-9 && a == 1.0, "{o} {a}");
+        assert_eq!(s.out_frame(0.2, W), (W, 1.0), "fully off screen at the end; nothing left to fade");
+        assert!(!s.out_done(0.199, W) && s.out_done(0.2, W));
+    }
+
+    #[test]
+    fn the_panel_slide_scales_with_the_width_and_keeps_its_time() {
+        // Plasma's rule: a fixed 200 ms whatever the size, the distance is the window's own size
+        for width in [52.0, W, 3.0 * W] {
+            let (o, _) = Style::Panel.in_frame(0.1, width);
+            assert!((o / width - 0.125).abs() < 1e-9, "{width}: the same share of the width at the same moment");
+            assert!(Style::Panel.in_done(0.2, width));
+        }
+    }
+
+    #[test]
+    fn the_popup_runs_the_panel_slide_in_and_holds() {
+        let mut p = Popup::new();
+        p.start(Style::Panel, W, Tuning::ORIGINAL);
+        let f = p.tick(0.1);
+        assert!(f.up && f.overlay && f.offset > 0.0 && f.alpha == 1.0, "{f:?}");
+        let f = p.tick(0.11);
+        assert_eq!((f.offset, f.alpha, f.up), (0.0, 1.0, true), "in after 200 ms, held");
+    }
+
+    #[test]
     fn the_sddm_slide_follows_the_games_eased_frame_steps() {
         for (frame, want) in SDDM_EASE.iter().enumerate() {
             let p = sddm_in_progress(frame as f64 / FPS);
@@ -596,7 +674,13 @@ mod tests {
         let (offset, alpha) = Style::Sddm.out_frame(0.0, W);
         assert_eq!((offset, alpha), (0.0, 1.0));
         let (offset, alpha) = Style::Sddm.out_frame(6.0 / FPS + 1e-9, W);
-        assert!((offset - 46.5).abs() < 1e-6 && alpha.abs() < 1e-6, "after 6 frames it is 46.5 px out and invisible");
+        assert!(
+            (offset - W * 46.5 / 414.0).abs() < 1e-6 && alpha.abs() < 1e-6,
+            "after 6 frames it is the menu row's share of its width out (46.5 of 414), and invisible"
+        );
+        // proportional: a widget twice as wide slides twice as far, in the same 6 frames
+        let (double, _) = Style::Sddm.out_frame(6.0 / FPS + 1e-9, 2.0 * W);
+        assert!((double - 2.0 * offset).abs() < 1e-9);
         assert!(!Style::Sddm.out_done(5.0 / FPS, W) && Style::Sddm.out_done(6.0 / FPS + 1e-9, W));
         let mut last = 1.0;
         for i in 0..=60 {

@@ -34,7 +34,10 @@ use std::time::{Duration, Instant};
 
 /// The module's guard name: only the copy that owns it builds the HUD.
 pub const SERVICE: &str = "io.github.terminus_star.NormandyHudService";
-const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+/// The HUD's images: the repository's assets/ folder, or its packaged copy.
+fn asset_dir() -> std::path::PathBuf {
+    normandy_common::source_path("assets", concat!(env!("CARGO_MANIFEST_DIR"), "/assets"))
+}
 
 // Layer-shell exclusive zone for every HUD window. 0 means "stay clear of whatever space
 // other surfaces have reserved", which pushes the whole HUD upward whenever the desktop
@@ -386,7 +389,8 @@ impl Assets {
     }
 
     fn load_with(style: HudStyle) -> Self {
-        let dir = Path::new(ASSET_DIR);
+        let dir = asset_dir();
+        let dir = dir.as_path();
         // A panel background: for style me1, a private higher-resolution render of the game's art in
         // `$XDG_DATA_HOME/normandy-shell/me1-art/<name>` wins when present (it is never shipped in the repo); otherwise,
         // and always for classic, the repo's PNG. draw_scaled_pixbuf resamples to device pixels, so a 2-4x image needs
@@ -580,6 +584,29 @@ struct DriveStats {
     health: Option<DriveHealth>,
 }
 
+/// How often the storage panel's shown drive is read (owner, 2026-11-29: every 10 s, and only that drive).
+const STORAGE_PERIOD: Duration = Duration::from_secs(10);
+
+/// One mounted drive as found by `Stats::scan_drive_layout`: what is slow to work out, kept until /proc/mounts changes.
+#[derive(Clone)]
+struct DriveSlot {
+    label: String,
+    mount_point: String,
+    /// as in /proc/diskstats, e.g. "dm-1"
+    device: String,
+    /// the physical disk underneath (`physical_disk`), e.g. "nvme0n1"
+    disk: String,
+    /// its hwmon temperature input, looked up at the drive's first reading: Some(None) = none found (smartctl is asked
+    /// instead), None = not looked up yet (or the last one stopped reading)
+    temp_path: Option<Option<PathBuf>>,
+}
+
+/// Whether `refresh_storage` reads now: when its time has come (`next`), or at once when the shown drive changed
+/// (`shown` is the panel's drive now, `last` the one read last).
+fn storage_due(next: Option<Instant>, now: Instant, shown: &Option<String>, last: &Option<String>) -> bool {
+    next.is_none_or(|t| now >= t) || shown != last
+}
+
 /// Sensor file paths found once by the find_* discovery walks and then reused every tick.
 /// Rediscovering them each second was the HUD's whole CPU cost: the walk reads every
 /// hwmon chip's temperature files, and a few chips on this machine are slow to read
@@ -692,7 +719,14 @@ struct Stats {
     drives: Vec<DriveStats>,
     /// Background smartctl readings for drives hwmon can't see (see SmartTemps).
     smart: SmartTemps,
-    last_disk: HashMap<String, DiskSnap>,
+    /// The mounted drives as last scanned (`scan_drive_layout`) and the /proc/mounts text they were scanned from.
+    drive_layout: Vec<DriveSlot>,
+    mounts_seen: String,
+    /// When the shown drive is read next, which drive (label) the last reading was for, and that drive's last
+    /// /proc/diskstats sample with its time, for the read / write rate (see `refresh_storage`).
+    storage_next: Option<Instant>,
+    storage_shown: Option<String>,
+    storage_last: Option<(String, DiskSnap, Instant)>,
     /// Which entry in `drives` the storage panel currently shows — set by clicking
     /// one of its selector buttons. Clamped against `drives.len()` at draw time
     /// rather than here, since the drive list itself can change size on refresh.
@@ -713,7 +747,7 @@ struct Stats {
     /// False until the first refresh_network() call establishes a baseline. Without
     /// this, that first call would compute rx_bytes_since_boot - 0 as if all of it
     /// arrived in one second — the same trap refresh_cpu (via last_cpu.len()) and
-    /// refresh_storage (via last_disk.get()) already avoid for their own counters.
+    /// refresh_storage (via storage_last) already avoid for their own counters.
     has_net_baseline: bool,
     /// Drive labels in the user's display order (popup.conf `drive_order`); empty: encounter order.
     drive_order: Vec<String>,
@@ -771,12 +805,18 @@ impl Stats {
             }
         }
 
+        // GPU busy %, clock and temperature from one gpu_metrics read where the GPU has it (one firmware query instead
+        // of three); each falls back to its own file if missing
+        let metrics = s.gpu_device.as_deref().and_then(read_gpu_metrics).unwrap_or_default();
         self.cpu_temp_c = read_or_drop(&mut s.cpu_temp, &mut s.resolve_in, |p| read_temp_c(p));
-        self.gpu_temp_c = read_or_drop(&mut s.gpu_temp, &mut s.resolve_in, |p| read_temp_c(p));
+        self.gpu_temp_c = match metrics.temp_c {
+            Some(c) => Some(c),
+            None => read_or_drop(&mut s.gpu_temp, &mut s.resolve_in, |p| read_temp_c(p)),
+        };
         self.power_watts = read_or_drop(&mut s.power, &mut s.resolve_in, |p| read_power_watts(p));
 
         let (percent, vram) = match s.gpu_device.as_deref() {
-            Some(dev) => (read_gpu_usage_percent(dev), read_gpu_vram(dev)),
+            Some(dev) => (metrics.busy_percent.or_else(|| read_gpu_usage_percent(dev)), read_gpu_vram(dev)),
             None => (None, None),
         };
         if s.gpu_device.is_some() && percent.is_none() && vram.is_none() {
@@ -788,7 +828,7 @@ impl Stats {
         self.vram_used = used;
         self.vram_total = total;
         self.gtt_used = s.gpu_device.as_deref().and_then(read_gpu_gtt);
-        self.gpu_ghz = s.gpu_device.as_deref().and_then(read_gpu_ghz);
+        self.gpu_ghz = metrics.ghz.or_else(|| s.gpu_device.as_deref().and_then(read_gpu_ghz));
     }
 
     fn refresh_cpu(&mut self) {
@@ -830,69 +870,121 @@ impl Stats {
         self.swap_percent = percent(self.swap_used, self.swap_total);
     }
 
+    /// The storage panel's numbers (owner, 2026-11-29): only the drive the panel shows is read, every STORAGE_PERIOD, or
+    /// at the next tick when another drive is picked; the other drives are not read at all. The slow part (which mounts,
+    /// their labels, physical disks and temperature sensors: device-link resolution and an hwmon walk) is scanned only
+    /// when /proc/mounts changes (`scan_drive_layout`). Doing all of that every second for every drive was most of the HUD's
+    /// background CPU (perf: the temperature reads alone 16 %; strace: ~44 hwmon name opens and dozens of readlinks a second).
     fn refresh_storage(&mut self) {
-        let diskstats = read_diskstats();
-        let labels = read_disk_labels();
+        let shown = self.drives.get(self.selected_drive.min(self.drives.len().saturating_sub(1))).map(|d| d.label.clone());
+        let now = Instant::now();
+        if !storage_due(self.storage_next, now, &shown, &self.storage_shown) {
+            return;
+        }
+        self.storage_next = Some(now + STORAGE_PERIOD);
 
-        let mut drives = Vec::with_capacity(MAX_DRIVES);
-        for (mount_point, device) in read_mounted_drives(&labels) {
-            let (total, used, free) = read_disk_usage(&mount_point).unwrap_or((0, 0, 0));
-            let label = label_for_drive(&mount_point, &device, &labels);
+        // one read decides whether the layout must be scanned again (a mount, an unmount, a plugged-in drive)
+        let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+        if mounts != self.mounts_seen {
+            self.scan_drive_layout();
+            self.mounts_seen = mounts;
+        }
+        if self.drive_layout.is_empty() {
+            self.drives.clear();
+            self.storage_shown = None;
+            return;
+        }
+        let index = self.selected_drive.min(self.drive_layout.len() - 1);
+        let slot = &mut self.drive_layout[index];
+        let (total, used, free) = read_disk_usage(&slot.mount_point).unwrap_or((0, 0, 0));
 
-            // Bytes/sec: the timer that drives refresh() fires once a second, so a
-            // one-tick sector delta already IS a per-second rate (same assumption
-            // refresh_cpu()'s jiffy deltas make — no wall-clock timing needed).
-            let (read_bps, write_bps) = match (diskstats.get(&device), self.last_disk.get(&device)) {
-                (Some(new), Some(old)) => (
-                    new.read_sectors.saturating_sub(old.read_sectors) as f64 * 512.0,
-                    new.write_sectors.saturating_sub(old.write_sectors) as f64 * 512.0,
-                ),
-                _ => (0.0, 0.0),
-            };
+        // Bytes/sec over the time since this drive's last reading (STORAGE_PERIOD, or less after a switch); a drive just
+        // picked has no earlier reading, so 0 until its second one.
+        let snap = read_diskstats().remove(&slot.device);
+        let (read_bps, write_bps) = match (&snap, &self.storage_last) {
+            (Some(new), Some((device, old, at))) if *device == slot.device => {
+                let secs = now.duration_since(*at).as_secs_f64().max(0.001);
+                (
+                    new.read_sectors.saturating_sub(old.read_sectors) as f64 * 512.0 / secs,
+                    new.write_sectors.saturating_sub(old.write_sectors) as f64 * 512.0 / secs,
+                )
+            }
+            _ => (0.0, 0.0),
+        };
+        self.storage_last = snap.map(|s| (slot.device.clone(), s, now));
 
-            // hwmon first (cheap, no access needed); smartctl only for drives it can't see.
-            // The mounted device can be an encrypted/LVM mapping ("dm-1") or a partition, so
-            // the temperature is looked up for the physical disk underneath it.
-            let disk = physical_disk(&device);
-            let temp_c = read_drive_temp_c(&disk)
-                .or_else(|| whole_disk(&disk).and_then(|d| self.smart.get(&d)));
-            // No temperature: show the filesystem's health instead (ext4 counters), or else how
-            // much has been written since boot, so the row is never just "N/A".
-            let health = if temp_c.is_some() {
-                None
-            } else {
-                Some(match read_ext4_health(&device) {
-                    Some((errors, written_bytes)) => DriveHealth { fs_errors: Some(errors), written_bytes },
-                    None => DriveHealth {
-                        fs_errors: None,
-                        written_bytes: diskstats.get(&device).map_or(0, |s| s.write_sectors * 512),
-                    },
-                })
-            };
+        // hwmon first (cheap, no access needed, its input found once per layout); smartctl only for drives it can't
+        // see. The mounted device can be an encrypted/LVM mapping ("dm-1") or a partition, so the temperature is looked
+        // up for the physical disk underneath it. A sensor that stops reading is looked for again at the next reading.
+        let temp_path = slot.temp_path.get_or_insert_with(|| find_drive_temp_path(&slot.disk)).clone();
+        let hwmon_c = temp_path.as_deref().and_then(read_temp_c);
+        if hwmon_c.is_none() && temp_path.is_some() {
+            slot.temp_path = None;
+        }
+        let temp_c = hwmon_c.or_else(|| whole_disk(&slot.disk).and_then(|d| self.smart.get(&d)));
+        // No temperature: show the filesystem's health instead (ext4 counters), or else how
+        // much has been written since boot, so the row is never just "N/A".
+        let health = if temp_c.is_some() {
+            None
+        } else {
+            Some(match read_ext4_health(&slot.device) {
+                Some((errors, written_bytes)) => DriveHealth { fs_errors: Some(errors), written_bytes },
+                None => DriveHealth { fs_errors: None, written_bytes: snap.map_or(0, |s| s.write_sectors * 512) },
+            })
+        };
 
-            drives.push(DriveStats {
+        let label = slot.label.clone();
+        if let Some(drive) = self.drives.get_mut(index) {
+            *drive = DriveStats {
                 temp_c,
                 health,
                 used_percent: percent(used, total),
-                label,
-                mount_point,
-                device,
+                label: label.clone(),
+                mount_point: slot.mount_point.clone(),
+                device: slot.device.clone(),
                 total,
                 used,
                 free,
                 read_bps,
                 write_bps,
-            });
+            };
         }
+        self.storage_shown = Some(label);
+    }
 
+    /// Finds the mounted drives again (labels, devices, physical disks) and orders them; run when /proc/mounts changed.
+    /// The numbers already read are kept for drives that are still there (matched by label); a new one starts empty, which
+    /// the panel shows until it is picked and read.
+    fn scan_drive_layout(&mut self) {
+        let labels = read_disk_labels();
+        let mut slots: Vec<DriveSlot> = read_mounted_drives(&labels)
+            .into_iter()
+            .map(|(mount_point, device)| DriveSlot {
+                label: label_for_drive(&mount_point, &device, &labels),
+                disk: physical_disk(&device),
+                mount_point,
+                device,
+                temp_path: None,
+            })
+            .collect();
         // The user's display order (popup.conf `drive_order`) rather than whatever order
         // /proc/mounts happens to list things in — anything not in the list keeps its
         // relative encounter order (the sort is stable), appended after the ones that are.
         let order = &self.drive_order;
-        drives.sort_by_key(|d| drive_rank(order, &d.label));
-
-        self.last_disk = diskstats;
-        self.drives = drives;
+        slots.sort_by_key(|s| drive_rank(order, &s.label));
+        let old = std::mem::take(&mut self.drives);
+        self.drives = slots
+            .iter()
+            .map(|s| {
+                old.iter().find(|d| d.label == s.label).cloned().unwrap_or_else(|| DriveStats {
+                    label: s.label.clone(),
+                    mount_point: s.mount_point.clone(),
+                    device: s.device.clone(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        self.drive_layout = slots;
     }
 
     fn refresh_network(&mut self) {
@@ -1044,6 +1136,8 @@ struct HwmonTemp {
     index: u32,
     /// the chip's lowercase name (`k10temp`, `amdgpu`, `nvme`, ...)
     chip: String,
+    /// the value read while walking; only the tests' `read_drive_temp_c` uses it now
+    #[cfg_attr(not(test), allow(dead_code))]
     celsius: f64,
 }
 
@@ -1121,6 +1215,39 @@ fn find_gpu_device() -> Option<PathBuf> {
     drm_gpu_device_dirs()
         .into_iter()
         .find(|device| device.join("gpu_busy_percent").exists())
+}
+
+/// The three GPU readings the CPU panel shows that amdgpu answers by asking the GPU's firmware (each separate sysfs file
+/// costs 0.7-2.6 ms of CPU a read, measured 2026-11-29): all three from ONE read of `gpu_metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GpuMetrics {
+    busy_percent: Option<f64>,
+    ghz: Option<f64>,
+    temp_c: Option<f64>,
+}
+
+/// amdgpu's binary `gpu_metrics`, layout `gpu_metrics_v3_0` (APUs; linux drivers/gpu/drm/amd/include/kgd_pp_interface.h):
+/// a 4-byte header (u16 structure size, u8 format revision 3, u8 content revision 0), then little-endian u16 fields:
+/// `temperature_gfx` at 4 (centi-degrees C), `average_gfx_activity` at 42 (%), `average_gfxclk_frequency` at 174 (MHz).
+/// The offsets follow from the struct's natural alignment, which gives its reported 264 bytes; checked against the
+/// separate files on this machine (47.00 C, 1 %, 699 MHz both ways). 0xFFFF means "not available". Any other version: None,
+/// and the caller reads the separate files.
+fn parse_gpu_metrics(bytes: &[u8]) -> Option<GpuMetrics> {
+    const V3_0_SIZE: usize = 264;
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).filter(|v| *v != u16::MAX);
+    let size = u16_at(0)? as usize;
+    if bytes.len() < V3_0_SIZE || size < V3_0_SIZE || bytes[2] != 3 || bytes[3] != 0 {
+        return None;
+    }
+    Some(GpuMetrics {
+        temp_c: u16_at(4).map(|c| c as f64 / 100.0).filter(|c| (0.0..=130.0).contains(c)),
+        busy_percent: u16_at(42).map(|p| (p as f64).clamp(0.0, 100.0)),
+        ghz: u16_at(174).map(|mhz| mhz as f64 / 1000.0),
+    })
+}
+
+fn read_gpu_metrics(device: &Path) -> Option<GpuMetrics> {
+    parse_gpu_metrics(&fs::read(device.join("gpu_metrics")).ok()?)
 }
 
 fn read_gpu_usage_percent(device: &Path) -> Option<f64> {
@@ -1207,7 +1334,15 @@ fn read_meminfo() -> MemInfo {
     let Ok(contents) = fs::read_to_string("/proc/meminfo") else {
         return MemInfo::default();
     };
+    parse_meminfo(&contents)
+}
 
+/// `/proc/meminfo` text to MemInfo. `mem_available` counts every page the kernel can hand back on demand: free memory, the
+/// file cache except shared memory (tmpfs/shm cannot be dropped) and the reclaimable slab (cached inodes and file names).
+/// The kernel's own MemAvailable holds back a safety margin of each (about half a GiB here), so the larger of the two is used:
+/// the HUD shows what programs and the kernel really hold, never more than before.
+fn parse_meminfo(contents: &str) -> MemInfo {
+    let (mut free, mut buffers, mut cached, mut shmem, mut slab_reclaimable) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut out = MemInfo::default();
     for line in contents.lines() {
         let mut parts = line.split_whitespace();
@@ -1221,11 +1356,18 @@ fn read_meminfo() -> MemInfo {
         match key {
             "MemTotal" => out.mem_total = value,
             "MemAvailable" => out.mem_available = value,
+            "MemFree" => free = value,
+            "Buffers" => buffers = value,
+            "Cached" => cached = value,
+            "Shmem" => shmem = value,
+            "SReclaimable" => slab_reclaimable = value,
             "SwapTotal" => out.swap_total = value,
             "SwapFree" => out.swap_free = value,
             _ => {}
         }
     }
+    let reclaimable = free + buffers + cached.saturating_sub(shmem) + slab_reclaimable;
+    out.mem_available = out.mem_available.max(reclaimable.min(out.mem_total));
     out
 }
 
@@ -1568,6 +1710,16 @@ fn read_net_totals(interfaces: &[String]) -> NetSnap {
 /// drivetemp module (often not loaded, and not all USB-SATA bridges even pass SMART
 /// through) — either way, if there's more than one drive of the same kind, this
 /// can't tell their hwmon chips apart and just reports the first match found.
+/// The hwmon temperature input `read_drive_temp_c` would read for `device`, found once (an hwmon walk) so later readings
+/// open only that one file. Same choice as `read_drive_temp_c`: the first sane input of an `nvme` chip for an NVMe disk, of
+/// a `drivetemp` chip otherwise.
+fn find_drive_temp_path(device: &str) -> Option<PathBuf> {
+    let wanted_chip = if device.starts_with("nvme") { "nvme" } else { "drivetemp" };
+    hwmon_temps(8, move |chip| chip.contains(wanted_chip)).next().map(|sensor| sensor.input())
+}
+
+/// One full lookup and read for `device`; only the tests use it now (`refresh_storage` caches `find_drive_temp_path`).
+#[cfg(test)]
 fn read_drive_temp_c(device: &str) -> Option<f64> {
     let wanted_chip = if device.starts_with("nvme") { "nvme" } else { "drivetemp" };
     let mut sensors = hwmon_temps(8, |chip| chip.contains(wanted_chip));
@@ -1772,7 +1924,7 @@ struct Hud {
 }
 
 /// The names of the app actions the HUD adds to the Application (removed again by `teardown`).
-const ACTION_NAMES: [&str; 3] = ["popup-sddm", "popup-kde", "mpv-state"];
+const ACTION_NAMES: [&str; 4] = ["popup-sddm", "popup-kde", "popup-panel", "mpv-state"];
 
 /// The HUD module. `start` it once; `stop` removes everything it built and gives the guard name back.
 pub struct HudModule {
@@ -2100,7 +2252,8 @@ fn build_hud(app: &Application) -> Rc<Hud> {
     // Test actions for the media widget's pop-up, one per animation, so they can be compared:
     //   gapplication action io.github.terminus_star.NormandyHud popup-sddm     the login theme's menu slide
     //   gapplication action io.github.terminus_star.NormandyHud popup-kde      KDE's notification slide
-    for (name, style) in [("popup-sddm", popup::Style::Sddm), ("popup-kde", popup::Style::Kde)] {
+    //   gapplication action io.github.terminus_star.NormandyHud popup-panel    Plasma's panel show / hide (KWin's sliding popups)
+    for (name, style) in [("popup-sddm", popup::Style::Sddm), ("popup-kde", popup::Style::Kde), ("popup-panel", popup::Style::Panel)] {
         let action = gio::SimpleAction::new(name, None);
         let weak = Rc::downgrade(&hud);
         action.connect_activate(move |_action, _param| {
@@ -2237,6 +2390,26 @@ fn setup_global_keys(hud: &Rc<Hud>) {
         }
     });
     hud.media_key_subs.borrow_mut().push(subscription);
+    // KDE's own Previous / Next media keys (Fn+F9 / Fn+F11 and the like, component `mediacontrol`): only listened to,
+    // never grabbed, so KDE still skips the track; the widget pops up and shows the new song as it arrives.
+    let weak = Rc::downgrade(hud);
+    let skips = bus.subscribe_to_signal(
+        Some("org.kde.kglobalaccel"),
+        Some("org.kde.kglobalaccel.Component"),
+        Some("globalShortcutPressed"),
+        Some(&mediakeys::component_path("mediacontrol")),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |signal| {
+            let Some((_component, action, _timestamp)) = signal.parameters.get::<(String, String, i64)>() else { return };
+            if matches!(action.as_str(), "nextmedia" | "previousmedia") {
+                if let Some(hud) = weak.upgrade() {
+                    hud.popup_start(popup::Style::Sddm);
+                }
+            }
+        },
+    );
+    hud.media_key_subs.borrow_mut().push(skips);
     mediakeys::arrows_off(&bus);
     if mediakeys::enabled() {
         if let Err(e) = mediakeys::register_media_keys(&bus) {
@@ -2480,7 +2653,7 @@ fn watch_kwin_windows(hud: &Rc<Hud>) {
     const PATH: &str = "/io/github/terminus_star/NormandyHud/Windows";
     let Some(connection) = hud.app.dbus_connection() else { return };
     let xml = format!(
-        r#"<node><interface name="{IFACE}"><method name="UpdateWindows"><arg type="s" name="payload" direction="in"/></method></interface></node>"#
+        r#"<node><interface name="{IFACE}"><method name="UpdateWindows"><arg type="s" name="payload" direction="in"/></method><method name="EdgeHover"/></interface></node>"#
     );
     let Ok(node) = gio::DBusNodeInfo::for_xml(&xml) else { return };
     let Some(interface) = node.lookup_interface(IFACE) else { return };
@@ -2488,14 +2661,24 @@ fn watch_kwin_windows(hud: &Rc<Hud>) {
     let result = connection
         .register_object(PATH, &interface)
         .method_call(move |_conn, _sender, _path, _iface, method, params, invocation| {
-            if method != "UpdateWindows" {
-                invocation.return_error(gio::DBusError::UnknownMethod, "only UpdateWindows is implemented");
-                return;
-            }
-            let (payload,): (String,) = params.get().unwrap_or_default();
-            if let Some(hud) = weak.upgrade() {
-                if let Some(media) = hud.media.as_ref() {
-                    media.set_desktop_fullscreen_outputs(fullscreen_outputs_of(&payload));
+            match method {
+                "UpdateWindows" => {
+                    let (payload,): (String,) = params.get().unwrap_or_default();
+                    if let Some(hud) = weak.upgrade() {
+                        if let Some(media) = hud.media.as_ref() {
+                            media.set_desktop_fullscreen_outputs(fullscreen_outputs_of(&payload));
+                        }
+                    }
+                }
+                // The KWin script's top-right screen corner (watch.js): the media widget pops up, as for a media key.
+                "EdgeHover" => {
+                    if let Some(hud) = weak.upgrade() {
+                        hud.popup_start(popup::Style::Sddm);
+                    }
+                }
+                _ => {
+                    invocation.return_error(gio::DBusError::UnknownMethod, "only UpdateWindows and EdgeHover are implemented");
+                    return;
                 }
             }
             invocation.return_value(None);
@@ -3076,7 +3259,11 @@ fn create_media_window(
         let (ui, area_weak) = (Rc::clone(&ui), area.downgrade());
         let media = media.clone();
         let (tip, tip_area, tip_value) = (tip.clone(), tip_area.clone(), Rc::clone(&tip_value));
+        let popup = Rc::clone(&popup);
         motion.connect_motion(move |_ctl, x, y| {
+            // the pointer on the widget keeps a popped-up widget up (a popup the screen corner started would
+            // otherwise slide out under the pointer); no effect when nothing is popped up
+            popup.borrow_mut().input();
             let x = x - MEDIA_LEFT_STRIP as f64; // window -> panel coordinates
             let hit = media_hit_at(x, y, media_has_volume(&media));
             let mut state = ui.get();
@@ -3262,18 +3449,20 @@ fn create_media_window(
     }
     area.add_controller(drag);
 
-    // Scrolling anywhere over the widget changes the volume: up = louder, one 5% step per
+    // Scrolling anywhere over the widget changes the volume: up = louder, one 2% step per
     // wheel notch (a notch reports dy = -1 for up). Touchpads send many small fractional
     // deltas instead, so they are summed and a step fires only each time the total
     // crosses +-1; otherwise one swipe would launch dozens of wpctl processes.
+    // Touchpad scrolls (ScrollUnit::Surface; a wheel reports ScrollUnit::Wheel) run the other way (owner, 2026-11-30).
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
     {
         let audio = Rc::clone(&audio);
         let popup = Rc::clone(&popup);
         let accumulated = Cell::new(0.0_f64);
-        scroll.connect_scroll(move |_ctl, _dx, dy| {
+        scroll.connect_scroll(move |ctl, _dx, dy| {
             // scrolling for the volume is input: it restarts the pop-up's hold (popup.rs)
             popup.borrow_mut().input();
+            let dy = if ctl.unit() == gdk::ScrollUnit::Surface { -dy } else { dy };
             accumulated.set(accumulated.get() + dy);
             while accumulated.get() <= -1.0 {
                 audio.volume_up();
@@ -3725,6 +3914,16 @@ fn draw_ring(cr: &Context, cx: f64, cy: f64, inner: f64, outer: f64, alpha: f64)
     cr.arc_negative(cx, cy, inner, std::f64::consts::TAU, 0.0);
     let _ = cr.fill();
     let _ = cr.restore();
+}
+
+/// Spike only (scratch/plasmoid-spike, 2026-11-30): the clock bar drawn by the HUD's own code into `cr`, for a Qt item that
+/// may run inside plasmashell. Loads the assets once per thread. Not used by the HUD; remove with the spike.
+#[doc(hidden)]
+pub fn spike_draw_clock_bar(cr: &Context, width: i32) {
+    thread_local! {
+        static STATE: (Assets, Stats) = (Assets::load(), Stats::new());
+    }
+    STATE.with(|(assets, stats)| draw_clock_bar(cr, width.max(1), BAR_HEIGHT, assets, stats));
 }
 
 fn draw_clock_bar(cr: &Context, width: i32, height: i32, assets: &Assets, _stats: &Stats) {
@@ -4482,6 +4681,177 @@ mod preview {
         pixbuf.savev(dir.join("tab-header-preview.png"), "png", &[]).unwrap();
     }
 
+    /// What one redraw of each once-a-second panel costs on the CPU at scale 2, drawn straight onto an image and the way
+    /// GTK does it (recorded at scale 1, then rasterised at scale 2 by the renderer). Real readings, read-only; the media
+    /// widget is left out (it needs the live audio watcher, which starts pactl).
+    /// `cargo test --release -p normandy-hud --lib -- --ignored --nocapture panel_redraw_costs`
+    #[test]
+    #[ignore]
+    fn panel_redraw_costs() {
+        use gtk::cairo::{Content, RecordingSurface};
+        load_bundled_font();
+        let assets = Assets::load();
+        let mut stats = Stats::new();
+        stats.refresh();
+        let scale = 2.0;
+        let n = 50;
+        let time = |name: &str, w: i32, h: i32, draw: &dyn Fn(&Context)| {
+            let image = || {
+                let s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, (w as f64 * scale) as i32, (h as f64 * scale) as i32).unwrap();
+                s.set_device_scale(scale, scale);
+                s
+            };
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let s = image();
+                draw(&Context::new(&s).unwrap());
+            }
+            let direct = started.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let rec = RecordingSurface::create(Content::ColorAlpha, None).unwrap();
+                draw(&Context::new(&rec).unwrap());
+                let s = image();
+                let cr = Context::new(&s).unwrap();
+                cr.set_source_surface(&rec, 0.0, 0.0).unwrap();
+                let _ = cr.paint();
+            }
+            let recorded = started.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("{name} ({w} x {h}): {direct:.2} ms drawn directly, {recorded:.2} ms recorded + replayed (GTK's way)");
+        };
+        time("CPU/RAM panel", CPU_PANEL_W, CPU_PANEL_H, &|cr| draw_cpu_panel(cr, &assets, &stats));
+        time("storage panel", CPU_PANEL_W, CPU_PANEL_H, &|cr| draw_storage_panel(cr, &assets, &stats));
+        time("network panel", NET_PANEL_W, NET_PANEL_H, &|cr| draw_network_panel(cr, &assets, &stats));
+        time("clock bar", 1280, 90, &|cr| draw_clock_bar(cr, 1280, 90, &assets, &stats));
+        // the once-a-second readings themselves (CPU, memory, disks, network, sensors), on this thread as in the HUD
+        let mut fresh = Stats::new();
+        fresh.refresh();
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            fresh.refresh();
+            std::thread::sleep(Duration::from_millis(50)); // deltas need time between readings
+        }
+        let per = (started.elapsed().as_secs_f64() * 1000.0 - 20.0 * 50.0) / 20.0;
+        println!("Stats::refresh: {per:.2} ms per call (wall clock, includes kernel time for /proc, /sys and hwmon reads)");
+        // the thread's own CPU time (user + kernel), which is what the HUD's CPU % counts; waiting on hardware is not in it
+        let cpu_ms = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: clock_gettime only writes the timespec it is given.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+        };
+        let before = cpu_ms();
+        for _ in 0..20 {
+            fresh.refresh();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("Stats::refresh: {:.2} ms of CPU per call (user + kernel)", (cpu_ms() - before) / 20.0);
+        // each part on its own, CPU time per call
+        let parts: [(&str, &dyn Fn(&mut Stats)); 6] = [
+            ("refresh_cpu", &|s| s.refresh_cpu()),
+            ("refresh_memory", &|s| s.refresh_memory()),
+            ("read_cpu_ghz", &|s| s.cpu_ghz = read_cpu_ghz().unwrap_or(0.0)),
+            ("refresh_sensors", &|s| s.refresh_sensors()),
+            ("refresh_storage (not due: the 10 s period)", &|s| s.refresh_storage()),
+            ("refresh_network", &|s| s.refresh_network()),
+        ];
+        for (name, part) in parts {
+            let before = cpu_ms();
+            for _ in 0..20 {
+                part(&mut fresh);
+            }
+            println!("  {name}: {:.3} ms of CPU per call", (cpu_ms() - before) / 20.0);
+        }
+        // the GPU and sensor reads one by one, 1.1 s apart as in the HUD (a driver can cache its readings for a moment, so
+        // back-to-back reads would look cheaper than the real once-a-second ones)
+        let gpu = find_gpu_device();
+        let cpu_temp = find_cpu_temp_path();
+        let gpu_temp = find_gpu_temp_path();
+        let reads: [(&str, &dyn Fn()); 7] = [
+            ("read_gpu_metrics (busy %, clock and temperature at once)", &|| { let _ = gpu.as_deref().and_then(read_gpu_metrics); }),
+            ("read_gpu_usage_percent", &|| { let _ = gpu.as_deref().and_then(read_gpu_usage_percent); }),
+            ("read_gpu_vram", &|| { let _ = gpu.as_deref().and_then(read_gpu_vram); }),
+            ("read_gpu_gtt", &|| { let _ = gpu.as_deref().and_then(read_gpu_gtt); }),
+            ("read_gpu_ghz", &|| { let _ = gpu.as_deref().and_then(read_gpu_ghz); }),
+            ("cpu temperature", &|| { let _ = cpu_temp.as_deref().and_then(read_temp_c); }),
+            ("gpu temperature", &|| { let _ = gpu_temp.as_deref().and_then(read_temp_c); }),
+        ];
+        for (name, read) in reads {
+            let mut total = 0.0;
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(1100));
+                let before = cpu_ms();
+                read();
+                total += cpu_ms() - before;
+            }
+            println!("  {name}: {:.3} ms of CPU per read, 1.1 s apart", total / 4.0);
+        }
+    }
+
+    /// One frame of a panel through GTK's own pipeline with the cairo renderer (what the HUD uses since 2026-11-29): the
+    /// draw function's output as a cairo node at scale 2, rendered by `gsk::CairoRenderer`, against our drawing alone.
+    /// The difference is GTK's per-frame work (replaying the recording, compositing, making the buffer).
+    /// `cargo test --release -p normandy-hud --lib -- --ignored --nocapture gtk_frame_costs`
+    #[test]
+    #[ignore]
+    fn gtk_frame_costs() {
+        use gtk::gsk::{self, prelude::*};
+        gtk::init().expect("GTK needs a display");
+        load_bundled_font();
+        let assets = Assets::load();
+        let mut stats = Stats::new();
+        stats.refresh();
+        let renderer = gsk::CairoRenderer::new();
+        renderer.realize(None::<&gdk::Surface>).expect("a cairo renderer (no surface needed)");
+        let n = 50;
+        let frame = |name: &str, w: i32, h: i32, draw: &dyn Fn(&Context)| {
+            let node = || {
+                let snapshot = gtk::Snapshot::new();
+                snapshot.scale(2.0, 2.0); // the output's scale, as GTK applies it
+                let cr = snapshot.append_cairo(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32));
+                draw(&cr);
+                drop(cr);
+                snapshot.to_node().unwrap()
+            };
+            let viewport = gtk::graphene::Rect::new(0.0, 0.0, (w * 2) as f32, (h * 2) as f32);
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let _ = renderer.render_texture(node(), Some(&viewport));
+            }
+            let gtk_ms = started.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            let started = std::time::Instant::now();
+            for _ in 0..n {
+                let s = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w * 2, h * 2).unwrap();
+                s.set_device_scale(2.0, 2.0);
+                draw(&Context::new(&s).unwrap());
+            }
+            let ours_ms = started.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("{name} ({w} x {h} at 2x): {gtk_ms:.2} ms per frame through GTK's cairo renderer, {ours_ms:.2} ms our drawing alone");
+        };
+        frame("CPU/RAM panel", CPU_PANEL_W, CPU_PANEL_H, &|cr| draw_cpu_panel(cr, &assets, &stats));
+        frame("network panel", NET_PANEL_W, NET_PANEL_H, &|cr| draw_network_panel(cr, &assets, &stats));
+        frame("storage panel", CPU_PANEL_W, CPU_PANEL_H, &|cr| draw_storage_panel(cr, &assets, &stats));
+        // the media widget with the real players (read-only: the watchers only listen), after 2 s to find them
+        let audio = audio::Audio::start(|| {});
+        let media = media::Media::start(|| {});
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let playing = media.as_ref().and_then(|m| m.playing_playbacks()).unwrap_or(0);
+        println!("(media: {playing} playing)");
+        frame("media widget", MEDIA_WINDOW_W, MEDIA_PANEL_H, &|cr| {
+            cr.translate(MEDIA_LEFT_STRIP as f64, 0.0);
+            draw_media_panel(cr, &assets, media.as_deref(), &audio, MediaUi::default());
+        });
+        if let Some(m) = media.as_ref() {
+            m.shutdown();
+        }
+        audio.shutdown();
+        renderer.unrealize();
+    }
+
     /// Renders the CPU/RAM panel off-screen to scratch/cpu-preview.png from this machine's
     /// real readings (read-only), at 3x scale: `cargo test render_cpu_panel -- --ignored`
     #[test]
@@ -4952,6 +5322,29 @@ mod gib_label_tests {
 }
 
 #[cfg(test)]
+mod meminfo_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn reclaimable_cache_counts_as_available_but_shared_memory_does_not() {
+        // kB values: 32 GiB total, kernel says 20 GiB available; free 1 + file cache 18 (of which 1 shm) + reclaimable slab 2
+        let text = "MemTotal: 33554432 kB\nMemFree: 1048576 kB\nMemAvailable: 20971520 kB\nBuffers: 0 kB\nCached: 18874368 kB\n\
+                    Shmem: 1048576 kB\nSReclaimable: 2097152 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n";
+        let m = parse_meminfo(text);
+        assert_eq!(m.mem_available, 20 * GIB, "1 + (18 - 1) + 2");
+    }
+
+    #[test]
+    fn never_reports_less_available_than_the_kernel() {
+        // a kernel without the detail lines: MemAvailable alone
+        let m = parse_meminfo("MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n");
+        assert_eq!(m.mem_available, 4 * GIB);
+    }
+}
+
+#[cfg(test)]
 mod config_migration_tests {
     use super::*;
 
@@ -5102,6 +5495,42 @@ mod drawn_key_tests {
         stats.cpu_percent = 12.36;
         let changed = changed_panels(&mut last, keys(&stats));
         assert_eq!(changed, [false, true, false, false]);
+    }
+
+    #[test]
+    fn gpu_metrics_v3_0_gives_the_three_gpu_readings() {
+        let mut b = vec![0u8; 264];
+        b[0..2].copy_from_slice(&264u16.to_le_bytes());
+        b[2] = 3; // format revision
+        b[3] = 0; // content revision
+        b[4..6].copy_from_slice(&4700u16.to_le_bytes()); // 47.00 C
+        b[42..44].copy_from_slice(&37u16.to_le_bytes()); // 37 %
+        b[174..176].copy_from_slice(&699u16.to_le_bytes()); // 699 MHz
+        assert_eq!(parse_gpu_metrics(&b), Some(GpuMetrics { busy_percent: Some(37.0), ghz: Some(0.699), temp_c: Some(47.0) }));
+        // 0xFFFF is "not available": that reading falls back to its own file
+        b[174..176].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(parse_gpu_metrics(&b).unwrap().ghz, None);
+        // another layout (a discrete GPU's v1.x, a newer v3.x) or a short file: not guessed at
+        let mut other = b.clone();
+        other[2] = 1;
+        assert_eq!(parse_gpu_metrics(&other), None);
+        other[2] = 3;
+        other[3] = 1;
+        assert_eq!(parse_gpu_metrics(&other), None);
+        assert_eq!(parse_gpu_metrics(&b[..100]), None);
+    }
+
+    #[test]
+    fn the_shown_drive_is_read_every_period_and_at_once_after_a_switch() {
+        let t0 = Instant::now();
+        let root = Some("root".to_string());
+        let data = Some("Data".to_string());
+        assert!(storage_due(None, t0, &root, &None), "the first reading happens at once");
+        let next = Some(t0 + STORAGE_PERIOD);
+        assert!(!storage_due(next, t0 + Duration::from_secs(1), &root, &root), "the same drive waits for its period");
+        assert!(!storage_due(next, t0 + Duration::from_secs(9), &root, &root));
+        assert!(storage_due(next, t0 + STORAGE_PERIOD, &root, &root), "then it is read again");
+        assert!(storage_due(next, t0 + Duration::from_secs(1), &data, &root), "another drive picked: read at once");
     }
 
     #[test]
