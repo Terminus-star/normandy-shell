@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 14:53:06 +0300
+Subject: [PATCH 09/19] Add a KonsoleCursorWidth setting
+
+When true, the beam, the underline and the outline of the unfocused block
+cursor are as thick as in Konsole: a twelfth of the cell width, at least one
+logical pixel (qMax(fontWidth / 12.0, 1.0)), rounded to whole device pixels
+so the edges stay crisp. Upstream Kwi draws them with the font's line width,
+which is half a logical pixel at scale 2. The animated cursor ends in a shape
+of the same thickness, so the smear lands exactly on the cursor. Only the
+cursor changes; glyph and underline decoration strokes keep the font's line
+width. The default is false (upstream's thickness).
+
+diff --git a/libs/ghostty-qt-quick/src/FontMetrics.h b/libs/ghostty-qt-quick/src/FontMetrics.h
+index 1968ca3..fbdf32b 100644
+--- a/libs/ghostty-qt-quick/src/FontMetrics.h
++++ b/libs/ghostty-qt-quick/src/FontMetrics.h
+@@ -5,6 +5,8 @@
+ 
+ #include <QFont>
+ #include <QSizeF>
++#include <QtGlobal>
++#include <cmath>
+ 
+ namespace GhosttyQt::Quick
+ {
+@@ -19,4 +21,23 @@ struct FontMetrics {
+ };
+ 
+ [[nodiscard]] FontMetrics fontMetrics(const QFont &font, qreal devicePixelRatio);
++
++// Konsole's cursor thickness in logical pixels: a twelfth of the cell width, at least one pixel (KDE/konsole,
++// TerminalPainter::drawCursor(): qMax(fontWidth / 12.0, 1.0)).
++[[nodiscard]] inline qreal konsoleCursorWidth(qreal cellWidth)
++{
++    return qMax(cellWidth / 12.0, 1.0);
++}
++
++// The thickness of the beam, the underline and the outline of the unfocused block. With the KonsoleCursorWidth setting
++// it is Konsole's width rounded to whole device pixels (at least one), so the edges stay crisp; without it, it is the
++// font's line width, as in upstream Kwi. The animated cursor ends in a shape of this thickness, too.
++[[nodiscard]] inline qreal cursorStrokeWidth(bool konsoleWidth, qreal fontStrokeWidth, qreal cellWidth, qreal devicePixelRatio)
++{
++    if (!konsoleWidth) {
++        return fontStrokeWidth;
++    }
++
++    return qMax(qreal(1), std::round(konsoleCursorWidth(cellWidth) * devicePixelRatio)) / devicePixelRatio;
++}
+ }
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.cpp b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+index 708db29..3880f1f 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.cpp
++++ b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+@@ -1182,7 +1182,7 @@ public:
+ 
+         const qreal cw{metrics.cellSize.width()};
+         const qreal ch{metrics.cellSize.height()};
+-        const qreal stroke{metrics.strokeWidth};
++        const qreal stroke{cursorStrokeWidth(options.konsoleCursorWidth, metrics.strokeWidth, cw, options.devicePixelRatio)};
+         const QPointF position{options.contentRect.topLeft() + QPointF(column * cw, frame.cursor.y() * ch)};
+         const qreal width{qMax(1, int(frame.rows.at(frame.cursor.y()).at(column).width)) * cw};
+         QVector<ColorQuad> quads;
+@@ -1294,7 +1294,8 @@ void TerminalNode::prepare(const Frame &frame, const Options &options)
+         || options.searchForeground != d->options.searchForeground || options.searchBackground != d->options.searchBackground;
+     const bool cursorChanged = frame.cursor != d->frame.cursor || frame.cursorStyle != d->frame.cursorStyle || frame.cursorVisible != d->frame.cursorVisible
+         || frame.cursorBlinking != d->frame.cursorBlinking || frame.cursorWideTail != d->frame.cursorWideTail || options.focused != d->options.focused
+-        || options.cursorBlinkVisible != d->options.cursorBlinkVisible || options.preedit.isEmpty() != d->options.preedit.isEmpty();
++        || options.cursorBlinkVisible != d->options.cursorBlinkVisible || options.preedit.isEmpty() != d->options.preedit.isEmpty()
++        || options.konsoleCursorWidth != d->options.konsoleCursorWidth;
+     const bool cursorTrailChanged{options.cursorTrail != d->options.cursorTrail || options.contentRect != d->options.contentRect
+                                   || frame.cursorColor != d->frame.cursorColor};
+     const bool blinkChanged{options.textBlinkVisible != d->options.textBlinkVisible};
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.h b/libs/ghostty-qt-quick/src/TerminalNode.h
+index b8563f1..46cdfde 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.h
++++ b/libs/ghostty-qt-quick/src/TerminalNode.h
+@@ -32,6 +32,7 @@ public:
+         bool focused{false};
+         bool cursorBlinkVisible{true};
+         bool textBlinkVisible{true};
++        bool konsoleCursorWidth{false}; // Beam, underline and hollow block as thick as in Konsole (see cursorStrokeWidth()).
+         QRegion searchMatches; // Viewport cell coordinates.
+         QRegion hoveredLink; // Viewport cell coordinates.
+         QPolygonF cursorTrail; // Four corners relative to the content rectangle's top left; empty: none.
+diff --git a/libs/kwi-terminal/autotests/cursortrailnodetest.cpp b/libs/kwi-terminal/autotests/cursortrailnodetest.cpp
+index 92326ce..d77f8b9 100644
+--- a/libs/kwi-terminal/autotests/cursortrailnodetest.cpp
++++ b/libs/kwi-terminal/autotests/cursortrailnodetest.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ #include "Frame.h"
++#include "FontMetrics.h"
+ #include "TerminalNode.h"
+ 
+ #include <QFontDatabase>
+@@ -15,6 +16,8 @@
+ 
+ using namespace GhosttyQt;
+ using GhosttyQt::Quick::TerminalNode;
++using GhosttyQt::Quick::cursorStrokeWidth;
++using GhosttyQt::Quick::konsoleCursorWidth;
+ 
+ namespace
+ {
+@@ -89,6 +92,9 @@ class CursorTrailNodeTest : public QObject
+ private Q_SLOTS:
+     void trailFramesDoNotRebuildRows();
+     void trailEdgesAreAntialiased();
++    void konsoleWidthIsATwelfthOfTheCellWidthAtLeastOnePixel();
++    void konsoleWidthIsSnappedToDevicePixels();
++    void cursorWidthSettingOffKeepsTheFontStroke();
+ };
+ 
+ // Every frame of the cursor animation changes only Options::cursorTrail. The node must then update its one trail
+@@ -194,5 +200,52 @@ void CursorTrailNodeTest::trailEdgesAreAntialiased()
+     QVERIFY2(partial > 40, qPrintable(QString::number(partial)));
+ }
+ 
++// Konsole: qMax(fontWidth / 12.0, 1.0) logical pixels. Cells narrower than 12 pixels give the one-pixel minimum, wider
++// ones a twelfth of their width.
++void CursorTrailNodeTest::konsoleWidthIsATwelfthOfTheCellWidthAtLeastOnePixel()
++{
++    QCOMPARE(konsoleCursorWidth(7), 1.0); // 7 / 12 = 0.58 < 1
++    QCOMPARE(konsoleCursorWidth(12), 1.0); // exactly 1
++    QCOMPARE(konsoleCursorWidth(24), 2.0);
++    QCOMPARE(konsoleCursorWidth(18), 1.5);
++    QCOMPARE(konsoleCursorWidth(30), 2.5);
++    QCOMPARE(konsoleCursorWidth(0), 1.0);
++}
++
++// With the setting on, the thickness is whole device pixels (never fewer than one), so the edges are crisp.
++void CursorTrailNodeTest::konsoleWidthIsSnappedToDevicePixels()
++{
++    // Scale 1: a 7 px cell gives 1 px, an 18 px cell 1.5 px, which rounds to 2.
++    QCOMPARE(cursorStrokeWidth(true, 0.5, 7, 1), 1.0);
++    QCOMPARE(cursorStrokeWidth(true, 0.5, 18, 1), 2.0);
++    // Scale 2: one logical pixel is two device pixels; 1.5 logical is three device pixels.
++    QCOMPARE(cursorStrokeWidth(true, 0.5, 7, 2), 1.0);
++    QCOMPARE(cursorStrokeWidth(true, 0.5, 18, 2), 1.5);
++    // Scale 1.5: the one-pixel minimum is 1.5 device pixels, which rounds to 2 device pixels = 4/3 logical.
++    QCOMPARE(cursorStrokeWidth(true, 0.5, 7, 1.5), 2.0 / 1.5);
++
++    for (const qreal dpr : {1.0, 1.25, 1.5, 2.0, 3.0}) {
++        for (int cell{5}; cell < 40; ++cell) {
++            const qreal device{cursorStrokeWidth(true, 0.5, cell, dpr) * dpr};
++            QVERIFY(qAbs(device - std::round(device)) < 1e-9);
++            QVERIFY(device >= 1.0);
++        }
++    }
++}
++
++// Off, the thickness is the font's line width, whatever the cell width and scale are: upstream's behaviour.
++void CursorTrailNodeTest::cursorWidthSettingOffKeepsTheFontStroke()
++{
++    for (const qreal dpr : {1.0, 2.0, 3.0}) {
++        for (const int cell : {7, 12, 24, 40}) {
++            QCOMPARE(cursorStrokeWidth(false, 0.5, cell, dpr), 0.5);
++            QCOMPARE(cursorStrokeWidth(false, 1.0, cell, dpr), 1.0);
++        }
++    }
++
++    TerminalNode::Options options;
++    QVERIFY(!options.konsoleCursorWidth);
++}
++
+ QTEST_MAIN(CursorTrailNodeTest)
+ #include "cursortrailnodetest.moc"
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 419e2ad..2ea9b75 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -646,6 +646,22 @@ void TerminalView::setAnimatingCursor(bool animating)
+     Q_EMIT animatingCursorChanged();
+ }
+ 
++bool TerminalView::konsoleCursorWidth() const
++{
++    return m_konsoleCursorWidth;
++}
++
++void TerminalView::setKonsoleCursorWidth(bool konsoleWidth)
++{
++    if (m_konsoleCursorWidth == konsoleWidth) {
++        return;
++    }
++
++    m_konsoleCursorWidth = konsoleWidth;
++    update();
++    Q_EMIT konsoleCursorWidthChanged();
++}
++
+ QPolygonF TerminalView::cursorTrail() const
+ {
+     return m_cursorTrail;
+@@ -916,7 +932,9 @@ void TerminalView::updateCursorTrail()
+         }
+ 
+         const int cells{qMax(1, int(m_frame.rows[row][column].width))};
+-        const qreal stroke{qMax(m_cellWidth / 12.0, 1.0)}; // Konsole's beam and underline thickness.
++        // Konsole's beam and underline thickness; with KonsoleCursorWidth snapped to device pixels like the static cursor.
++        const qreal dpr{window() ? window()->effectiveDevicePixelRatio() : 1.0};
++        const qreal stroke{m_konsoleCursorWidth ? GhosttyQt::Quick::cursorStrokeWidth(true, 0, m_cellWidth, dpr) : GhosttyQt::Quick::konsoleCursorWidth(m_cellWidth)};
+         const QRectF cell{column * m_cellWidth, row * m_cellHeight, cells * m_cellWidth, m_cellHeight};
+         QRectF rect{cell};
+ 
+@@ -989,6 +1007,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+     options.cursorBlinkVisible = m_cursorBlinkVisible || !hasActiveFocus();
+     options.textBlinkVisible = m_textBlinkVisible;
+     options.cursorTrail = m_cursorTrail;
++    options.konsoleCursorWidth = m_konsoleCursorWidth;
+     options.preedit = m_preedit;
+     options.preeditAttributes = m_preeditAttributes;
+     options.searchMatches = m_searchMatches;
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index b3fe6c3..94f9f76 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -210,6 +210,14 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * false, which draws no trail.
+      */
+     Q_PROPERTY(bool animatingCursor READ animatingCursor WRITE setAnimatingCursor NOTIFY animatingCursorChanged)
++    /*!
++     * \qmlproperty bool TerminalView::konsoleCursorWidth
++     * Whether the beam, the underline and the outline of the unfocused block cursor are as
++     * thick as in Konsole: a twelfth of the cell width, at least one logical pixel, rounded
++     * to whole device pixels. The animated cursor ends in the same thickness. The default is
++     * false, which draws the font's line width.
++     */
++    Q_PROPERTY(bool konsoleCursorWidth READ konsoleCursorWidth WRITE setKonsoleCursorWidth NOTIFY konsoleCursorWidthChanged)
+     /*!
+      * \qmlproperty bool TerminalView::requireCtrlForLinks
+      * Whether activating a link with the left mouse button requires Ctrl. The
+@@ -351,6 +359,8 @@ public:
+     void setCursorBlinking(bool blinking);
+     [[nodiscard]] bool animatingCursor() const;
+     void setAnimatingCursor(bool animating);
++    [[nodiscard]] bool konsoleCursorWidth() const;
++    void setKonsoleCursorWidth(bool konsoleWidth);
+     // The corners of the cursor trail, relative to the top-left corner of the grid; empty when no animation is running.
+     [[nodiscard]] QPolygonF cursorTrail() const;
+     [[nodiscard]] bool requireCtrlForLinks() const;
+@@ -513,6 +523,7 @@ Q_SIGNALS:
+     void middleClickPastesClipboardChanged();
+     void semanticInputClickChanged();
+     void animatingCursorChanged();
++    void konsoleCursorWidthChanged();
+     void requireCtrlForLinksChanged();
+     void selectionChanged();
+     void searchStatusChanged();
+@@ -671,6 +682,7 @@ private:
+     QPolygonF m_cursorTrailEnd;
+     QPolygonF m_cursorTrail; // Relative to the content origin.
+     bool m_animatingCursor{false};
++    bool m_konsoleCursorWidth{false};
+ 
+     bool m_cursorBlinking{false};
+     bool m_cursorBlinkVisible{true};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index 04f9792..c6607ca 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -37,6 +37,7 @@ TerminalComponents.Terminal {
+     view.cursorStyle: settings ? settings.cursorStyle : "block"
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
+     view.animatingCursor: settings ? settings.animatingCursor : false
++    view.konsoleCursorWidth: settings ? settings.konsoleCursorWidth : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
+     view.middleClickPastesClipboard: settings ? settings.middleClickPastesClipboard : false
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index 6da9a26..0b61b0c 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -92,6 +92,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::cursorBlinkingChanged,
+                                 &TerminalPreferences::openNewInstancesInTabsChanged,
+                                 &TerminalPreferences::animatingCursorChanged,
++                                &TerminalPreferences::konsoleCursorWidthChanged,
+                                 &TerminalPreferences::confirmCloseRunningChanged,
+                                 &TerminalPreferences::confirmMultilinePasteChanged,
+                                 &TerminalPreferences::copyOnSelectChanged,
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index bbf13cc..3138191 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -143,6 +143,10 @@
+             <label>The cursor leaves an animated trail when it moves (like Konsole's animated cursor).</label>
+             <default>false</default>
+         </entry>
++        <entry name="konsoleCursorWidth" key="KonsoleCursorWidth" type="Bool">
++            <label>The beam, underline and unfocused block cursor are as thick as in Konsole (a twelfth of the cell width, at least one pixel).</label>
++            <default>false</default>
++        </entry>
+     </group>
+     <group name="Behavior">
+         <entry name="openNewInstancesInTabs" key="OpenNewInstancesInTabs" type="Bool">

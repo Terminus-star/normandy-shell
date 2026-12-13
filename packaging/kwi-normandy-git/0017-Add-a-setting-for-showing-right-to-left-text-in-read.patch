@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Fri, 11 Dec 2026 15:42:23 +0300
+Subject: [PATCH 17/19] Add a setting for showing right-to-left text in reading
+ order
+
+Replaces the temporary KWI_BIDI environment switch with a BidirectionalText
+entry in [Appearance], a checkbox under Appearance > Text and a
+TerminalView::bidirectionalText property that drives both drawing and pointer
+mapping. Off by default. The KPart reports it as Konsole's
+BidiRenderingEnabled.
+
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index f2858cc..0b5e322 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -53,13 +53,6 @@ namespace Kwi
+ {
+ namespace
+ {
+-// Whether rows with right-to-left text are drawn in visual order. Drawing and pointer mapping must agree.
+-// shortcut: an environment switch until the setting exists (step 5 of the bidi plan); remove it then.
+-bool bidiEnabled()
+-{
+-    return qEnvironmentVariableIntValue("KWI_BIDI") == 1;
+-}
+-
+ int accumulateWheelSteps(qreal delta, qreal stepSize, qreal &remainder)
+ {
+     // Like QAbstractSlider, discard the old fraction when direction reverses.
+@@ -596,6 +589,23 @@ void TerminalView::setBackgroundOpacity(qreal opacity)
+     Q_EMIT backgroundOpacityChanged();
+ }
+ 
++bool TerminalView::bidirectionalText() const
++{
++    return m_bidirectionalText;
++}
++
++void TerminalView::setBidirectionalText(bool enabled)
++{
++    if (m_bidirectionalText == enabled) {
++        return;
++    }
++
++    m_bidirectionalText = enabled;
++    update();
++
++    Q_EMIT appearanceChanged();
++}
++
+ QString TerminalView::cursorStyle() const
+ {
+     return m_cursorStyle;
+@@ -1006,7 +1016,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+     GhosttyQt::Quick::TerminalNode::Options options;
+     options.rect = boundingRect();
+     options.backgroundOpacity = m_backgroundOpacity;
+-    options.bidi = bidiEnabled();
++    options.bidi = m_bidirectionalText;
+     options.font = m_font;
+     options.devicePixelRatio = window()->effectiveDevicePixelRatio();
+     // Align the painted origin without changing the grid's logical size.
+@@ -1932,7 +1942,7 @@ QPoint TerminalView::cellAt(QPointF position) const
+ 
+     // A row with right-to-left text is drawn in visual order; the pointer hits a visual column, the grid wants the
+     // stored one. Rows without right-to-left text return at once from resolveBidi.
+-    if (bidiEnabled() && cell.y() < m_frame.rows.size()) {
++    if (m_bidirectionalText && cell.y() < m_frame.rows.size()) {
+         cell.setX(GhosttyQt::resolveBidi(m_frame.rows[cell.y()]).toLogical(cell.x()));
+     }
+ 
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index aa85af6..0c98ee6 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -173,6 +173,13 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * process can override this through escape sequences.
+      */
+     Q_PROPERTY(bool cursorBlinking READ cursorBlinking WRITE setCursorBlinking NOTIFY appearanceChanged)
++    /*!
++     * \qmlproperty bool TerminalView::bidirectionalText
++     * Whether rows containing right-to-left text are shown in reading order,
++     * with pointer positions mapped back to the stored columns. The default is
++     * false: rows are shown in stored order, as most terminals do.
++     */
++    Q_PROPERTY(bool bidirectionalText READ bidirectionalText WRITE setBidirectionalText NOTIFY appearanceChanged)
+     /*!
+      * \qmlproperty bool TerminalView::confirmMultilinePaste
+      * Whether a paste containing a newline or carriage return emits
+@@ -377,6 +384,8 @@ public:
+     void setKonsoleCursorWidth(bool konsoleWidth);
+     // The corners of the cursor trail, relative to the top-left corner of the grid; empty when no animation is running.
+     [[nodiscard]] QPolygonF cursorTrail() const;
++    [[nodiscard]] bool bidirectionalText() const;
++    void setBidirectionalText(bool enabled);
+     [[nodiscard]] bool requireCtrlForLinks() const;
+     void setRequireCtrlForLinks(bool required);
+ 
+@@ -703,6 +712,7 @@ private:
+     bool m_konsoleCursorWidth{false};
+ 
+     bool m_cursorBlinking{false};
++    bool m_bidirectionalText{false};
+     bool m_cursorBlinkVisible{true};
+     bool m_textBlinkVisible{true};
+     bool m_hasBlinkingText{false};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index efcc2da..d67c58f 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -38,6 +38,7 @@ TerminalComponents.Terminal {
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
+     view.animatingCursor: settings ? settings.animatingCursor : false
+     view.konsoleCursorWidth: settings ? settings.konsoleCursorWidth : false
++    view.bidirectionalText: settings ? settings.bidirectionalText : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
+     view.middleClickPastesClipboard: settings ? settings.middleClickPastesClipboard : false
+diff --git a/src/declarative/settings/AppearanceSettings.qml b/src/declarative/settings/AppearanceSettings.qml
+index e0c89a4..1bc86b9 100644
+--- a/src/declarative/settings/AppearanceSettings.qml
++++ b/src/declarative/settings/AppearanceSettings.qml
+@@ -141,6 +141,21 @@ SettingsPage {
+                     Accessible.name: KI18n.i18nc("@info:accessibility", "Terminal font preview")
+                 }
+             }
++
++            Forms.FormEntry {
++                contentItem: Controls.CheckBox {
++                    objectName: "bidirectionalTextSetting"
++                    Layout.fillWidth: true
++                    text: KI18n.i18nc("@option:check", "Show right-to-left text in reading order")
++                    enabled: !root.appSettings.isBidirectionalTextImmutable
++                    checked: root.appSettings.bidirectionalText
++
++                    onToggled: {
++                        root.appSettings.bidirectionalText = checked;
++                        root.appSettings.save();
++                    }
++                }
++            }
+         }
+ 
+         Forms.FormGroup {
+diff --git a/src/kpart/PresetProperties.cpp b/src/kpart/PresetProperties.cpp
+index 2920a19..47322e5 100644
+--- a/src/kpart/PresetProperties.cpp
++++ b/src/kpart/PresetProperties.cpp
+@@ -162,6 +162,10 @@ QVariant property(const TerminalSession *session, const QString &name)
+         return settings->cursorBlinking();
+     }
+ 
++    if (name == u"BidiRenderingEnabled") {
++        return settings->bidirectionalText();
++    }
++
+     if (name == u"AutoCopySelectedText") {
+         return settings->copyOnSelect();
+     }
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index 0b61b0c..2e4fc73 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -80,6 +80,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::showTabStatusIconsChanged,
+                                 &TerminalPreferences::showPaneHeadersChanged,
+                                 &TerminalPreferences::showScrollBarChanged,
++                                &TerminalPreferences::bidirectionalTextChanged,
+                                 &TerminalPreferences::useCustomWindowSizeChanged,
+                                 &TerminalPreferences::windowColumnsChanged,
+                                 &TerminalPreferences::windowRowsChanged,
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index 3138191..10b0078 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -113,6 +113,9 @@
+         <entry name="showScrollBar" key="ShowScrollBar" type="Bool">
+             <default>true</default>
+         </entry>
++        <entry name="bidirectionalText" key="BidirectionalText" type="Bool">
++            <default>false</default>
++        </entry>
+     </group>
+     <group name="Terminal">
+         <entry name="scrollbackLines" key="ScrollbackLines" type="Int">

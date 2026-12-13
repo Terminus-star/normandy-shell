@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:14:19 +0300
+Subject: [PATCH 07/19] Test the middle click and semantic click settings
+
+Both tests exercise the opt-in path with the existing input fixture: the
+middle click test compares the pasted bytes, the semantic click test feeds
+OSC 133 marks and checks the arrow keys that a click sends.
+
+diff --git a/libs/kwi-terminal/autotests/terminalinputtest.cpp b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+index 06bfe86..018e8ca 100644
+--- a/libs/kwi-terminal/autotests/terminalinputtest.cpp
++++ b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+@@ -177,6 +177,8 @@ private Q_SLOTS:
+     void rectangularSelectionOverridesMouseReporting();
+     void readOnlyBlocksInputButRepliesToTerminalQueries();
+     void copyOnSelectIsOptIn();
++    void middleClickPastesClipboardIsOptIn();
++    void semanticInputClickMovesCursor();
+     void shiftClickExtendsSelection_data();
+     void shiftClickExtendsSelection();
+     void shiftClickAfterScrolling();
+@@ -636,6 +638,47 @@ void TerminalInputTest::copyOnSelectIsOptIn()
+     QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("beta"));
+ }
+ 
++// A middle click pastes the clipboard only when middleClickPastesClipboard is enabled.
++void TerminalInputTest::middleClickPastesClipboardIsOptIn()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    fixture.session.feed("\x1b[2J\x1b[H");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QGuiApplication::clipboard()->setText(QStringLiteral("clipboard"));
++
++    if (QGuiApplication::clipboard()->supportsSelection()) {
++        QGuiApplication::clipboard()->setText(QStringLiteral("selection"), QClipboard::Selection);
++        QTest::mouseClick(&fixture.window, Qt::MiddleButton, Qt::NoModifier, fixture.position(3.5, 0.5).toPoint());
++        QTRY_COMPARE(fixture.captured(), QByteArray("selection"));
++    }
++
++    const QByteArray before{fixture.captured()};
++    QVERIFY(fixture.view.setProperty("middleClickPastesClipboard", true));
++    QTest::mouseClick(&fixture.window, Qt::MiddleButton, Qt::NoModifier, fixture.position(3.5, 0.5).toPoint());
++    QTRY_COMPARE(fixture.captured(), before + QByteArray("clipboard"));
++}
++
++// With OSC 133 prompt marks, a click on the line being edited sends the arrow keys that move the cursor there.
++void TerminalInputTest::semanticInputClickMovesCursor()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    // "$ " is the prompt, "hello world" is input; the cursor ends up in column 13.
++    fixture.session.feed("\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07hello world");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QTRY_VERIFY(fixture.view.inputMethodQuery(Qt::ImCursorRectangle).toRectF().x() > fixture.origin.x());
++
++    // Disabled by default: nothing is sent. A different column keeps the later click from counting as a double click.
++    QTest::mouseClick(&fixture.window, Qt::LeftButton, Qt::NoModifier, fixture.position(8.5, 0.5).toPoint());
++    QVERIFY(fixture.view.setProperty("semanticInputClick", true));
++    // The prompt itself is not input.
++    QTest::mouseClick(&fixture.window, Qt::LeftButton, Qt::NoModifier, fixture.position(0.5, 0.5).toPoint());
++    // Column 4 is nine cells left of the cursor.
++    QTest::mouseClick(&fixture.window, Qt::LeftButton, Qt::NoModifier, fixture.position(4.5, 0.5).toPoint());
++    QTRY_COMPARE(fixture.captured(), QByteArray("\x1b[D").repeated(9));
++}
++
+ void TerminalInputTest::shiftClickExtendsSelection_data()
+ {
+     QTest::addColumn<bool>("reverse");

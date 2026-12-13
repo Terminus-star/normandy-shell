@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Thu, 10 Dec 2026 17:09:00 +0300
+Subject: [PATCH 16/19] Map pointer columns back through the bidi order
+
+Rows with right-to-left text are drawn in visual order, so a click, a drag
+selection, a hovered link or an accessibility hit-test lands on a visual
+column. TerminalView::cellAt now maps it back to the stored column; every
+pointer path goes through it. Adds biditest for the order tables.
+
+diff --git a/libs/ghostty-qt/autotests/CMakeLists.txt b/libs/ghostty-qt/autotests/CMakeLists.txt
+index c98f3d2..b297eb2 100644
+--- a/libs/ghostty-qt/autotests/CMakeLists.txt
++++ b/libs/ghostty-qt/autotests/CMakeLists.txt
+@@ -1,7 +1,7 @@
+ # SPDX-FileCopyrightText: 2026 Eike Hein <hein@kde.org>
+ # SPDX-License-Identifier: BSD-2-Clause
+ 
+-ecm_add_tests(terminaltest.cpp searchtest.cpp historytest.cpp
++ecm_add_tests(terminaltest.cpp searchtest.cpp historytest.cpp biditest.cpp
+     NAME_PREFIX ghostty-qt-
+     LINK_LIBRARIES ghostty-qt Qt6::Test
+     TEST_NAMES_VAR ghostty_tests)
+diff --git a/libs/ghostty-qt/autotests/biditest.cpp b/libs/ghostty-qt/autotests/biditest.cpp
+new file mode 100644
+index 0000000..fb19d18
+--- /dev/null
++++ b/libs/ghostty-qt/autotests/biditest.cpp
+@@ -0,0 +1,91 @@
++// SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "Bidi.h"
++
++#include <QObject>
++#include <QTest>
++
++using namespace GhosttyQt;
++
++namespace
++{
++// One cell per character; a space is stored as " " as the terminal does.
++QVector<Cell> row(const QString &text)
++{
++    QVector<Cell> cells;
++
++    for (const QChar ch : text) {
++        Cell cell;
++        cell.text = QString(ch);
++        cells += cell;
++    }
++
++    return cells;
++}
++}
++
++class BidiTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void leftToRightRowsStayAsTheyAre()
++    {
++        const BidiRow bidi{resolveBidi(row(QStringLiteral("hello world 123")))};
++        QVERIFY(bidi.isIdentity());
++        QCOMPARE(bidi.toLogical(4), 4);
++        QCOMPARE(bidi.toVisual(4), 4);
++    }
++
++    void rightToLeftWordsAreReversedInPlace()
++    {
++        // "ab " then Hebrew shin-lamed-vav-mem: the four Hebrew cells (3..6) are shown in reverse.
++        const BidiRow bidi{resolveBidi(row(QStringLiteral("ab שלום")))};
++        QVERIFY(!bidi.isIdentity());
++        QCOMPARE(bidi.visualToLogical, (QVector<int>{0, 1, 2, 6, 5, 4, 3}));
++        QVERIFY(!bidi.isRightToLeft(1));
++        QVERIFY(bidi.isRightToLeft(3));
++    }
++
++    void pointerMappingRoundTrips()
++    {
++        // Two Arabic words between Latin text: every visual column maps to one stored column and back.
++        const BidiRow bidi{resolveBidi(row(QStringLiteral("x السلام عليكم y")))};
++        QVERIFY(!bidi.isIdentity());
++
++        for (int visual{0}; visual < bidi.visualToLogical.size(); ++visual) {
++            QCOMPARE(bidi.toVisual(bidi.toLogical(visual)), visual);
++        }
++
++        // Columns: "x " 0-1, first word 2-7, space 8, second word 9-13, " y" 14-15. The first stored Arabic letter
++        // (column 2) is drawn at the right end of the Arabic part.
++        QCOMPARE(bidi.toVisual(2), 13);
++        QCOMPARE(bidi.toLogical(13), 2);
++        // Latin at either end does not move.
++        QCOMPARE(bidi.toLogical(0), 0);
++        QCOMPARE(bidi.toLogical(15), 15);
++    }
++
++    void wideCellsKeepTheirSpacerBehind()
++    {
++        // A wide cell (width 2 + spacer) inside right-to-left text stays leader first in visual order.
++        QVector<Cell> cells{row(QStringLiteral("של"))};
++        Cell wide;
++        wide.text = QStringLiteral("中");
++        wide.width = 2;
++        Cell spacer;
++        spacer.width = 0;
++        cells.insert(1, spacer);
++        cells.insert(1, wide);
++        const BidiRow bidi{resolveBidi(cells)};
++
++        const int leader{bidi.toVisual(1)};
++        QCOMPARE(bidi.toLogical(leader + 1), 2);
++    }
++};
++
++// resolveBidi lays text out with QTextLayout, which needs fonts and so a QGuiApplication.
++QTEST_MAIN(BidiTest)
++
++#include "biditest.moc"
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 784d4c4..f2858cc 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -6,6 +6,7 @@
+ #include "SessionEvents_p.h"
+ #include "TerminalColors.h"
+ #include "TerminalSearch.h"
++#include <Bidi.h>
+ #include <FontMetrics.h>
+ #include <PreeditLayout.h>
+ #include <TerminalNode.h>
+@@ -52,6 +53,13 @@ namespace Kwi
+ {
+ namespace
+ {
++// Whether rows with right-to-left text are drawn in visual order. Drawing and pointer mapping must agree.
++// shortcut: an environment switch until the setting exists (step 5 of the bidi plan); remove it then.
++bool bidiEnabled()
++{
++    return qEnvironmentVariableIntValue("KWI_BIDI") == 1;
++}
++
+ int accumulateWheelSteps(qreal delta, qreal stepSize, qreal &remainder)
+ {
+     // Like QAbstractSlider, discard the old fraction when direction reverses.
+@@ -998,8 +1006,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+     GhosttyQt::Quick::TerminalNode::Options options;
+     options.rect = boundingRect();
+     options.backgroundOpacity = m_backgroundOpacity;
+-    // shortcut: an environment switch until the setting exists (step 5 of the bidi plan); remove it then.
+-    options.bidi = qEnvironmentVariableIntValue("KWI_BIDI") == 1;
++    options.bidi = bidiEnabled();
+     options.font = m_font;
+     options.devicePixelRatio = window()->effectiveDevicePixelRatio();
+     // Align the painted origin without changing the grid's logical size.
+@@ -1920,8 +1927,16 @@ QVariant TerminalView::inputMethodQuery(Qt::InputMethodQuery query) const
+ 
+ QPoint TerminalView::cellAt(QPointF position) const
+ {
+-    return {qBound(0, int((position.x() - Padding) / m_cellWidth), qMax(0, m_frame.columns - 1)),
+-            qBound(0, int((position.y() - Padding) / m_cellHeight), qMax(0, int(m_frame.rows.size()) - 1))};
++    QPoint cell{qBound(0, int((position.x() - Padding) / m_cellWidth), qMax(0, m_frame.columns - 1)),
++                qBound(0, int((position.y() - Padding) / m_cellHeight), qMax(0, int(m_frame.rows.size()) - 1))};
++
++    // A row with right-to-left text is drawn in visual order; the pointer hits a visual column, the grid wants the
++    // stored one. Rows without right-to-left text return at once from resolveBidi.
++    if (bidiEnabled() && cell.y() < m_frame.rows.size()) {
++        cell.setX(GhosttyQt::resolveBidi(m_frame.rows[cell.y()]).toLogical(cell.x()));
++    }
++
++    return cell;
+ }
+ 
+ QPointF TerminalView::terminalPosition(QPointF position) const

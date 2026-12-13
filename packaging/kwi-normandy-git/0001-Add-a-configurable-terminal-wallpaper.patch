@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:08:14 +0300
+Subject: [PATCH 01/19] Add a configurable terminal wallpaper
+
+New Appearance keys WallpaperPath, WallpaperOpacity, WallpaperFillMode
+(crop, fit, stretch, tile, center) and WallpaperAnchorX/Y. The default
+path is empty, which draws nothing and leaves the view unchanged. With a
+wallpaper the view background is left see-through and the scheme colour
+is drawn under the image, like Konsole's colour scheme wallpaper.
+
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index 85de768..f09a4cb 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -12,6 +12,16 @@ TerminalComponents.Terminal {
+     property TerminalSession applicationSession: null
+     readonly property AppSettings settings: applicationSession ? applicationSession.settings : null
+     readonly property alias terminal: root.view
++    readonly property bool wallpaperActive: settings !== null && settings.wallpaperPath.length > 0 && wallpaperImage.status === Image.Ready
++    readonly property url wallpaperUrl: {
++        const path = settings ? settings.wallpaperPath : "";
++
++        if (path.length === 0)
++            return "";
++
++        // Encode each segment: a plain path would resolve against the QML file's base URL.
++        return path.startsWith("file:") ? path : "file://" + path.split("/").map(encodeURIComponent).join("/");
++    }
+ 
+     session: applicationSession
+     showScrollBar: settings ? settings.showScrollBar : true
+@@ -21,10 +31,51 @@ TerminalComponents.Terminal {
+     view.colorScheme: settings ? settings.colorScheme : "system"
+     view.boldFontEnabled: !settings || settings.boldTextStyle !== AppSettings.BrightColors
+     view.boldIsBright: settings ? settings.boldTextStyle !== AppSettings.BoldFont : false
+-    view.backgroundOpacity: settings ? settings.backgroundOpacity : 1
++    // With a wallpaper the view's own background is left see-through (the wallpaper and the scheme colour below replace it).
++    view.backgroundOpacity: settings && !wallpaperActive ? settings.backgroundOpacity : (settings ? 0 : 1)
+     view.cursorStyle: settings ? settings.cursorStyle : "block"
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
+     view.requireCtrlForLinks: settings ? settings.requireCtrlForLinks : true
++
++    // The scheme's background colour, which shows through a wallpaper that is not fully opaque.
++    Rectangle {
++        z: -2
++        anchors.fill: root.view
++        visible: root.wallpaperActive
++        color: Qt.alpha(root.view.backgroundColor, root.settings ? root.settings.backgroundOpacity : 1)
++        Accessible.ignored: true
++    }
++
++    // The wallpaper image. WallpaperFillMode is crop, fit, stretch, tile or center; the anchor places a cropped,
++    // fitted or centered image inside the view (0.5, 0.5 is the middle).
++    Item {
++        z: -1
++        anchors.fill: root.view
++        clip: true
++        opacity: root.wallpaperActive && root.settings ? root.settings.wallpaperOpacity : 0
++        Accessible.ignored: true
++
++        Image {
++            id: wallpaperImage
++
++            readonly property string mode: root.settings ? root.settings.wallpaperFillMode : "crop"
++            readonly property bool scaled: mode !== "stretch" && mode !== "tile"
++            readonly property real factor: implicitWidth <= 0 || implicitHeight <= 0 ? 1
++                : mode === "fit" ? Math.min(parent.width / implicitWidth, parent.height / implicitHeight)
++                : mode === "center" ? 1
++                : Math.max(parent.width / implicitWidth, parent.height / implicitHeight)
++
++            source: root.wallpaperUrl
++            asynchronous: true
++            smooth: true
++            fillMode: mode === "tile" ? Image.Tile : Image.Stretch
++            width: scaled ? implicitWidth * factor : parent.width
++            height: scaled ? implicitHeight * factor : parent.height
++            x: scaled && root.settings ? (parent.width - width) * root.settings.wallpaperAnchorX : 0
++            y: scaled && root.settings ? (parent.height - height) * root.settings.wallpaperAnchorY : 0
++            Accessible.ignored: true
++        }
++    }
+ }
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index c43100f..fa67273 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -35,6 +35,11 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::boldTextStyleChanged,
+                                 &TerminalPreferences::backgroundOpacityChanged,
+                                 &TerminalPreferences::backgroundBlurChanged,
++                                &TerminalPreferences::wallpaperPathChanged,
++                                &TerminalPreferences::wallpaperOpacityChanged,
++                                &TerminalPreferences::wallpaperFillModeChanged,
++                                &TerminalPreferences::wallpaperAnchorXChanged,
++                                &TerminalPreferences::wallpaperAnchorYChanged,
+                                 &TerminalPreferences::tabBarPositionChanged,
+                                 &TerminalPreferences::autoHideTabBarChanged,
+                                 &TerminalPreferences::showTabStatusIconsChanged,
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index 2f950a7..df4b65c 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -34,6 +34,29 @@
+         <entry name="backgroundBlur" key="BackgroundBlur" type="Bool">
+             <default>false</default>
+         </entry>
++        <entry name="wallpaperPath" key="WallpaperPath" type="Path">
++            <label>Image drawn behind the terminal text. Empty means no wallpaper.</label>
++            <default></default>
++        </entry>
++        <entry name="wallpaperOpacity" key="WallpaperOpacity" type="Double">
++            <default>1.0</default>
++            <min>0.0</min>
++            <max>1.0</max>
++        </entry>
++        <entry name="wallpaperFillMode" key="WallpaperFillMode" type="String">
++            <label>One of crop, fit, stretch, tile or center.</label>
++            <default>crop</default>
++        </entry>
++        <entry name="wallpaperAnchorX" key="WallpaperAnchorX" type="Double">
++            <default>0.5</default>
++            <min>0.0</min>
++            <max>1.0</max>
++        </entry>
++        <entry name="wallpaperAnchorY" key="WallpaperAnchorY" type="Double">
++            <default>0.5</default>
++            <min>0.0</min>
++            <max>1.0</max>
++        </entry>
+         <entry name="tabBarPosition" key="TabBarPosition" type="Enum">
+             <choices name="TabBarPosition">
+                 <choice name="Top"/>

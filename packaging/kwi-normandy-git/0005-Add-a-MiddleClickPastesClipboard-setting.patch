@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:11:05 +0300
+Subject: [PATCH 05/19] Add a MiddleClickPastesClipboard setting
+
+When true, a middle click pastes the clipboard instead of the primary
+selection (Konsole's MiddleClickPasteMode=1). The default keeps pasting
+the primary selection.
+
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index cc70339..37338d7 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -1830,7 +1830,7 @@ void TerminalView::mousePressEvent(QMouseEvent *event)
+             m_session->terminal()->cancelSelectionGesture();
+ 
+         if (event->button() == Qt::MiddleButton) {
+-            requestPaste(QGuiApplication::clipboard()->text(QClipboard::Selection));
++            requestPaste(QGuiApplication::clipboard()->text(m_middleClickPastesClipboard ? QClipboard::Clipboard : QClipboard::Selection));
+         } else if (event->button() == Qt::RightButton) {
+             Q_EMIT contextMenuRequested(event->position());
+         }
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 9cee3a1..81d5003 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -185,6 +185,12 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * platforms that support it.
+      */
+     Q_PROPERTY(bool copyOnSelect MEMBER m_copyOnSelect NOTIFY copyOnSelectChanged)
++    /*!
++     * \qmlproperty bool TerminalView::middleClickPastesClipboard
++     * Whether a middle click pastes the clipboard instead of the primary
++     * selection. The default is false, which pastes the primary selection.
++     */
++    Q_PROPERTY(bool middleClickPastesClipboard MEMBER m_middleClickPastesClipboard NOTIFY middleClickPastesClipboardChanged)
+     /*!
+      * \qmlproperty bool TerminalView::requireCtrlForLinks
+      * Whether activating a link with the left mouse button requires Ctrl. The
+@@ -481,6 +487,7 @@ Q_SIGNALS:
+     void backgroundOpacityChanged();
+     void confirmMultilinePasteChanged();
+     void copyOnSelectChanged();
++    void middleClickPastesClipboardChanged();
+     void requireCtrlForLinksChanged();
+     void selectionChanged();
+     void searchStatusChanged();
+@@ -637,6 +644,7 @@ private:
+ 
+     bool m_confirmMultilinePaste{true};
+     bool m_copyOnSelect{false};
++    bool m_middleClickPastesClipboard{false};
+     bool m_requireCtrlForLinks{true};
+ 
+     bool m_keyboardSelectionMode{false};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index cd2dc90..e5f865b 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -38,6 +38,7 @@ TerminalComponents.Terminal {
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
++    view.middleClickPastesClipboard: settings ? settings.middleClickPastesClipboard : false
+     view.requireCtrlForLinks: settings ? settings.requireCtrlForLinks : true
+ 
+     // A text badge in the top-right corner, drawn like Konsole's: bold, translucent, 16 px from the corner.
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index dc780e5..d3dab48 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -94,6 +94,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::confirmCloseRunningChanged,
+                                 &TerminalPreferences::confirmMultilinePasteChanged,
+                                 &TerminalPreferences::copyOnSelectChanged,
++                                &TerminalPreferences::middleClickPastesClipboardChanged,
+                                 &TerminalPreferences::requireCtrlForLinksChanged};
+ 
+     for (const auto signal : changeSignals) {
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index 575c1e0..63a9172 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -166,6 +166,10 @@
+         <entry name="copyOnSelect" key="CopyOnSelect" type="Bool">
+             <default>false</default>
+         </entry>
++        <entry name="middleClickPastesClipboard" key="MiddleClickPastesClipboard" type="Bool">
++            <label>A middle click pastes the clipboard instead of the primary selection.</label>
++            <default>false</default>
++        </entry>
+         <entry name="requireCtrlForLinks" key="RequireCtrlForLinks" type="Bool">
+             <default>true</default>
+         </entry>

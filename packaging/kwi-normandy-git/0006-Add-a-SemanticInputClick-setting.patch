@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:12:21 +0300
+Subject: [PATCH 06/19] Add a SemanticInputClick setting
+
+When true, a left click on the command line being edited moves the text
+cursor there by sending Left or Right key presses, like Konsole's
+SemanticInputClick. It needs a shell that marks prompt and input with
+OSC 133. The default is false.
+
+diff --git a/libs/ghostty-qt/src/Terminal.cpp b/libs/ghostty-qt/src/Terminal.cpp
+index 05fec6b..653f92e 100644
+--- a/libs/ghostty-qt/src/Terminal.cpp
++++ b/libs/ghostty-qt/src/Terminal.cpp
+@@ -1686,6 +1686,19 @@ QString Terminal::linkAt(QPoint cell) const
+     return QString::fromUtf8(text);
+ }
+ 
++bool Terminal::isInputCell(QPoint cell) const
++{
++    d->assertThread();
++    const auto ref = d->ref(cell);
++    GhosttyCell data{0};
++    GhosttyCellSemanticContent semantic{GHOSTTY_CELL_SEMANTIC_OUTPUT};
++    const GhosttyCellData keys[] = {GHOSTTY_CELL_DATA_SEMANTIC_CONTENT};
++    void *values[] = {&semantic};
++
++    return ref.node && ghostty_grid_ref_cell(&ref, &data) == GHOSTTY_SUCCESS
++        && ghostty_cell_get_multi(data, std::size(keys), keys, values, nullptr) == GHOSTTY_SUCCESS && semantic == GHOSTTY_CELL_SEMANTIC_INPUT;
++}
++
+ QString Terminal::workingDirectoryUrl() const
+ {
+     d->assertThread();
+diff --git a/libs/ghostty-qt/src/Terminal.h b/libs/ghostty-qt/src/Terminal.h
+index 9429548..755a2c6 100644
+--- a/libs/ghostty-qt/src/Terminal.h
++++ b/libs/ghostty-qt/src/Terminal.h
+@@ -187,6 +187,8 @@ public:
+     [[nodiscard]] QString historyText() const;
+     [[nodiscard]] QString commandOutput() const;
+     [[nodiscard]] QString linkAt(QPoint cell) const;
++    // Whether the viewport cell holds command input, as marked by the shell with OSC 133 semantic prompts.
++    [[nodiscard]] bool isInputCell(QPoint cell) const;
+     [[nodiscard]] QString workingDirectoryUrl() const;
+ 
+     void clearScrollback();
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 37338d7..e4c15eb 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -1336,6 +1336,61 @@ void TerminalView::encodeKey(QKeyEvent *event)
+     event->accept();
+ }
+ 
++void TerminalView::moveInputCursorTo(QPoint target)
++{
++    if (!m_session || !m_session->terminal() || m_session->isReadOnly() || !m_frame.cursorVisible) {
++        return;
++    }
++
++    auto *terminal = m_session->terminal();
++    const int columns{m_frame.columns};
++    const QPoint cursor{m_frame.cursor};
++
++    if (columns < 1 || cursor.x() < 0 || cursor.y() < 0 || cursor.y() >= m_frame.rows.size() || !terminal->isInputCell(target)) {
++        return;
++    }
++
++    // The cursor rests on the cell after the last typed character, which the shell has not marked as input.
++    const int from{cursor.y() * columns + cursor.x()};
++    const int to{target.y() * columns + target.x()};
++    const auto cell = [columns](int index) {
++        return QPoint{index % columns, index / columns};
++    };
++
++    if (to == from || !(terminal->isInputCell(cursor) || (from > 0 && terminal->isInputCell(cell(from - 1))))) {
++        return;
++    }
++
++    // Only a command line that wraps over several rows counts as one line.
++    for (int row{qMin(cursor.y(), target.y())}; row < qMax(cursor.y(), target.y()); ++row) {
++        if (!m_frame.rowWrapped.value(row)) {
++            return;
++        }
++    }
++
++    const int step{to > from ? 1 : -1};
++    int moves{0};
++
++    for (int index{from}; index != to; index += step) {
++        const QPoint crossed{cell(step > 0 ? index : index - 1)};
++
++        // Skip the spacer half of a wide character.
++        if (crossed.y() < m_frame.rows.size() && crossed.x() < m_frame.rows.at(crossed.y()).size() && m_frame.rows.at(crossed.y()).at(crossed.x()).width == 0) {
++            continue;
++        }
++
++        ++moves;
++    }
++
++    // Encode the arrow key as the shell expects it, which depends on the cursor key mode.
++    const QKeyEvent arrow{QEvent::KeyPress, step > 0 ? Qt::Key_Right : Qt::Key_Left, Qt::NoModifier};
++    const QByteArray output{terminal->encodeKey(arrow, {.capsLock = m_modifierKeyInfo->isKeyLocked(Qt::Key_CapsLock), .numLock = m_modifierKeyInfo->isKeyLocked(Qt::Key_NumLock)})};
++
++    if (!output.isEmpty() && moves > 0) {
++        m_session->send(output.repeated(moves));
++    }
++}
++
+ bool TerminalView::keyboardSelectionMode() const
+ {
+     return m_keyboardSelectionMode;
+@@ -1913,6 +1968,8 @@ void TerminalView::mouseReleaseEvent(QMouseEvent *event)
+         if (event->button() == Qt::LeftButton && !m_requireCtrlForLinks && !m_hoveredLink.isEmpty() && !hasSelection()
+             && linkActivationAllowed(event->modifiers()) && m_hoveredLink == linkAtPosition(event->position())) {
+             openLink();
++        } else if (m_semanticInputClick && event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier && selectedText().isEmpty()) {
++            moveInputCursorTo(cellAt(event->position()));
+         }
+ 
+         auto *clipboard = QGuiApplication::clipboard();
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 81d5003..734eb7b 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -191,6 +191,14 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * selection. The default is false, which pastes the primary selection.
+      */
+     Q_PROPERTY(bool middleClickPastesClipboard MEMBER m_middleClickPastesClipboard NOTIFY middleClickPastesClipboardChanged)
++    /*!
++     * \qmlproperty bool TerminalView::semanticInputClick
++     * Whether a left click in the command line being edited moves the text cursor
++     * there, by sending Left or Right key presses. It needs a shell that marks its
++     * prompt and input with OSC 133 semantic prompt sequences, and applies only to
++     * the line holding the cursor. The default is false.
++     */
++    Q_PROPERTY(bool semanticInputClick MEMBER m_semanticInputClick NOTIFY semanticInputClickChanged)
+     /*!
+      * \qmlproperty bool TerminalView::requireCtrlForLinks
+      * Whether activating a link with the left mouse button requires Ctrl. The
+@@ -488,6 +496,7 @@ Q_SIGNALS:
+     void confirmMultilinePasteChanged();
+     void copyOnSelectChanged();
+     void middleClickPastesClipboardChanged();
++    void semanticInputClickChanged();
+     void requireCtrlForLinksChanged();
+     void selectionChanged();
+     void searchStatusChanged();
+@@ -571,6 +580,7 @@ private:
+ 
+     void resetPreedit();
+     void encodeKey(QKeyEvent *event);
++    void moveInputCursorTo(QPoint cell);
+     void showContextMenu();
+     bool handleSelectionKey(QKeyEvent *event);
+     [[nodiscard]] QPoint glyphStart(QPoint cell) const;
+@@ -645,6 +655,7 @@ private:
+     bool m_confirmMultilinePaste{true};
+     bool m_copyOnSelect{false};
+     bool m_middleClickPastesClipboard{false};
++    bool m_semanticInputClick{false};
+     bool m_requireCtrlForLinks{true};
+ 
+     bool m_keyboardSelectionMode{false};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index e5f865b..00fdf08 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -39,6 +39,7 @@ TerminalComponents.Terminal {
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
+     view.middleClickPastesClipboard: settings ? settings.middleClickPastesClipboard : false
++    view.semanticInputClick: settings ? settings.semanticInputClick : false
+     view.requireCtrlForLinks: settings ? settings.requireCtrlForLinks : true
+ 
+     // A text badge in the top-right corner, drawn like Konsole's: bold, translucent, 16 px from the corner.
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index d3dab48..948bb1e 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -95,6 +95,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::confirmMultilinePasteChanged,
+                                 &TerminalPreferences::copyOnSelectChanged,
+                                 &TerminalPreferences::middleClickPastesClipboardChanged,
++                                &TerminalPreferences::semanticInputClickChanged,
+                                 &TerminalPreferences::requireCtrlForLinksChanged};
+ 
+     for (const auto signal : changeSignals) {
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index 63a9172..aac3fe8 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -170,6 +170,10 @@
+             <label>A middle click pastes the clipboard instead of the primary selection.</label>
+             <default>false</default>
+         </entry>
++        <entry name="semanticInputClick" key="SemanticInputClick" type="Bool">
++            <label>A left click in the command line being edited moves the cursor there (needs OSC 133 shell integration).</label>
++            <default>false</default>
++        </entry>
+         <entry name="requireCtrlForLinks" key="RequireCtrlForLinks" type="Bool">
+             <default>true</default>
+         </entry>

@@ -1,0 +1,92 @@
+# SPDX-FileCopyrightText: 2026 Eike Hein <hein@kde.org>
+# SPDX-License-Identifier: CC0-1.0
+
+[Desktop Entry]
+Type=Application
+Name=Kwi
+Name[ca]=Kwi
+Name[ca@valencia]=Kwi
+Name[nl]=Kwi
+Name[pt_BR]=Kwi
+Name[sr]=Kwi
+Name[sr@ijekavian]=Kwi
+Name[sr@ijekavianlatin]=Kwi
+Name[sr@latin]=Kwi
+Name[tr]=Kwi
+Name[uk]=Kwi
+GenericName=Terminal
+GenericName[ca]=Terminal
+GenericName[ca@valencia]=Terminal
+GenericName[cs]=Terminál
+GenericName[nl]=Terminal
+GenericName[pt_BR]=Terminal
+GenericName[sr]=Терминал
+GenericName[sr@ijekavian]=Терминал
+GenericName[sr@ijekavianlatin]=Terminal
+GenericName[sr@latin]=Terminal
+GenericName[tr]=Uçbirim
+GenericName[uk]=Термінал
+Comment=A modern and fast terminal
+Comment[ca]=Un terminal modern i ràpid
+Comment[ca@valencia]=Un terminal modern i ràpid
+Comment[nl]=Een moderne en snelle terminal
+Comment[pt_BR]=Um terminal moderno e rápido
+Comment[sr]=Модеран и брз терминал
+Comment[sr@ijekavian]=Модеран и брз терминал
+Comment[sr@ijekavianlatin]=Moderan i brz terminal
+Comment[sr@latin]=Moderan i brz terminal
+Comment[tr]=Çağdaş ve hızlı bir uçbirim
+Comment[uk]=Сучасний і швидкий термінал
+Exec=env QML_IMPORT_PATH=~/Projects/normandy-shell/theme/kwi-wallpaper/qml kwi
+TryExec=kwi
+Icon=org.kde.kwi
+Terminal=false
+Categories=Qt;KDE;System;TerminalEmulator;
+Keywords=terminal;shell;console;command;
+Keywords[ca]=terminal;shell;consola;ordre;intèrpret;
+Keywords[ca@valencia]=terminal;shell;consola;ordre;intèrpret;
+Keywords[pt_BR]=terminal;shell;console;comando;
+Keywords[sr]=terminal;shell;console;command;терминал;шкољка;конзола;наредба;
+Keywords[sr@ijekavian]=terminal;shell;console;command;терминал;шкољка;конзола;наредба;
+Keywords[sr@ijekavianlatin]=terminal;shell;console;command;terminal;školjka;konzola;naredba;
+Keywords[sr@latin]=terminal;shell;console;command;terminal;školjka;konzola;naredba;
+Keywords[tr]=terminal;uçbirim;uç birim;konsol;komut;console;command;
+Keywords[uk]=terminal;shell;console;command;термінал;оболонка;консоль;команда;
+StartupNotify=true
+StartupWMClass=kwi
+X-GNOME-UsesNotifications=true
+X-KDE-AuthorizeAction=shell_access
+X-KDE-Shortcuts=Ctrl+Alt+T
+Actions=NewWindow;NewTab;
+
+[Desktop Action NewWindow]
+Name=New Window
+Name[ca]=Finestra nova
+Name[ca@valencia]=Finestra nova
+Name[cs]=Nové okno
+Name[nl]=Nieuw venster
+Name[pt_BR]=Nova janela
+Name[sr]=Нови прозор
+Name[sr@ijekavian]=Нови прозор
+Name[sr@ijekavianlatin]=Novi prozor
+Name[sr@latin]=Novi prozor
+Name[tr]=Yeni Pencere
+Name[uk]=Нове вікно
+Icon=window-new
+Exec=env QML_IMPORT_PATH=~/Projects/normandy-shell/theme/kwi-wallpaper/qml kwi
+
+[Desktop Action NewTab]
+Name=New Tab
+Name[ca]=Pestanya nova
+Name[ca@valencia]=Pestanya nova
+Name[cs]=Nová karta
+Name[nl]=Nieuw tabblad
+Name[pt_BR]=Nova aba
+Name[sr]=Нови језичак
+Name[sr@ijekavian]=Нови језичак
+Name[sr@ijekavianlatin]=Novi jezičak
+Name[sr@latin]=Novi jezičak
+Name[tr]=Yeni Sekme
+Name[uk]=Нова вкладка
+Icon=tab-new
+Exec=env QML_IMPORT_PATH=~/Projects/normandy-shell/theme/kwi-wallpaper/qml kwi --new-tab

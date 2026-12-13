@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Mon, 30 Nov 2026 15:41:31 +0300
+Subject: [PATCH 12/19] Use Konsole's default shortcuts where Kwi differs
+
+Konsole users keep their muscle memory: Full Screen on F11, Reset Zoom on
+Ctrl+Alt+0, Ctrl+Insert as a second Copy key, and Alt+0 switches to tab 10.
+For this setup also Select All on Ctrl+A and no key for Close Tab, as the
+owner had customised in Konsole (app and KPart alike).
+
+diff --git a/src/declarative/ActionDefinitions.qml b/src/declarative/ActionDefinitions.qml
+index f3b2208..8b2a8db 100644
+--- a/src/declarative/ActionDefinitions.qml
++++ b/src/declarative/ActionDefinitions.qml
+@@ -20,7 +20,7 @@ AC.ActionCollectionManager {
+ 
+         AC.ActionData { name: "new_window"; text: KI18n.i18nc("@action", "New Window"); icon.name: "window-new"; defaultShortcut: "Ctrl+Shift+N" }
+         AC.ActionData { name: "auto_hide_tab_bar"; text: KI18n.i18nc("@action", "Hide Tab Bar for Single Tabs"); icon.name: "tab"; defaultShortcut: "Ctrl+Shift+M" }
+-        AC.ActionData { name: "fullscreen"; text: KI18n.i18nc("@action", "Full Screen"); icon.name: "view-fullscreen"; defaultShortcut: "Ctrl+Shift+F11" }
++        AC.ActionData { name: "fullscreen"; text: KI18n.i18nc("@action", "Full Screen"); icon.name: "view-fullscreen"; defaultShortcut: "F11" }
+         AC.ActionData { name: "new_tab"; text: KI18n.i18nc("@action", "New Tab"); icon.name: "tab-new"; defaultShortcut: "Ctrl+Shift+T" }
+         AC.ActionData { name: "close_tab"; text: KI18n.i18nc("@action", "Close Tab"); icon.name: "tab-close" }
+         AC.ActionData { name: "rename_tab"; text: KI18n.i18nc("@action", "Rename Tab…"); icon.name: "edit-rename"; defaultShortcut: "Ctrl+Alt+S" }
+@@ -41,6 +41,7 @@ AC.ActionCollectionManager {
+         AC.ActionData { name: "tab_7"; text: KI18n.i18nc("@action", "Switch to Tab %1", 7); icon.name: "tab"; defaultShortcut: "Alt+7" }
+         AC.ActionData { name: "tab_8"; text: KI18n.i18nc("@action", "Switch to Tab %1", 8); icon.name: "tab"; defaultShortcut: "Alt+8" }
+         AC.ActionData { name: "tab_9"; text: KI18n.i18nc("@action", "Switch to Tab %1", 9); icon.name: "tab"; defaultShortcut: "Alt+9" }
++        AC.ActionData { name: "tab_10"; text: KI18n.i18nc("@action", "Switch to Tab %1", 10); icon.name: "tab"; defaultShortcut: "Alt+0" }
+     }
+ 
+     AC.ActionCollection {
+@@ -71,10 +72,10 @@ AC.ActionCollectionManager {
+         name: "org.kde.kwi.terminal"
+         text: KI18n.i18nc("@title:group", "Terminal")
+ 
+-        AC.ActionData { name: "copy"; text: KI18n.i18nc("@action", "Copy"); icon.name: "edit-copy"; defaultShortcut: "Ctrl+Shift+C" }
++        AC.ActionData { name: "copy"; text: KI18n.i18nc("@action", "Copy"); icon.name: "edit-copy"; defaultShortcut: "Ctrl+Shift+C"; defaultAlternateShortcut: "Ctrl+Ins" }
+         AC.ActionData { name: "paste"; text: KI18n.i18nc("@action", "Paste"); icon.name: "edit-paste"; defaultShortcut: "Ctrl+Shift+V"; defaultAlternateShortcut: "Shift+Ins" }
+         AC.ActionData { name: "paste_selection"; text: KI18n.i18nc("@action", "Paste Selection"); icon.name: "edit-paste"; defaultShortcut: "Ctrl+Shift+Ins" }
+-        AC.ActionData { name: "select_all"; text: KI18n.i18nc("@action", "Select All"); icon.name: "edit-select-all" }
++        AC.ActionData { name: "select_all"; text: KI18n.i18nc("@action", "Select All"); icon.name: "edit-select-all"; defaultShortcut: "Ctrl+A" }
+         AC.ActionData { name: "selection_mode"; text: KI18n.i18nc("@action", "Keyboard Selection Mode"); icon.name: "edit-select"; defaultShortcut: "Ctrl+Shift+D" }
+         AC.ActionData { name: "save_output"; text: KI18n.i18nc("@action", "Save Output As…"); icon.name: "document-save-as"; defaultShortcut: "Ctrl+Shift+S" }
+         AC.ActionData { name: "clear_history"; text: KI18n.i18nc("@action", "Clear Scrollback"); icon.name: "edit-clear-history" }
+@@ -84,7 +85,7 @@ AC.ActionCollectionManager {
+         AC.StandardActionData { standardAction: AC.StandardActionData.FindPrev }
+         AC.StandardActionData { standardAction: AC.StandardActionData.ZoomIn }
+         AC.StandardActionData { standardAction: AC.StandardActionData.ZoomOut }
+-        AC.ActionData { name: "reset_zoom"; text: KI18n.i18nc("@action", "Reset Zoom"); icon.name: "zoom-original"; defaultShortcut: "Ctrl+0" }
++        AC.ActionData { name: "reset_zoom"; text: KI18n.i18nc("@action", "Reset Zoom"); icon.name: "zoom-original"; defaultShortcut: "Ctrl+Alt+0" }
+         AC.ActionData { name: "scroll_line_up"; text: KI18n.i18nc("@action", "Scroll Up One Line"); icon.name: "go-up"; defaultShortcut: "Shift+Up" }
+         AC.ActionData { name: "scroll_line_down"; text: KI18n.i18nc("@action", "Scroll Down One Line"); icon.name: "go-down"; defaultShortcut: "Shift+Down" }
+         AC.ActionData { name: "scroll_page_up"; text: KI18n.i18nc("@action", "Scroll Up One Page"); icon.name: "go-up"; defaultShortcut: "Shift+PgUp" }
+diff --git a/src/declarative/Main.qml b/src/declarative/Main.qml
+index 2f6f8fd..a9c2172 100644
+--- a/src/declarative/Main.qml
++++ b/src/declarative/Main.qml
+@@ -908,7 +908,7 @@ Kirigami.ApplicationWindow {
+     }
+ 
+     Instantiator {
+-        model: 9
++        model: 10
+ 
+         delegate: Kirigami.Action {
+             required property int index
+diff --git a/src/kpart/Part.cpp b/src/kpart/Part.cpp
+index 4e8d4fd..5767103 100644
+--- a/src/kpart/Part.cpp
++++ b/src/kpart/Part.cpp
+@@ -754,7 +754,7 @@ void Part::setupActions()
+         }
+     });
+ 
+-    KActionCollection::setDefaultShortcut(copy, QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
++    KActionCollection::setDefaultShortcuts(copy, {QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C), QKeySequence(Qt::CTRL | Qt::Key_Insert)});
+ 
+     add("copy-output", i18ndc("kwi", "@action", "Copy Last Command Output"), "edit-copy", {}, [this] {
+         if (activeWidget() && !activeWidget()->terminalView()->copyCommandOutput()) {
+@@ -782,7 +782,7 @@ void Part::setupActions()
+         }
+     });
+ 
+-    KActionCollection::setDefaultShortcuts(selectAll, {});
++    KActionCollection::setDefaultShortcut(selectAll, QKeySequence(Qt::CTRL | Qt::Key_A));
+ 
+     add("scroll_line_up", i18ndc("kwi", "@action", "Scroll Up One Line"), "go-up", QKeySequence(Qt::SHIFT | Qt::Key_Up), [this] {
+         if (activeWidget()) {

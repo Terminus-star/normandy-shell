@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:10:49 +0300
+Subject: [PATCH 04/19] Add a TabColor setting for a colour bar on every tab
+
+The colour is drawn as a thin bar inside each tab. Like Konsole, a colour
+with alpha 0 draws nothing, so the default (transparent) changes nothing.
+
+diff --git a/src/declarative/Main.qml b/src/declarative/Main.qml
+index 764ba14..a45e86b 100644
+--- a/src/declarative/Main.qml
++++ b/src/declarative/Main.qml
+@@ -1128,6 +1128,7 @@ Kirigami.ApplicationWindow {
+                         position: root.appSettings.tabBarPosition === AppSettings.Bottom ? Controls.TabBar.Footer : Controls.TabBar.Header
+                         outerPadding: root.visibility === Window.FullScreen ? 0 : tabFrame.height
+                         showStatusIcons: root.appSettings.showTabStatusIcons
++                        tabColor: root.appSettings.tabColor
+ 
+                         onNewTabRequested: newTabAction.trigger()
+                         onActivated: index => {
+diff --git a/src/declarative/TerminalTabButton.qml b/src/declarative/TerminalTabButton.qml
+index 930878a..5ef8711 100644
+--- a/src/declarative/TerminalTabButton.qml
++++ b/src/declarative/TerminalTabButton.qml
+@@ -21,6 +21,7 @@ Controls.TabButton {
+     readonly property string statusIcon: tab?.attention ? "notifications" : (session?.iconName ?? "")
+     property real outerPadding: 0
+     property bool showStatusIcons: true
++    property color tabColor: "transparent"
+     property bool draggable: false
+     property bool dragging: false
+     readonly property bool dragGestureActive: tabDrag.active
+@@ -133,6 +134,20 @@ Controls.TabButton {
+         }
+     }
+ 
++    // The TabColor setting: a thin bar along the tab's inner edge. Transparent (alpha 0) colours draw nothing.
++    Rectangle {
++        objectName: "terminalTabColorBar" + control.index
++        visible: control.tabColor.a > 0
++        y: control.Controls.TabBar.position === Controls.TabBar.Footer ? parent.height - height - 2 : 2
++        anchors.left: parent.left
++        anchors.right: parent.right
++        anchors.leftMargin: control.leftPadding
++        anchors.rightMargin: control.rightPadding
++        height: 3
++        color: control.tabColor
++        Accessible.ignored: true
++    }
++
+     SessionProgress {
+         id: progress
+ 
+diff --git a/src/declarative/TerminalTabs.qml b/src/declarative/TerminalTabs.qml
+index eb62132..b340fe9 100644
+--- a/src/declarative/TerminalTabs.qml
++++ b/src/declarative/TerminalTabs.qml
+@@ -18,6 +18,7 @@ RowLayout {
+     property int position: Controls.TabBar.Header
+     property real outerPadding: 0
+     property bool showStatusIcons: true
++    property color tabColor: "transparent"
+     readonly property int count: tabBar.count
+     readonly property int currentIndex: sessions.currentIndex
+     readonly property ListView view: tabBar.contentItem as ListView
+@@ -275,6 +276,7 @@ RowLayout {
+                 topInset: root.position === Controls.TabBar.Header ? height - root.height : 0
+                 bottomInset: root.position === Controls.TabBar.Footer ? root.outerPadding : 0
+                 showStatusIcons: root.showStatusIcons
++                tabColor: root.tabColor
+                 checked: index === root.sessions.currentIndex
+                 draggable: root.dragController !== null
+                 dragging: dragHelper.Drag.active && dragHelper.tab === tabButton
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index 2c36a6f..dc780e5 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -75,6 +75,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::badgeTransparencyChanged,
+                                 &TerminalPreferences::badgeTextOnlyChanged,
+                                 &TerminalPreferences::tabBarPositionChanged,
++                                &TerminalPreferences::tabColorTextChanged,
+                                 &TerminalPreferences::autoHideTabBarChanged,
+                                 &TerminalPreferences::showTabStatusIconsChanged,
+                                 &TerminalPreferences::showPaneHeadersChanged,
+@@ -201,6 +202,14 @@ QColor TerminalSettings::badgeColor() const
+     return color.isValid() ? color : parseColorText(defaultBadgeColorTextValue());
+ }
+ 
++QColor TerminalSettings::tabColor() const
++{
++    // An empty or invalid text gives a transparent colour, which draws nothing.
++    const QColor color{parseColorText(tabColorText())};
++
++    return color.isValid() ? color : QColor{Qt::transparent};
++}
++
+ QString TerminalSettings::titleFormatError(const QString &value) const
+ {
+     return formatTitle(value).error;
+diff --git a/src/settings/TerminalSettings.h b/src/settings/TerminalSettings.h
+index 7e76504..cceed5b 100644
+--- a/src/settings/TerminalSettings.h
++++ b/src/settings/TerminalSettings.h
+@@ -31,6 +31,7 @@ class TerminalSettings : public TerminalPreferences
+     Q_PROPERTY(QString remoteTitleFormat READ remoteTitleFormat WRITE setRemoteTitleFormat NOTIFY remoteTitleFormatChanged)
+     Q_PROPERTY(QString cursorStyle READ cursorStyle WRITE setCursorStyle NOTIFY cursorStyleChanged)
+     Q_PROPERTY(QColor badgeColor READ badgeColor NOTIFY badgeColorTextChanged)
++    Q_PROPERTY(QColor tabColor READ tabColor NOTIFY tabColorTextChanged)
+     Q_PROPERTY(QStringList fixedWidthFonts READ fixedWidthFonts NOTIFY fixedWidthFontsChanged)
+     Q_PROPERTY(bool canResetAppearance READ canResetAppearance NOTIFY defaultsStateChanged)
+     Q_PROPERTY(bool canResetTerminal READ canResetTerminal NOTIFY defaultsStateChanged)
+@@ -47,6 +48,7 @@ public:
+     [[nodiscard]] QString remoteTitleFormat() const;
+     [[nodiscard]] QString cursorStyle() const;
+     [[nodiscard]] QColor badgeColor() const;
++    [[nodiscard]] QColor tabColor() const;
+     [[nodiscard]] QStringList fixedWidthFonts() const;
+     [[nodiscard]] bool canResetAppearance() const;
+     [[nodiscard]] bool canResetTerminal() const;
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index e9061d5..575c1e0 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -96,6 +96,11 @@
+             </choices>
+             <default>Top</default>
+         </entry>
++        <!-- KCoreConfigSkeleton has no colour item: the text is parsed into the tabColor property by TerminalSettings. -->
++        <entry name="tabColorText" key="TabColor" type="String">
++            <label>Colour of a bar on every tab, as "red,green,blue,alpha" (0 to 255). Like Konsole, alpha 0 or empty draws nothing.</label>
++            <default></default>
++        </entry>
+         <entry name="autoHideTabBar" key="AutoHideTabBar" type="Bool">
+             <default>false</default>
+         </entry>

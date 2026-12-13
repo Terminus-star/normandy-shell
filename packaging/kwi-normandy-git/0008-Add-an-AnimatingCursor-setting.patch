@@ -1,0 +1,1029 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 03:51:58 +0300
+Subject: [PATCH 08/19] Add an AnimatingCursor setting
+
+When true, a cursor that moves to another cell leaves a 200 ms OutCubic
+trail, like Konsole's animated cursor: a quadrilateral interpolated from
+the sheared and tapered whole previous cell to the new cursor shape (beam,
+underline or block). TerminalView detects the move between frames and
+drives the animation; TerminalNode draws the trail as one antialiased
+geometry node below the text, in the cursor colour (the cell foreground
+when none is set), so animation frames rebuild no text rows. The default
+is false (no trail).
+
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.cpp b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+index 862bbe4..708db29 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.cpp
++++ b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+@@ -547,7 +547,8 @@ public:
+         clip = new QSGClipNode;
+         node->appendChildNode(clip);
+ 
+-        for (auto *layer : {&belowText, &cellText, &aboveText, &cursor, &preedit}) {
++        // The cursor trail is the first layer in the clip: above the backgrounds (added before it), below the text.
++        for (auto *layer : {&cursorTrail, &belowText, &cellText, &aboveText, &cursor, &preedit}) {
+             *layer = new QSGNode;
+             clip->appendChildNode(*layer);
+         }
+@@ -579,6 +580,8 @@ public:
+     QSGNode *defaultBackground{nullptr};
+     QSGClipNode *belowBackground{nullptr};
+     QSGNode *cellBackground{nullptr};
++    QSGNode *cursorTrail{nullptr}; // The animated cursor, above the cell backgrounds and below the text.
++    QSGGeometryNode *cursorTrailNode{nullptr};
+     QSGNode *belowText{nullptr};
+     QSGNode *cellText{nullptr};
+     QSGNode *aboveText{nullptr};
+@@ -1017,6 +1020,152 @@ public:
+         imageTextures = std::move(next);
+     }
+ 
++    // The animated cursor's polygon as one geometry node. The node is created on the first trail and its vertices are
++    // rewritten for every animation frame; it is removed when the trail ends. Rows are not touched.
++    //
++    // Antialiased like Konsole's QPainter::Antialiasing: QSGVertexColorMaterial itself draws hard edges, so the
++    // polygon is drawn as an opaque core (the polygon pulled in by half a pixel) plus a one pixel wide fringe around
++    // it whose outer vertices are fully transparent. The rasteriser interpolates the alpha across the fringe, which
++    // gives a soft edge whatever the window's multisampling. Two triangles for the core, eight for the four fringe
++    // strips: 30 vertices.
++    void updateCursorTrail()
++    {
++        constexpr int vertexCount{30};
++        const QPolygonF &polygon{options.cursorTrail};
++
++        if (polygon.size() != 4) {
++            if (cursorTrailNode) {
++                cursorTrail->removeChildNode(cursorTrailNode);
++                delete cursorTrailNode;
++                cursorTrailNode = nullptr;
++            }
++
++            return;
++        }
++
++        if (!cursorTrailNode) {
++            cursorTrailNode = new QSGGeometryNode;
++            auto *geometry = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), vertexCount);
++            geometry->setDrawingMode(QSGGeometry::DrawTriangles);
++            geometry->setVertexDataPattern(QSGGeometry::DynamicPattern);
++            cursorTrailNode->setGeometry(geometry);
++            cursorTrailNode->setFlag(QSGNode::OwnsGeometry);
++            cursorTrailNode->setMaterial(new QSGVertexColorMaterial);
++            cursorTrailNode->setFlag(QSGNode::OwnsMaterial);
++            cursorTrail->appendChildNode(cursorTrailNode);
++        }
++
++        // Konsole: the cursor colour, or the foreground of the cell the cursor is in when none is set.
++        QColor c{frame.cursorColor};
++
++        if (!c.isValid() && frame.cursor.y() >= 0 && frame.cursor.y() < rows.size()) {
++            const int column{cursorColumn(frame.cursor.y())};
++
++            if (column >= 0) {
++                c = QColor{frame.rows.at(frame.cursor.y()).at(column).foreground};
++            }
++        }
++
++        if (!c.isValid()) {
++            c = frame.foreground;
++        }
++
++        const auto red = uchar(qRound(c.redF() * c.alphaF() * 255));
++        const auto green = uchar(qRound(c.greenF() * c.alphaF() * 255));
++        const auto blue = uchar(qRound(c.blueF() * c.alphaF() * 255));
++        const auto alpha = uchar(c.alpha());
++
++        // The signed area tells the winding; the outward normal of an edge flips with it.
++        qreal area{0};
++
++        for (int i{0}; i < 4; ++i) {
++            const QPointF a{polygon.at(i)};
++            const QPointF b{polygon.at((i + 1) % 4)};
++            area += a.x() * b.y() - b.x() * a.y();
++        }
++
++        const qreal side{area < 0 ? -1.0 : 1.0};
++        // The offset of corner i for distance d: along the mitre of its two edge normals.
++        auto offset = [&polygon, side](int i, qreal d) {
++            auto normal = [side](const QPointF &from, const QPointF &to) {
++                const QPointF edge{to - from};
++                const qreal length{std::hypot(edge.x(), edge.y())};
++
++                return length > 1e-9 ? QPointF(edge.y(), -edge.x()) * (side / length) : QPointF();
++            };
++            const QPointF before{normal(polygon.at((i + 3) % 4), polygon.at(i))};
++            const QPointF after{normal(polygon.at(i), polygon.at((i + 1) % 4))};
++            const qreal denominator{qMax(0.2, 1 + before.x() * after.x() + before.y() * after.y())};
++
++            return polygon.at(i) + (before + after) * (d / denominator);
++        };
++
++        // Pull the core in by half a pixel and push the fringe out by half a pixel, so the edge sits where the
++        // polygon's is. A sliver thinner than a pixel cannot be pulled in without turning inside out: then the core
++        // keeps the polygon's own outline and only the fringe is added.
++        qreal inset{0.5};
++        QPointF core[4];
++
++        for (int attempt{0}; attempt < 2; ++attempt) {
++            qreal coreArea{0};
++
++            for (int i{0}; i < 4; ++i) {
++                core[i] = offset(i, -inset);
++            }
++
++            for (int i{0}; i < 4; ++i) {
++                coreArea += core[i].x() * core[(i + 1) % 4].y() - core[(i + 1) % 4].x() * core[i].y();
++            }
++
++            if (coreArea * area > 0 || inset == 0) {
++                break;
++            }
++
++            inset = 0;
++        }
++
++        QPointF fringe[4];
++
++        for (int i{0}; i < 4; ++i) {
++            fringe[i] = offset(i, 1 - inset);
++        }
++
++        auto *vertices = cursorTrailNode->geometry()->vertexDataAsColoredPoint2D();
++        const QPointF origin{options.contentRect.topLeft()};
++        auto solid = [&](const QPointF &point) {
++            (vertices++)->set(origin.x() + point.x(), origin.y() + point.y(), red, green, blue, alpha);
++        };
++        auto clear = [&](const QPointF &point) {
++            (vertices++)->set(origin.x() + point.x(), origin.y() + point.y(), 0, 0, 0, 0);
++        };
++
++        // The core: corners 0-1-2 and 0-2-3.
++        solid(core[0]);
++        solid(core[1]);
++        solid(core[2]);
++        solid(core[0]);
++        solid(core[2]);
++        solid(core[3]);
++
++        // The fringe: for each edge a strip from the solid core edge to the transparent outer edge.
++        for (int i{0}; i < 4; ++i) {
++            const int next{(i + 1) % 4};
++
++            solid(core[i]);
++            solid(core[next]);
++            clear(fringe[next]);
++            solid(core[i]);
++            clear(fringe[next]);
++            clear(fringe[i]);
++        }
++
++        cursorTrailNode->markDirty(QSGNode::DirtyGeometry);
++
++        if (statistics) {
++            ++statistics->cursorTrailUpdates;
++        }
++    }
++
+     void rebuildCursor()
+     {
+         clearChildren(cursor);
+@@ -1146,6 +1295,8 @@ void TerminalNode::prepare(const Frame &frame, const Options &options)
+     const bool cursorChanged = frame.cursor != d->frame.cursor || frame.cursorStyle != d->frame.cursorStyle || frame.cursorVisible != d->frame.cursorVisible
+         || frame.cursorBlinking != d->frame.cursorBlinking || frame.cursorWideTail != d->frame.cursorWideTail || options.focused != d->options.focused
+         || options.cursorBlinkVisible != d->options.cursorBlinkVisible || options.preedit.isEmpty() != d->options.preedit.isEmpty();
++    const bool cursorTrailChanged{options.cursorTrail != d->options.cursorTrail || options.contentRect != d->options.contentRect
++                                  || frame.cursorColor != d->frame.cursorColor};
+     const bool blinkChanged{options.textBlinkVisible != d->options.textBlinkVisible};
+     const bool positionChanged{options.contentRect != d->options.contentRect};
+     const bool imagesChanged{fontChanged || terminalChanged || positionChanged || frame.cellPixels != d->frame.cellPixels
+@@ -1343,6 +1494,10 @@ void TerminalNode::prepare(const Frame &frame, const Options &options)
+         d->rebuildCursor();
+     }
+ 
++    if (cursorTrailChanged) {
++        d->updateCursorTrail();
++    }
++
+     if (preeditChanged) {
+         d->rebuildPreedit();
+     }
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.h b/libs/ghostty-qt-quick/src/TerminalNode.h
+index 1385caa..b8563f1 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.h
++++ b/libs/ghostty-qt-quick/src/TerminalNode.h
+@@ -10,6 +10,7 @@
+ #include <QFont>
+ #include <QInputMethodEvent>
+ #include <QList>
++#include <QPolygonF>
+ #include <QRectF>
+ #include <QRegion>
+ #include <QSGNode>
+@@ -33,6 +34,7 @@ public:
+         bool textBlinkVisible{true};
+         QRegion searchMatches; // Viewport cell coordinates.
+         QRegion hoveredLink; // Viewport cell coordinates.
++        QPolygonF cursorTrail; // Four corners relative to the content rectangle's top left; empty: none.
+         QColor searchForeground;
+         QColor searchBackground;
+         QString preedit;
+@@ -45,6 +47,7 @@ public:
+         quint64 rasterizedGlyphs{0};
+         quint64 textureUploadBytes{0};
+         quint64 rebuiltRows{0};
++        quint64 cursorTrailUpdates{0};
+         quint64 geometryBytes{0};
+         int atlasPages{0};
+         int cachedRuns{0};
+diff --git a/libs/kwi-terminal/autotests/CMakeLists.txt b/libs/kwi-terminal/autotests/CMakeLists.txt
+index 2534a9f..769e42f 100644
+--- a/libs/kwi-terminal/autotests/CMakeLists.txt
++++ b/libs/kwi-terminal/autotests/CMakeLists.txt
+@@ -30,6 +30,7 @@ ecm_add_test(accessibilitytest.cpp LINK_LIBRARIES kwi-terminal ghostty-qt Qt6::T
+ ecm_add_test(clipboardtest.cpp LINK_LIBRARIES kwi-terminal ghostty-qt Qt6::Test)
+ ecm_add_test(imetest.cpp LINK_LIBRARIES kwi-terminal Qt6::Test Qt6::QuickTest)
+ ecm_add_test(terminalinputtest.cpp LINK_LIBRARIES kwi-terminal ghostty-qt Qt6::Test Qt6::QuickTest KF6::I18n KF6::CoreAddons)
++ecm_add_test(cursortrailnodetest.cpp LINK_LIBRARIES ghostty-qt-quick ghostty-qt Qt6::Test Qt6::Quick)
+ ecm_add_test(terminallinkstest.cpp LINK_LIBRARIES kwi-terminal Qt6::Test Qt6::QuickTest KF6::I18n)
+ ecm_add_test(terminalsearchtest.cpp LINK_LIBRARIES kwi-terminal ghostty-qt Qt6::Test KF6::I18n)
+ 
+@@ -39,7 +40,7 @@ foreach(test IN ITEMS ptyprocesstest imetest terminalinputtest qmlconsumertest)
+     target_compile_definitions(${test} PRIVATE KWI_TEST_PYTHON="${Python3_EXECUTABLE}")
+ endforeach()
+ 
+-set_tests_properties(accessibilitytest clipboardtest imetest terminalinputtest terminallinkstest terminalsearchtest qmlconsumertest
++set_tests_properties(accessibilitytest clipboardtest cursortrailnodetest imetest terminalinputtest terminallinkstest terminalsearchtest qmlconsumertest
+     PROPERTIES TIMEOUT 60 LABELS "integration;terminal;gui" RESOURCE_LOCK kwi_gui)
+ get_property(terminal_tests DIRECTORY PROPERTY TESTS)
+ set_tests_properties(${terminal_tests} PROPERTIES
+diff --git a/libs/kwi-terminal/autotests/cursortrailnodetest.cpp b/libs/kwi-terminal/autotests/cursortrailnodetest.cpp
+new file mode 100644
+index 0000000..92326ce
+--- /dev/null
++++ b/libs/kwi-terminal/autotests/cursortrailnodetest.cpp
+@@ -0,0 +1,198 @@
++// SPDX-FileCopyrightText: 2026 normandy-shell
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "Frame.h"
++#include "TerminalNode.h"
++
++#include <QFontDatabase>
++#include <QImage>
++#include <QPolygonF>
++#include <QQuickItem>
++#include <QQuickWindow>
++#include <QSGNode>
++#include <QSGRendererInterface>
++#include <QTest>
++
++using namespace GhosttyQt;
++using GhosttyQt::Quick::TerminalNode;
++
++namespace
++{
++// An item that paints one TerminalNode from a hand-made frame, so a test can change the cursor trail and the frame
++// separately and read the node's statistics after each rendered frame.
++class NodeItem : public QQuickItem
++{
++public:
++    explicit NodeItem(QQuickItem *parent)
++        : QQuickItem(parent)
++    {
++        setFlag(ItemHasContents);
++        frame.terminalId = 1;
++        frame.columns = 20;
++        frame.cellPixels = QSize(10, 20);
++        frame.foreground = Qt::white;
++        frame.background = Qt::black;
++        frame.cursorColor = Qt::green;
++        frame.cursor = QPoint(2, 1);
++        frame.cursorVisible = true;
++        frame.cursorStyle = CursorStyle::Block;
++
++        for (int y{0}; y < 5; ++y) {
++            QVector<Cell> row(frame.columns);
++
++            for (int x{0}; x < frame.columns; ++x) {
++                row[x].text = QString(QChar(u'a' + (x + y) % 26));
++            }
++
++            frame.rows.append(row);
++            frame.rowVersions.append(1);
++        }
++
++        frame.generation = 1;
++        options.font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
++        options.focused = true;
++    }
++
++    TerminalNode::Statistics statistics() const
++    {
++        return node ? node->statistics() : TerminalNode::Statistics{};
++    }
++
++    Frame frame;
++    TerminalNode::Options options;
++
++protected:
++    QSGNode *updatePaintNode(QSGNode *old, UpdatePaintNodeData *) override
++    {
++        node = static_cast<TerminalNode *>(old);
++
++        if (!node) {
++            node = new TerminalNode(window(), true);
++        }
++
++        options.rect = boundingRect();
++        options.contentRect = boundingRect().adjusted(4, 4, -4, -4);
++        node->synchronize(frame, options);
++
++        return node;
++    }
++
++private:
++    TerminalNode *node{nullptr};
++};
++}
++
++class CursorTrailNodeTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void trailFramesDoNotRebuildRows();
++    void trailEdgesAreAntialiased();
++};
++
++// Every frame of the cursor animation changes only Options::cursorTrail. The node must then update its one trail
++// geometry node and leave the text rows alone; a changed cell still rebuilds its row (the control that proves the
++// counter counts).
++void CursorTrailNodeTest::trailFramesDoNotRebuildRows()
++{
++    QQuickWindow window;
++    window.resize(240, 160);
++    NodeItem item(window.contentItem());
++    item.setSize(QSizeF(240, 160));
++    window.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++    // A first rendered frame builds every row (and the block cursor's overlay row).
++    window.grabWindow();
++    const auto initial = item.statistics();
++    QVERIFY(initial.rebuiltRows >= quint64(item.frame.rows.size()));
++    QCOMPARE(initial.cursorTrailUpdates, quint64(0));
++
++    // Twelve animation frames: a quadrilateral that slides from column 2 to column 12 on the next row.
++    const QPolygonF end{{QPointF(120, 20), QPointF(130, 20), QPointF(130, 40), QPointF(120, 40)}};
++
++    for (int i{0}; i <= 12; ++i) {
++        const qreal progress{i / 12.0};
++        const QPolygonF start{{QPointF(10, 0), QPointF(20, 0), QPointF(20, 20), QPointF(10, 20)}};
++        QPolygonF trail;
++
++        for (int p{0}; p < 4; ++p) {
++            trail << start[p] + (end[p] - start[p]) * progress;
++        }
++
++        item.options.cursorTrail = trail;
++        item.update();
++        window.grabWindow();
++    }
++
++    auto during = item.statistics();
++    QCOMPARE(during.rebuiltRows, initial.rebuiltRows);
++    QCOMPARE(during.cursorTrailUpdates, quint64(13));
++    // The trail geometry node is created once and rewritten in place, so no per-frame geometry is allocated.
++    QCOMPARE(during.geometryBytes, initial.geometryBytes);
++
++    // The animation ends: removing the trail does not rebuild rows either.
++    item.options.cursorTrail.clear();
++    item.update();
++    window.grabWindow();
++    QCOMPARE(item.statistics().rebuiltRows, initial.rebuiltRows);
++
++    // Control: a changed cell rebuilds exactly its row.
++    item.frame.rows[3][5].text = QStringLiteral("Z");
++    item.frame.rowVersions[3] = 2;
++    ++item.frame.generation;
++    item.update();
++    window.grabWindow();
++    QCOMPARE(item.statistics().rebuiltRows, initial.rebuiltRows + 1);
++}
++
++// The trail is antialiased: along a slanted edge there are pixels that are neither the background nor the full cursor
++// colour. Green on black is used so that text (grey) and the trail's fringe can be told apart: only the fringe has
++// red and blue at zero with a green value in between.
++void CursorTrailNodeTest::trailEdgesAreAntialiased()
++{
++    QQuickWindow window;
++    window.resize(240, 160);
++    NodeItem item(window.contentItem());
++    item.setSize(QSizeF(240, 160));
++    window.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&window));
++
++    window.grabWindow();
++
++    // The software scene graph (what the offscreen platform uses) cannot draw custom geometry at all.
++    if (window.rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
++        QSKIP("needs a GPU scene graph backend; the software backend does not draw vertex-colour geometry");
++    }
++
++    // A parallelogram with slanted sides, away from the block cursor at cell (2, 1).
++    item.options.cursorTrail = QPolygonF({QPointF(165, 95), QPointF(205, 95), QPointF(190, 135), QPointF(150, 135)});
++    item.update();
++    const QImage image{window.grabWindow().convertToFormat(QImage::Format_RGB32)};
++
++    int solid{0};
++    int partial{0};
++
++    for (int y{0}; y < image.height(); ++y) {
++        for (int x{0}; x < image.width(); ++x) {
++            const QColor pixel{image.pixelColor(x, y)};
++
++            if (pixel.red() != 0 || pixel.blue() != 0) {
++                continue;
++            }
++
++            if (pixel.green() == 255) {
++                ++solid;
++            } else if (pixel.green() > 20 && pixel.green() < 235) {
++                ++partial;
++            }
++        }
++    }
++
++    QVERIFY2(solid > 500, qPrintable(QString::number(solid)));
++    QVERIFY2(partial > 40, qPrintable(QString::number(partial)));
++}
++
++QTEST_MAIN(CursorTrailNodeTest)
++#include "cursortrailnodetest.moc"
+diff --git a/libs/kwi-terminal/autotests/terminalinputtest.cpp b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+index 018e8ca..74ca3ce 100644
+--- a/libs/kwi-terminal/autotests/terminalinputtest.cpp
++++ b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2026 Eike Hein <hein@kde.org>
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ 
++#include "CursorTrail.h"
+ #include "Frame.h"
+ #include "ProcessTestSupport.h"
+ #include "Session.h"
+@@ -30,6 +31,7 @@
+ #include <QObject>
+ #include <QPoint>
+ #include <QPointF>
++#include <QPolygonF>
+ #include <QQuickItem>
+ #include <QQuickWindow>
+ #include <QRectF>
+@@ -179,6 +181,12 @@ private Q_SLOTS:
+     void copyOnSelectIsOptIn();
+     void middleClickPastesClipboardIsOptIn();
+     void semanticInputClickMovesCursor();
++    void cursorTrailMathsClampsShearAndTaper_data();
++    void cursorTrailMathsClampsShearAndTaper();
++    void cursorTrailAnimationEndsAsPlainRectangle();
++    void cursorTrailIsOffByDefault();
++    void cursorTrailFollowsCursorMove();
++    void cursorTrailOfABeamStartsAsWholeCell();
+     void shiftClickExtendsSelection_data();
+     void shiftClickExtendsSelection();
+     void shiftClickAfterScrolling();
+@@ -679,6 +687,124 @@ void TerminalInputTest::semanticInputClickMovesCursor()
+     QTRY_COMPARE(fixture.captured(), QByteArray("\x1b[D").repeated(9));
+ }
+ 
++// Konsole's rules: shear is 1.5 % of the height per pixel moved horizontally, at most 25 %; taper is 2 % of the width per
++// pixel moved vertically, at most 30 %. Both use old minus new, so moving right gives a negative distance.
++void TerminalInputTest::cursorTrailMathsClampsShearAndTaper_data()
++{
++    QTest::addColumn<qreal>("distance");
++    QTest::addColumn<qreal>("shear");
++    QTest::addColumn<qreal>("taper");
++
++    QTest::newRow("none") << 0.0 << 0.0 << 0.0;
++    QTest::newRow("moved right 10 px") << -10.0 << 0.15 << -0.2;
++    QTest::newRow("moved left 10 px") << 10.0 << -0.15 << 0.2;
++    QTest::newRow("moved right 100 px") << -100.0 << 0.25 << -0.3;
++    QTest::newRow("moved left 100 px") << 100.0 << -0.25 << 0.3;
++}
++
++void TerminalInputTest::cursorTrailMathsClampsShearAndTaper()
++{
++    QFETCH(qreal, distance);
++    QFETCH(qreal, shear);
++    QFETCH(qreal, taper);
++
++    QCOMPARE(Kwi::CursorTrail::shearForDistance(distance), shear);
++    QCOMPARE(Kwi::CursorTrail::taperForDistance(distance), taper);
++
++    // The corners: shear moves the top edge by -shear * height, taper narrows the top (taper < 0) or bottom (taper > 0).
++    const QRectF rect{100, 40, 10, 20};
++    const QPolygonF polygon{Kwi::CursorTrail::dynamicPolygon(rect, 0.1, -0.2)};
++    QCOMPARE(polygon.size(), 4);
++    QCOMPARE(polygon[0], QPointF(100 - 2 + 2, 40));
++    QCOMPARE(polygon[1], QPointF(110 - 2 - 2, 40));
++    QCOMPARE(polygon[2], QPointF(110, 60));
++    QCOMPARE(polygon[3], QPointF(100, 60));
++    const QPolygonF bottom{Kwi::CursorTrail::dynamicPolygon(rect, 0, 0.3)};
++    QCOMPARE(bottom[2], QPointF(110 - 3, 60));
++    QCOMPARE(bottom[3], QPointF(100 + 3, 60));
++}
++
++// The animation starts deformed and ends exactly as the plain new rectangle.
++void TerminalInputTest::cursorTrailAnimationEndsAsPlainRectangle()
++{
++    const QRectF oldRect{0, 0, 10, 20};
++    const QRectF newRect{200, 100, 10, 20};
++    const QPolygonF start{Kwi::CursorTrail::startPolygon(oldRect, newRect)};
++    const QPolygonF end{Kwi::CursorTrail::endPolygon(newRect)};
++
++    QCOMPARE(end, QPolygonF({QPointF(200, 100), QPointF(210, 100), QPointF(210, 120), QPointF(200, 120)}));
++    QCOMPARE(Kwi::CursorTrail::interpolate(start, end, 1.0), end);
++    QCOMPARE(Kwi::CursorTrail::interpolate(start, end, 0.0), start);
++    // Moved right and down: clamped shear 0.25 pulls the top edge left, clamped taper -0.3 narrows it.
++    QCOMPARE(start[0], QPointF(0 - 5 + 3, 0));
++    QCOMPARE(start[1], QPointF(10 - 5 - 3, 0));
++    QCOMPARE(start[2], QPointF(10, 20));
++    QCOMPARE(start[3], QPointF(0, 20));
++}
++
++// Without the setting there is never a trail, however far the cursor jumps.
++void TerminalInputTest::cursorTrailIsOffByDefault()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    QVERIFY(!fixture.view.property("animatingCursor").toBool());
++    fixture.session.feed("\x1b[2J\x1b[H");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    fixture.session.feed("\x1b[10;40H");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QTest::qWait(60);
++    QVERIFY(fixture.view.cursorTrail().isEmpty());
++}
++
++// With the setting, a moved cursor gets a four-corner trail that lies between the old and the new cell and goes away.
++void TerminalInputTest::cursorTrailFollowsCursorMove()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    fixture.session.feed("\x1b[2J\x1b[H");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QTRY_VERIFY(fixture.view.hasActiveFocus());
++    QVERIFY(fixture.view.setProperty("animatingCursor", true));
++    // Enabling it starts no animation by itself.
++    QVERIFY(fixture.view.cursorTrail().isEmpty());
++
++    fixture.session.feed("\x1b[10;40H"); // Row 10, column 40: cell (39, 9).
++    QTRY_VERIFY(!fixture.view.cursorTrail().isEmpty());
++    const QSizeF cell{fixture.view.inputMethodQuery(Qt::ImCursorRectangle).toRectF().size()};
++    const QRectF everything{QPointF(0, 0), QPointF(40 * cell.width(), 10 * cell.height())};
++    const QPolygonF trail{fixture.view.cursorTrail()};
++    QCOMPARE(trail.size(), 4);
++
++    // Slack of a quarter cell height for the shear.
++    for (const QPointF &point : trail) {
++        QVERIFY2(everything.adjusted(-cell.height(), -1, cell.height(), 1).contains(point), qPrintable(QStringLiteral("%1,%2").arg(point.x()).arg(point.y())));
++    }
++
++    QTRY_VERIFY(fixture.view.cursorTrail().isEmpty());
++}
++
++// Konsole starts the smear from the whole previous cell, so with a beam cursor the first trail polygon is as wide as a
++// cell and not as thin as the beam. Read right after the move, before the animation has had time to shrink it.
++void TerminalInputTest::cursorTrailOfABeamStartsAsWholeCell()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    QVERIFY(fixture.view.setProperty("cursorStyle", QStringLiteral("beam")));
++    fixture.session.feed("\x1b[2J\x1b[H");
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QTRY_VERIFY(fixture.view.hasActiveFocus());
++    QVERIFY(fixture.view.setProperty("animatingCursor", true));
++
++    fixture.session.feed("\x1b[10;40H");
++    QTRY_VERIFY(!fixture.view.cursorTrail().isEmpty());
++    const qreal cellWidth{fixture.view.inputMethodQuery(Qt::ImCursorRectangle).toRectF().width()};
++    const QPolygonF trail{fixture.view.cursorTrail()};
++    QCOMPARE(trail.size(), 4);
++    // The bottom edge (points 2 and 3) is not tapered by a mostly horizontal move far to the right and down: it spans
++    // most of the old cell, where a beam-shaped start would be a twelfth of a cell wide.
++    QVERIFY2(qAbs(trail[2].x() - trail[3].x()) > cellWidth * 0.5, qPrintable(QString::number(qAbs(trail[2].x() - trail[3].x()))));
++}
++
+ void TerminalInputTest::shiftClickExtendsSelection_data()
+ {
+     QTest::addColumn<bool>("reverse");
+diff --git a/libs/kwi-terminal/src/CMakeLists.txt b/libs/kwi-terminal/src/CMakeLists.txt
+index 601ec57..ed2bffd 100644
+--- a/libs/kwi-terminal/src/CMakeLists.txt
++++ b/libs/kwi-terminal/src/CMakeLists.txt
+@@ -36,7 +36,7 @@ ecm_add_qml_module(kwi-terminal
+         process/HostCommandQuery.cpp process/HostCommandQuery_p.h
+         process/PtyProcess.h process/PtyProcess.cpp
+         process/SshMetadataResolver_p.h process/SshMetadataResolver.cpp
+-        TerminalView.h TerminalView.cpp
++        TerminalView.h TerminalView.cpp CursorTrail.h
+         TerminalAccessible.cpp
+         TerminalSearch.h TerminalSearch.cpp
+ )
+diff --git a/libs/kwi-terminal/src/CursorTrail.h b/libs/kwi-terminal/src/CursorTrail.h
+new file mode 100644
+index 0000000..dd8405f
+--- /dev/null
++++ b/libs/kwi-terminal/src/CursorTrail.h
+@@ -0,0 +1,77 @@
++// SPDX-FileCopyrightText: 2026 normandy-shell
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include <QPointF>
++#include <QPolygonF>
++#include <QRectF>
++#include <QtGlobal>
++
++// The maths of the animated cursor ("smear"). The behaviour is Konsole's (KDE/konsole,
++// src/terminalDisplay/TerminalPainter.cpp: createDynamicPolygon() and onCursorPositionChanged()): when the cursor
++// moves, a four-point polygon is interpolated from a sheared and tapered copy of the old cursor rectangle to the
++// plain new rectangle. This is an independent implementation of that behaviour, not a copy of Konsole's code.
++
++namespace Kwi::CursorTrail
++{
++// Duration of the animation in milliseconds. The easing curve is QEasingCurve::OutCubic.
++inline constexpr int Duration = 200;
++
++// A cursor rectangle with its top edge shifted by -shear * height and one end narrowed: taper < 0 narrows the top
++// edge, taper > 0 the bottom edge, each by |taper| * width on both sides. The points run clockwise from the top left.
++[[nodiscard]] inline QPolygonF dynamicPolygon(const QRectF &rect, qreal shear, qreal taper)
++{
++    const qreal shift{-shear * rect.height()};
++    const qreal topNarrowing{taper < 0 ? rect.width() * -taper : 0};
++    const qreal bottomNarrowing{taper > 0 ? rect.width() * taper : 0};
++
++    return QPolygonF{{QPointF(rect.left() + shift + topNarrowing, rect.top()),
++                      QPointF(rect.right() + shift - topNarrowing, rect.top()),
++                      QPointF(rect.right() - bottomNarrowing, rect.bottom()),
++                      QPointF(rect.left() + bottomNarrowing, rect.bottom())}};
++}
++
++// Horizontal distance (old minus new, in pixels) to shear: 1.5 percent of the cell height per pixel, at most 25 percent.
++[[nodiscard]] inline qreal shearForDistance(qreal oldMinusNewX)
++{
++    return qBound(-0.25, -oldMinusNewX * 0.015, 0.25);
++}
++
++// Vertical distance (old minus new, in pixels) to taper: 2 percent of the cell width per pixel, at most 30 percent.
++[[nodiscard]] inline qreal taperForDistance(qreal oldMinusNewY)
++{
++    return qBound(-0.3, oldMinusNewY * 0.02, 0.3);
++}
++
++// Where the animation starts: the old rectangle, deformed by the distance to the new one. As in Konsole, oldRect is the
++// whole previous cell (not the thin beam or underline shape) and newRect the shaped new cursor, so the polygon shrinks
++// from a full cell into the beam; the distances are taken between the two as given.
++[[nodiscard]] inline QPolygonF startPolygon(const QRectF &oldRect, const QRectF &newRect)
++{
++    return dynamicPolygon(oldRect, shearForDistance(oldRect.x() - newRect.x()), taperForDistance(oldRect.y() - newRect.y()));
++}
++
++// Where the animation ends: the new rectangle, undeformed.
++[[nodiscard]] inline QPolygonF endPolygon(const QRectF &newRect)
++{
++    return dynamicPolygon(newRect, 0, 0);
++}
++
++// Point-wise linear interpolation. progress 0 gives start, 1 gives end.
++[[nodiscard]] inline QPolygonF interpolate(const QPolygonF &start, const QPolygonF &end, qreal progress)
++{
++    if (start.size() != end.size()) {
++        return end;
++    }
++
++    QPolygonF result;
++    result.reserve(start.size());
++
++    for (qsizetype i{0}; i < start.size(); ++i) {
++        result << start[i] + (end[i] - start[i]) * progress;
++    }
++
++    return result;
++}
++}
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index e4c15eb..419e2ad 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ 
+ #include "TerminalView.h"
++#include "CursorTrail.h"
+ #include "SessionEvents_p.h"
+ #include "TerminalColors.h"
+ #include "TerminalSearch.h"
+@@ -38,6 +39,7 @@
+ #include <QRegularExpression>
+ #include <QScopedValueRollback>
+ #include <QStyleHints>
++#include <QVariantAnimation>
+ #include <QVector>
+ #include <QWheelEvent>
+ #include <algorithm>
+@@ -236,6 +238,19 @@ TerminalView::TerminalView(QQuickItem *parent)
+         update();
+     });
+ 
++    // The animated cursor: progress runs from 0 to 1 and the trail polygon follows it.
++    m_cursorTrailAnimation = new QVariantAnimation(this);
++    m_cursorTrailAnimation->setDuration(CursorTrail::Duration);
++    m_cursorTrailAnimation->setEasingCurve(QEasingCurve::OutCubic);
++    m_cursorTrailAnimation->setStartValue(0.0);
++    m_cursorTrailAnimation->setEndValue(1.0);
++    connect(m_cursorTrailAnimation, &QVariantAnimation::valueChanged, this, [this](const QVariant &progress) {
++        m_cursorTrail = CursorTrail::interpolate(m_cursorTrailStart, m_cursorTrailEnd, progress.toReal());
++        update();
++    });
++    connect(m_cursorTrailAnimation, &QVariantAnimation::finished, this, &TerminalView::stopCursorTrail);
++    connect(this, &QQuickItem::activeFocusChanged, this, &TerminalView::updateCursorTrail);
++
+     connect(QGuiApplication::styleHints(), &QStyleHints::cursorFlashTimeChanged, this, &TerminalView::resetCursorBlink);
+     connect(&m_selectionScrollTimer, &QTimer::timeout, this, &TerminalView::scrollSelection);
+     connect(this, &QQuickItem::visibleChanged, this, &TerminalView::resetCursorBlink);
+@@ -251,6 +266,7 @@ TerminalView::~TerminalView()
+     // QQuickItem can emit these signals after our members are destroyed.
+     disconnect(this, &QQuickItem::visibleChanged, this, &TerminalView::resetCursorBlink);
+     disconnect(this, &QQuickItem::activeFocusChanged, this, &TerminalView::updateAccessibility);
++    disconnect(this, &QQuickItem::activeFocusChanged, this, &TerminalView::updateCursorTrail);
+ 
+     if (m_session) {
+         if (m_session->terminal())
+@@ -614,6 +630,27 @@ void TerminalView::setCursorBlinking(bool blinking)
+     Q_EMIT appearanceChanged();
+ }
+ 
++bool TerminalView::animatingCursor() const
++{
++    return m_animatingCursor;
++}
++
++void TerminalView::setAnimatingCursor(bool animating)
++{
++    if (m_animatingCursor == animating) {
++        return;
++    }
++
++    m_animatingCursor = animating;
++    updateCursorTrail();
++    Q_EMIT animatingCursorChanged();
++}
++
++QPolygonF TerminalView::cursorTrail() const
++{
++    return m_cursorTrail;
++}
++
+ QString TerminalView::selectedText() const
+ {
+     return m_session ? m_session->selectionText() : QString();
+@@ -699,6 +736,8 @@ void TerminalView::updatePolish()
+             resetCursorBlink();
+         }
+ 
++        updateCursorTrail();
++
+         if (m_selectionTextDirty) {
+             m_selectionTextDirty = false;
+ 
+@@ -847,6 +886,83 @@ void TerminalView::updateCursorDefaults()
+     }
+ }
+ 
++void TerminalView::stopCursorTrail()
++{
++    m_cursorTrailAnimation->stop();
++
++    if (!m_cursorTrail.isEmpty()) {
++        m_cursorTrail.clear();
++        update();
++    }
++}
++
++// Starts the cursor trail when the cursor has moved to another cell since the last frame we saw. It is not started on
++// the first frame, after the cursor was hidden, the view lost focus or the setting was off, nor when the grid or the
++// cell size changed (resize, zoom), when the user scrolled the viewport (the offset changed but the scrollback did
++// not grow) or when another terminal is shown: in those cases the cursor did not move, the picture around it did.
++// A cursor that leaves a cell and returns within one frame is not noticed either, because only snapshots are compared.
++void TerminalView::updateCursorTrail()
++{
++    std::optional<TrackedCursor> now;
++    const int row{m_frame.cursor.y()};
++
++    if (m_animatingCursor && hasActiveFocus() && m_frame.cursorVisible && m_preedit.isEmpty() && row >= 0 && row < m_frame.rows.size() && m_frame.cursor.x() >= 0
++        && m_frame.cursor.x() < m_frame.rows[row].size()) {
++        int column{m_frame.cursor.x()};
++
++        // Same cell as the renderer draws the cursor in: the head of a wide character.
++        if (column > 0 && (m_frame.cursorWideTail || m_frame.rows[row][column].width == 0)) {
++            --column;
++        }
++
++        const int cells{qMax(1, int(m_frame.rows[row][column].width))};
++        const qreal stroke{qMax(m_cellWidth / 12.0, 1.0)}; // Konsole's beam and underline thickness.
++        const QRectF cell{column * m_cellWidth, row * m_cellHeight, cells * m_cellWidth, m_cellHeight};
++        QRectF rect{cell};
++
++        if (m_frame.cursorStyle == GhosttyQt::CursorStyle::Beam) {
++            rect.setWidth(stroke);
++        } else if (m_frame.cursorStyle == GhosttyQt::CursorStyle::Underline) {
++            rect.setTop(rect.bottom() - stroke);
++        }
++
++        now = TrackedCursor{rect,
++                            cell,
++                            QPoint(column, row),
++                            QSize(m_frame.columns, int(m_frame.rows.size())),
++                            QSizeF(m_cellWidth, m_cellHeight),
++                            m_frame.terminalId,
++                            m_frame.scrollOffset,
++                            m_frame.scrollTotal};
++    }
++
++    if (!now) {
++        stopCursorTrail();
++        m_trackedCursor.reset();
++
++        return;
++    }
++
++    const auto &before = m_trackedCursor;
++    const bool sameView{before && before->grid == now->grid && before->cellSize == now->cellSize && before->terminalId == now->terminalId
++                        && !(before->scrollOffset != now->scrollOffset && before->scrollTotal == now->scrollTotal)};
++
++    if (sameView && before->cell != now->cell) {
++        m_cursorTrailAnimation->stop();
++        // Konsole (TerminalPainter::drawCursor): the animation starts from the whole previous cell and ends in the
++        // new cursor shape, so a beam or underline smears out of a full-size cell.
++        m_cursorTrailStart = CursorTrail::startPolygon(before->fullCell, now->rect);
++        m_cursorTrailEnd = CursorTrail::endPolygon(now->rect);
++        m_cursorTrail = m_cursorTrailStart;
++        m_cursorTrailAnimation->start();
++        update();
++    } else if (!sameView) {
++        stopCursorTrail();
++    }
++
++    m_trackedCursor = now;
++}
++
+ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+ {
+     if (m_frame.rows.isEmpty()) {
+@@ -872,6 +988,7 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+     options.focused = hasActiveFocus();
+     options.cursorBlinkVisible = m_cursorBlinkVisible || !hasActiveFocus();
+     options.textBlinkVisible = m_textBlinkVisible;
++    options.cursorTrail = m_cursorTrail;
+     options.preedit = m_preedit;
+     options.preeditAttributes = m_preeditAttributes;
+     options.searchMatches = m_searchMatches;
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 734eb7b..b3fe6c3 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -12,6 +12,7 @@
+ #include <QPoint>
+ #include <QPointF>
+ #include <QPointer>
++#include <QPolygonF>
+ #include <QQuickItem>
+ #include <QRectF>
+ #include <QRegion>
+@@ -26,6 +27,7 @@
+ 
+ class KDirWatch;
+ class KModifierKeyInfo;
++class QVariantAnimation;
+ 
+ namespace Kwi
+ {
+@@ -199,6 +201,15 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * the line holding the cursor. The default is false.
+      */
+     Q_PROPERTY(bool semanticInputClick MEMBER m_semanticInputClick NOTIFY semanticInputClickChanged)
++    /*!
++     * \qmlproperty bool TerminalView::animatingCursor
++     * Whether the cursor leaves a short animated trail when it moves to another cell,
++     * like Konsole's animated cursor. The trail is a quadrilateral that stretches from
++     * the old cell to the new one over 200 ms. It only runs while the view has focus
++     * and shows the cursor, and not when the view scrolls or resizes. The default is
++     * false, which draws no trail.
++     */
++    Q_PROPERTY(bool animatingCursor READ animatingCursor WRITE setAnimatingCursor NOTIFY animatingCursorChanged)
+     /*!
+      * \qmlproperty bool TerminalView::requireCtrlForLinks
+      * Whether activating a link with the left mouse button requires Ctrl. The
+@@ -338,6 +349,10 @@ public:
+     void setCursorStyle(const QString &style);
+     [[nodiscard]] bool cursorBlinking() const;
+     void setCursorBlinking(bool blinking);
++    [[nodiscard]] bool animatingCursor() const;
++    void setAnimatingCursor(bool animating);
++    // The corners of the cursor trail, relative to the top-left corner of the grid; empty when no animation is running.
++    [[nodiscard]] QPolygonF cursorTrail() const;
+     [[nodiscard]] bool requireCtrlForLinks() const;
+     void setRequireCtrlForLinks(bool required);
+ 
+@@ -497,6 +512,7 @@ Q_SIGNALS:
+     void copyOnSelectChanged();
+     void middleClickPastesClipboardChanged();
+     void semanticInputClickChanged();
++    void animatingCursorChanged();
+     void requireCtrlForLinksChanged();
+     void selectionChanged();
+     void searchStatusChanged();
+@@ -576,6 +592,8 @@ private:
+     void resizeTerminal();
+     void updateCursorDefaults();
+     void updateBlinkTimers();
++    void updateCursorTrail();
++    void stopCursorTrail();
+     void resetCursorBlink();
+ 
+     void resetPreedit();
+@@ -612,6 +630,7 @@ private:
+     QList<QInputMethodEvent::Attribute> m_preeditAttributes;
+ 
+     QTimer m_cursorBlinkTimer;
++    QVariantAnimation *m_cursorTrailAnimation{nullptr};
+     QTimer m_textBlinkTimer;
+     QTimer m_selectionScrollTimer;
+ 
+@@ -636,6 +655,23 @@ private:
+     int m_wheelStepsPerNotch{0};
+     QSet<quint64> m_pressedKeys;
+ 
++    // What the last frame showed of the cursor, to tell a move from a redraw (see updateCursorTrail()).
++    struct TrackedCursor {
++        QRectF rect; // Relative to the content origin, in the shape the cursor has.
++        QRectF fullCell; // The whole cell (or both cells of a wide character), whatever the shape.
++        QPoint cell;
++        QSize grid;
++        QSizeF cellSize;
++        quint64 terminalId{0};
++        quint64 scrollOffset{0};
++        quint64 scrollTotal{0};
++    };
++    std::optional<TrackedCursor> m_trackedCursor;
++    QPolygonF m_cursorTrailStart;
++    QPolygonF m_cursorTrailEnd;
++    QPolygonF m_cursorTrail; // Relative to the content origin.
++    bool m_animatingCursor{false};
++
+     bool m_cursorBlinking{false};
+     bool m_cursorBlinkVisible{true};
+     bool m_textBlinkVisible{true};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index 00fdf08..04f9792 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -36,6 +36,7 @@ TerminalComponents.Terminal {
+     view.backgroundOpacity: settings && !wallpaperActive ? settings.backgroundOpacity : (settings ? 0 : 1)
+     view.cursorStyle: settings ? settings.cursorStyle : "block"
+     view.cursorBlinking: settings ? settings.cursorBlinking : false
++    view.animatingCursor: settings ? settings.animatingCursor : false
+     view.confirmMultilinePaste: settings ? settings.confirmMultilinePaste : true
+     view.copyOnSelect: settings ? settings.copyOnSelect : false
+     view.middleClickPastesClipboard: settings ? settings.middleClickPastesClipboard : false
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index 948bb1e..6da9a26 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -91,6 +91,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+                                 &TerminalPreferences::cursorStyleChanged,
+                                 &TerminalPreferences::cursorBlinkingChanged,
+                                 &TerminalPreferences::openNewInstancesInTabsChanged,
++                                &TerminalPreferences::animatingCursorChanged,
+                                 &TerminalPreferences::confirmCloseRunningChanged,
+                                 &TerminalPreferences::confirmMultilinePasteChanged,
+                                 &TerminalPreferences::copyOnSelectChanged,
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index aac3fe8..bbf13cc 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -139,6 +139,10 @@
+         <entry name="cursorBlinking" key="CursorBlinking" type="Bool">
+             <default>false</default>
+         </entry>
++        <entry name="animatingCursor" key="AnimatingCursor" type="Bool">
++            <label>The cursor leaves an animated trail when it moves (like Konsole's animated cursor).</label>
++            <default>false</default>
++        </entry>
+     </group>
+     <group name="Behavior">
+         <entry name="openNewInstancesInTabs" key="OpenNewInstancesInTabs" type="Bool">

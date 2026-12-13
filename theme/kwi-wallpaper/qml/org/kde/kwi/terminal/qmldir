@@ -1,0 +1,10 @@
+module org.kde.kwi.terminal
+linktarget kwi-terminalplugin
+optional plugin kwi-terminalplugin
+classname KwiTerminalModulePlugin
+typeinfo kwi-terminal.qmltypes
+import QtQuick.Controls
+import org.kde.kirigami
+import org.kde.ki18n
+depends QtQuick
+Terminal 1.0 Terminal.qml

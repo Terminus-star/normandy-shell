@@ -1,0 +1,140 @@
+# Maintainer: Nico Ungruhe <nico@planet-express.org>
+# normandy-shell: our fork of Kwi. It builds KDE's latest git master and applies the numbered 0*.patch files in
+# prepare(): a wallpaper, font style, text badge, tab colour, middle-click paste source, semantic prompt click and
+# animated cursor, Konsole's cursor thickness, a wallpaper that also fills the scrollbar strip and right-to-left text in
+# reading order, each behind a new ~/.config/kwiterminalrc key whose default is upstream's behaviour (see README.md).
+# It replaces the AUR `kwi` (provides/conflicts) and the AUR `kwi-git`. The patches were made against upstream master
+# as of the date in README.md; if master moves and one stops applying, rebase the "normandy" branch and re-export
+# (scratch/kwi-build/export-patches-git.sh).
+# Build: cd packaging/kwi-normandy-git && makepkg -si. Undo: yay -S kwi (the AUR release package).
+
+pkgname="kwi-normandy-git"
+_srcname="kwi"
+pkgver=0.2.80.r269.g5beb82b
+pkgrel=1
+pkgdesc="Modern and fast terminal for KDE Plasma and other desktops (normandy-shell fork of git master)"
+arch=('x86_64')
+url="https://invent.kde.org/utilities/kwi"
+license=('GPL-2.0-only OR GPL-3.0-only OR LicenseRef-scancode-kde-accepted-gpl'
+    'LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-scancode-kde-accepted-lgpl'
+    'GPL-2.0-or-later'
+    'LGPL-2.0-or-later'
+    'CC0-1.0'
+    'BSD-2-Clause'
+    'CC-BY-SA-4.0'
+)
+makedepends=('cmake' 'extra-cmake-modules' 'ninja' 'git' 'qt6-shadertools' 'vulkan-headers'
+    'zig')   # zig required for libghostty-vt
+depends=('qt6-base' 'qt6-declarative' 'qt6-svg' 'hicolor-icon-theme'
+    'kwindowsystem' 'kwidgetsaddons' 'kguiaddons' 'kdbusaddons' 'ki18n'
+    'knotifications' 'kcoreaddons' 'kconfig' 'kpty' 'kconfigwidgets' 'kio'
+    'kparts' 'kxmlgui' 'kitemmodels' 'qqc2-desktop-style' 'kcolorscheme' 'kiconthemes'
+    'kirigami' 'kirigami-addons' 'kirigami-app-components')
+provides=('kwi' 'kwi-git')
+conflicts=('kwi' 'kwi-git')
+source=("${_srcname}::git+https://invent.kde.org/utilities/kwi.git"
+    "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz"
+    "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2-deps.tar.gz"
+    "0001-Add-a-configurable-terminal-wallpaper.patch"
+    "0002-Add-a-FontStyle-setting-for-a-named-font-face.patch"
+    "0003-Add-a-text-badge-in-the-top-right-corner-of-each-ter.patch"
+    "0004-Add-a-TabColor-setting-for-a-colour-bar-on-every-tab.patch"
+    "0005-Add-a-MiddleClickPastesClipboard-setting.patch"
+    "0006-Add-a-SemanticInputClick-setting.patch"
+    "0007-Test-the-middle-click-and-semantic-click-settings.patch"
+    "0008-Add-an-AnimatingCursor-setting.patch"
+    "0009-Add-a-KonsoleCursorWidth-setting.patch"
+    "0010-Fill-the-scrollbar-strip-with-the-wallpaper-and-sche.patch"
+    "0011-Let-the-terminal-keep-every-key-that-is-not-a-Kwi-sh.patch"
+    "0012-Use-Konsole-s-default-shortcuts-where-Kwi-differs.patch"
+    "0013-Allow-kitty-images-by-file-path-and-by-temporary-fil.patch"
+    "0014-Draw-right-to-left-text-in-visual-order-with-Arabic-.patch"
+    "0015-Draw-each-right-to-left-word-in-one-piece-so-joined-.patch"
+    "0016-Map-pointer-columns-back-through-the-bidi-order.patch"
+    "0017-Add-a-setting-for-showing-right-to-left-text-in-read.patch"
+    "0018-Test-that-mouse-selection-follows-the-bidi-order.patch"
+    "0019-Test-the-kitty-transfer-media-that-the-file-path-pat.patch")
+sha512sums=('SKIP'
+    'e5f8cf34fef7536ce363b94e3446aa3e076cbfb31d971e27fe085eb4ebc751cd3e58fd0f1ab604b351aba64b72f59a4474c1738df56fd0ffcd5ffe60874db968'
+    '3b457acdab8bd1e49b12784ddda4224385d19a06763a2be0bae4b4f205af1e1c4f7f0fb7e14e0eaaca9fc189fcf3c2a2cb1349ff5a90f2fac33f4201f20f3938'
+    '81836a2f3ca80c7eb43f6a51f8fea77116132a2539147b8b370f4e76fa2d9573d413d335708d3a2b8152789d10627112d17b8d8072c288e5f006b6237055384a'
+    '4d49ee3be6c9b01fa175e20328a18dac89982a66ad04244e63d2fa02da22e43b634644f7765eb340244ea7944300eee2fdde9b45ae6b4956f898b0e1f356e240'
+    '165255244f8e58ecca773fe17082a7b765983dcb9b120ba52d5c60d8bf79a659ea1d470f3df4e284083f2313ebdd4470168705e9b35ee3dc4a870650e77a8dfb'
+    '595f8d8df7aef2f9a8ecd58485fe9b77824786f2160105f3cf0f0d27077ac4586313ea26c5911e0cc6ea99fafe7dedc697a8929eac6451cdae3620ee86087265'
+    '220a810233ce4798ae58cd6696f450cec0bff23c16167a2492e389113510e47b3a5925eee1b459377ff34f73052c12a727a74b0a15f742fa896a2893a70b53d1'
+    '80fef1ba03ac7f1005bcbee27d7d7e9e08ea76019d1aed9949d4f5a939996aba83c8c8c1d926f5982bb52407c298d8a32a34c37758e56fdc68c0b33f169c98f6'
+    'd96db5d98f6effed5ddf5edf34545f912c5fee392f6de41990b09255d1fc4a95d4b46dacd1253016a5d86917c35f4226cba2d8d5039c9336097660fc7dceacaa'
+    '705a7216069a8f26bce76be7618422b199d8691abeccf3880397468ff92abf36d237c92994377c5248f4d188333f0c258f95116f2891126b087c6bd82601aed9'
+    '71b99106c64986fd33a4142875561d967f8cd2983af2023b18020a75280e1608995ed7afa5bacc83af8f7f481a9e205d78bf4270160ab5daefe659ab8e8f83bc'
+    '9f0298628e78242a0dc92f67aef11c3105345bbffb4e1b0ffe884229db63bd924ce0bf92103a5ac67082c13c385b6a7d58d1447b3ecd8e76d8a3aad2b018ea1d'
+    '8d209cf1f69d549fb218d4ea2fb5c9fd216cbbccc60e7234867008058d4d9a4f6e4867973f883a74be762343753928b2ec65a5a59d5a2a0764250fdbb9963ea3'
+    'f8e96aca2a7d78cccf31b8d676c027ad2e12041bcf775c6cae840573f41218e35278c996a7aa36ec70c286362c166711abd75ae3e19dfc0532eabf1f30d3be52'
+    '91ad519a86e5397873a21f998116c7194b4a33b6fc73647a2adf6eb1e8430c6233f2b5d0913c3c43b4a5ca97ee761d063d5543c0997aa80f54ce89aa8e977b3f'
+    '7b0c6c1fe06c9b56a2715277add0f68ee65f7cbfb410d428cf4dd80ed2fa3eff7c0400f24b966044b444d46ca21af7324a3d95301ef545096d92a1c3785ec03b'
+    'c2e79c3594d3e2a9c328dc37b6dcbcd2dafb09cb3bf509408fdbf200d2f90aeb6548ae7fee883d5dee7a4de99d2ad4a28bc9d350cbb2cff8bca1678d4e02d751'
+    '02410712ad9f6b62bfbdae08d2f8e6aa85e6bcd676b33727e0ef8ce7640f28e113621db99f49f0df58726c1ef9bca004ea15886a73b809412bddbbfea6c6e020'
+    'a1b4c217415f1b28cc013c5cc71f94b5600e7a548a7c8a45ec02509e4d604dd3ede9b8fcffe67da52c35ea1c52c2c6820c68986438e0c3c25a216b6e33d8bf90'
+    '2f60e5422342a1bcd2d155a7c6a7da1e3cabc94916dd84b91f2ee2c12b55ee4588cf13034e905921a39163458e339acc75cdcc9b23201a9bb6b3441dbc5ece31'
+    '2aa72c4c89c06589d344b5c3ec5d53a1a168fe634134fcbe1d661681a03d2114289dc3c5674b6b5d0f5eb3645d709ce2ef43dc9909868676375383823b128c9c')
+
+pkgver() {
+    cd "${srcdir}/${_srcname}"
+    # <version in CMakeLists.txt>.r<commit count>.g<short hash>, e.g. 0.1.80.r312.g352a3c1
+    printf "%s.r%s.g%s" \
+        "$(grep 'project(kwi VERSION' CMakeLists.txt | cut -d ' ' -f 3)" \
+        "$(git rev-list --count HEAD)" \
+        "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    # normandy-shell: the numbered patches, in order (each one adds a setting that defaults to upstream behaviour)
+    local patch_file
+    for patch_file in "${srcdir}"/0*.patch; do
+        patch -d "${srcdir}/${_srcname}" -p1 < "${patch_file}"
+    done
+}
+
+# TEMPORARY: kwi needs libghostty-vt >= 1.0, Arch's ghostty ships 0.1.0-dev.
+# We use zig to build it from source and link statically.
+build_libghostty_vt() {
+    cd "${srcdir}/libghostty-vt-1.0.2"
+    DESTDIR="${srcdir}/libghostty-vt-root" \
+    ZIG_GLOBAL_CACHE_DIR="${srcdir}/zig-cache" \
+    zig build \
+        --prefix /usr \
+        --system "${srcdir}/libghostty-vt-1.0.2-deps" \
+        -Doptimize=ReleaseFast \
+        -Dcpu=baseline
+}
+
+build() {
+    (build_libghostty_vt)
+    local cmake_options=(
+        -B build
+        -S "${_srcname}"
+        -G Ninja
+        -W no-author
+        -D CMAKE_BUILD_TYPE=None
+        -D CMAKE_INSTALL_PREFIX=/usr
+        -D CMAKE_PREFIX_PATH="${srcdir}/libghostty-vt-root/usr"
+        -D Ghostty_USE_STATIC_LIBS=ON
+        -D BUILD_TESTING=OFF
+    )
+    cmake "${cmake_options[@]}"
+    cmake --build build
+}
+
+package() {
+    DESTDIR="$pkgdir" cmake --install build
+    # Upstream leaves licence installation to packaging (commit 4f9f83f): install Kwi's licence texts, as the AUR kwi-git does
+    local licence_file
+    for licence_file in "${srcdir}/${_srcname}"/LICENSES/*.txt; do
+        install -Dm644 "${licence_file}" "${pkgdir}/usr/share/licenses/${pkgname}/$(basename "${licence_file}")"
+    done
+    mv "${pkgdir}/usr/share/licenses/${pkgname}/LicenseRef-KDE-Accepted-GPL.txt" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LicenseRef-scancode-kde-accepted-gpl.txt"
+    mv "${pkgdir}/usr/share/licenses/${pkgname}/LicenseRef-KDE-Accepted-LGPL.txt" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/LicenseRef-scancode-kde-accepted-lgpl.txt"
+    # add statically linked libghostty-vt licence
+    install -Dm644 "${srcdir}/libghostty-vt-1.0.2/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/libghostty-vt-LICENSE"
+}

@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Mon, 30 Nov 2026 20:57:46 +0300
+Subject: [PATCH 13/19] Allow kitty images by file path and by temporary file
+
+Programs such as Claude Code's show-your-work plugin send pictures and video
+frames to the terminal as files (kitty graphics t=f, t=t). Kwi turned both
+media off, so those pictures stayed empty. Allow the file medium, as Ghostty
+and kitty do, and temporary files under /tmp only; shared memory stays off.
+
+diff --git a/libs/ghostty-qt/src/Terminal.cpp b/libs/ghostty-qt/src/Terminal.cpp
+index 653f92e..1fc0aef 100644
+--- a/libs/ghostty-qt/src/Terminal.cpp
++++ b/libs/ghostty-qt/src/Terminal.cpp
+@@ -979,8 +979,14 @@ Terminal::Terminal(int columns, int rows, qint64 scrollbackLines, QObject *paren
+     // Disable glyph queries because the C API cannot consult the renderer's fonts
+     // and would report every system glyph missing.
+     ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_GLYPH_PROTOCOL, &denied);
+-    ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &denied);
+-    ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, nullptr);
++    // Kitty images by file path (t=f) and by temporary file (t=t, only under /tmp), as Ghostty and kitty allow: programs
++    // such as Claude Code's show-your-work send pictures and video frames that way. The file is read with the user's own
++    // rights and only drawn, never sent anywhere; shared memory stays off.
++    bool allowed{true};
++    ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &allowed);
++    const QByteArray tempDir = QByteArrayLiteral("/tmp");
++    GhosttyString tempDirString{reinterpret_cast<const uint8_t *>(tempDir.constData()), size_t(tempDir.size())};
++    ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_TEMP_FILE, &tempDirString);
+     ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_SHARED_MEM, &denied);
+     const size_t imageLimit{ImageLimit};
+     ghostty_terminal_set(d->terminal, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &imageLimit);

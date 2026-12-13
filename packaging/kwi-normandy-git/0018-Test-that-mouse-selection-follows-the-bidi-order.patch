@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Fri, 11 Dec 2026 15:44:34 +0300
+Subject: [PATCH 18/19] Test that mouse selection follows the bidi order
+
+Drags across a row with a Hebrew word with bidirectional text off and on; with
+it on, the drawn first cell of the word is its stored last letter, so the
+selection covers the whole word.
+
+diff --git a/libs/kwi-terminal/autotests/terminalinputtest.cpp b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+index df4d628..20aa21b 100644
+--- a/libs/kwi-terminal/autotests/terminalinputtest.cpp
++++ b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+@@ -187,6 +187,8 @@ private Q_SLOTS:
+     void cursorTrailIsOffByDefault();
+     void cursorTrailFollowsCursorMove();
+     void cursorTrailOfABeamStartsAsWholeCell();
++    void selectionFollowsBidiOrder_data();
++    void selectionFollowsBidiOrder();
+     void shiftClickExtendsSelection_data();
+     void shiftClickExtendsSelection();
+     void shiftClickAfterScrolling();
+@@ -806,6 +808,33 @@ void TerminalInputTest::cursorTrailOfABeamStartsAsWholeCell()
+     QVERIFY2(qAbs(trail[2].x() - trail[3].x()) > cellWidth * 0.5, qPrintable(QString::number(qAbs(trail[2].x() - trail[3].x()))));
+ }
+ 
++void TerminalInputTest::selectionFollowsBidiOrder_data()
++{
++    QTest::addColumn<bool>("bidirectional");
++    QTest::addColumn<QString>("expected");
++    // "ab " then Hebrew shin-lamed-vav-mem in columns 3-6. In reading order column 3 shows the stored last letter,
++    // so dragging onto it covers the whole word; in stored order it covers only the first.
++    QTest::newRow("off") << false << QStringLiteral("ab ש");
++    QTest::newRow("on") << true << QStringLiteral("ab שלום");
++}
++
++// With bidirectional text on, the pointer selects the cell that is drawn under it.
++void TerminalInputTest::selectionFollowsBidiOrder()
++{
++    QFETCH(bool, bidirectional);
++    QFETCH(QString, expected);
++    InputFixture fixture;
++    fixture.view.setBidirectionalText(bidirectional);
++    QVERIFY(QTest::qWaitForWindowExposed(&fixture.window));
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    fixture.session.feed(QStringLiteral("ab שלום").toUtf8());
++    QVERIFY(QQuickTest::qWaitForPolish(&fixture.view));
++    QTest::mousePress(&fixture.window, Qt::LeftButton, Qt::NoModifier, fixture.position(0.1, 0.5).toPoint());
++    QTest::mouseMove(&fixture.window, fixture.position(3.9, 0.5).toPoint());
++    QTest::mouseRelease(&fixture.window, Qt::LeftButton, Qt::NoModifier, fixture.position(3.9, 0.5).toPoint());
++    QCOMPARE(fixture.view.selectedText(), expected);
++}
++
+ void TerminalInputTest::shiftClickExtendsSelection_data()
+ {
+     QTest::addColumn<bool>("reverse");

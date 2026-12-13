@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 15:16:44 +0300
+Subject: [PATCH 10/19] Fill the scrollbar strip with the wallpaper and scheme
+ colour
+
+With a wallpaper the view's background opacity is 0 (the wallpaper and the
+scheme colour replace it), and the scrollbar track takes its alpha from that
+value, so the strip right of the view was fully see-through: on a maximized
+window the desktop showed through a band as wide as the scrollbar. The scheme
+colour rectangle and the wallpaper now fill the whole pane instead of only the
+view. The badge keeps its place relative to the view. Without a wallpaper
+nothing changes, so no setting is needed.
+
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index c6607ca..efcc2da 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -85,20 +85,22 @@ TerminalComponents.Terminal {
+         }
+     }
+ 
+-    // The scheme's background colour, which shows through a wallpaper that is not fully opaque.
++    // The scheme's background colour, which shows through a wallpaper that is not fully opaque. Like the wallpaper
++    // it fills the whole pane including the scrollbar strip: the scrollbar track takes the view's background opacity,
++    // which is 0 while a wallpaper is shown, so a pane-wide fill is what keeps the strip from being see-through.
+     Rectangle {
+         z: -2
+-        anchors.fill: root.view
++        anchors.fill: parent
+         visible: root.wallpaperActive
+         color: Qt.alpha(root.view.backgroundColor, root.settings ? root.settings.backgroundOpacity : 1)
+         Accessible.ignored: true
+     }
+ 
+     // The wallpaper image. WallpaperFillMode is crop, fit, stretch, tile or center; the anchor places a cropped,
+-    // fitted or centered image inside the view (0.5, 0.5 is the middle).
++    // fitted or centered image inside the pane (0.5, 0.5 is the middle).
+     Item {
+         z: -1
+-        anchors.fill: root.view
++        anchors.fill: parent
+         clip: true
+         opacity: root.wallpaperActive && root.settings ? root.settings.wallpaperOpacity : 0
+         Accessible.ignored: true

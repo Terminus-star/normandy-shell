@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Fri, 11 Dec 2026 16:32:46 +0300
+Subject: [PATCH 19/19] Test the kitty transfer media that the file-path patch
+ allows
+
+imageSnapshotsAndTransferRestrictions still expected file (t=f) and temporary
+file (t=t) transfers to be refused as an unsupported medium, which the patch
+that allows them changed. Shared memory (t=s) stays refused; f and t now only
+fail because the test's file does not exist.
+
+diff --git a/libs/ghostty-qt/autotests/terminaltest.cpp b/libs/ghostty-qt/autotests/terminaltest.cpp
+index 6d64f40..84b500b 100644
+--- a/libs/ghostty-qt/autotests/terminaltest.cpp
++++ b/libs/ghostty-qt/autotests/terminaltest.cpp
+@@ -542,7 +542,8 @@ private Q_SLOTS:
+         }
+     }
+ 
+-    // Snapshots retain replaced image data, and file or shared-memory transfers are rejected.
++    // Snapshots retain replaced image data. Shared-memory transfers are rejected; file and temporary-file transfers are
++    // allowed and only fail here because the named file does not exist.
+     void imageSnapshotsAndTransferRestrictions()
+     {
+         Terminal terminal{20, 4};
+@@ -560,7 +561,9 @@ private Q_SLOTS:
+             terminal.feed(request);
+             QVERIFY(!replies.isEmpty());
+             const auto response = replies.takeLast().at(0).toByteArray();
+-            QVERIFY2(response.contains("unsupported medium"), response.constData());
++            // The payload names /tmp/kwi-not-an-image, which does not exist, so no medium may answer OK.
++            QVERIFY2(!response.contains(";OK"), response.constData());
++            QVERIFY2(response.contains("unsupported medium") == (medium == 's'), response.constData());
+         }
+ 
+         QImage png{2, 2, QImage::Format_RGBA8888};

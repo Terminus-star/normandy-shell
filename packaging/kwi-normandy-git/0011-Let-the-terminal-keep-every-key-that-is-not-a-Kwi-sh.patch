@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Mon, 30 Nov 2026 15:28:37 +0300
+Subject: [PATCH 11/19] Let the terminal keep every key that is not a Kwi
+ shortcut
+
+In the standalone app Alt+Left and Alt+Right never reached the program in the
+terminal: Kirigami's page stack defines window-wide shortcuts for Back and
+Forward (Alt+Left/Right), and in Qt Quick a window shortcut wins unless the
+focused item accepts the ShortcutOverride event. TerminalView never did. The
+KPart already negotiates this per key; the app did not.
+
+TerminalView now accepts the override for every key while it has active focus
+and its session runs (not read-only, not in keyboard selection mode), except
+keys that match a sequence in its new reservedShortcuts property, and except
+bare modifier presses. The app fills the property from ReservedShortcuts, which
+collects the shortcuts of all Kirigami action collections and follows changes
+the user makes in the shortcut editor, so no list is hard-coded.
+
+diff --git a/libs/kwi-terminal/autotests/terminalinputtest.cpp b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+index 74ca3ce..df4d628 100644
+--- a/libs/kwi-terminal/autotests/terminalinputtest.cpp
++++ b/libs/kwi-terminal/autotests/terminalinputtest.cpp
+@@ -193,6 +193,7 @@ private Q_SLOTS:
+     void shiftClickWithoutAnchor_data();
+     void shiftClickWithoutAnchor();
+     void keyboardSelectionDoesNotSendInput();
++    void claimsKeysExceptReservedShortcuts();
+ };
+ 
+ // Control, Alt, AltGr and Unicode key events deliver the expected bytes to the child.
+@@ -971,6 +972,38 @@ void TerminalInputTest::keyboardSelectionDoesNotSendInput()
+     QTRY_COMPARE(fixture.captured(), QByteArray("\x1b[0n"));
+ }
+ 
++// A focused, running terminal accepts the shortcut override for every key but the application's own, so window-wide
++// shortcuts such as Kirigami's Alt+Left (Back) cannot take keys meant for the child.
++void TerminalInputTest::claimsKeysExceptReservedShortcuts()
++{
++    InputFixture fixture;
++    QVERIFY(fixture.start());
++    fixture.view.setReservedShortcuts({QStringLiteral("Ctrl+Shift+C"), QStringLiteral("Shift+Left")});
++
++    const auto accepted = [&fixture](int key, Qt::KeyboardModifiers modifiers) {
++        QKeyEvent event{QEvent::ShortcutOverride, key, modifiers};
++        event.setAccepted(false);
++        QCoreApplication::sendEvent(&fixture.view, &event);
++
++        return event.isAccepted();
++    };
++
++    QVERIFY(accepted(Qt::Key_Left, Qt::AltModifier));
++    QVERIFY(accepted(Qt::Key_Right, Qt::AltModifier));
++    QVERIFY(!accepted(Qt::Key_C, Qt::ControlModifier | Qt::ShiftModifier));
++    QVERIFY(!accepted(Qt::Key_Left, Qt::ShiftModifier));
++    QVERIFY(!accepted(Qt::Key_Alt, Qt::AltModifier));
++
++    fixture.session.setReadOnly(true);
++    QVERIFY(!accepted(Qt::Key_Left, Qt::AltModifier));
++    fixture.session.setReadOnly(false);
++    QVERIFY(accepted(Qt::Key_Left, Qt::AltModifier));
++
++    fixture.view.setFocus(false);
++    QVERIFY(!fixture.view.hasActiveFocus());
++    QVERIFY(!accepted(Qt::Key_Left, Qt::AltModifier));
++}
++
+ int main(int argc, char **argv)
+ {
+     QTemporaryDir configuration;
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 2ea9b75..cd6390f 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -1532,6 +1532,70 @@ bool TerminalView::keyboardSelectionMode() const
+     return m_keyboardSelectionMode;
+ }
+ 
++QStringList TerminalView::reservedShortcuts() const
++{
++    return m_reservedShortcutTexts;
++}
++
++void TerminalView::setReservedShortcuts(const QStringList &shortcuts)
++{
++    if (m_reservedShortcutTexts == shortcuts) {
++        return;
++    }
++
++    m_reservedShortcutTexts = shortcuts;
++    m_reservedShortcuts.clear();
++
++    for (const QString &text : shortcuts) {
++        m_reservedShortcuts.append(QKeySequence::fromString(text, QKeySequence::PortableText));
++    }
++
++    Q_EMIT reservedShortcutsChanged();
++}
++
++bool TerminalView::event(QEvent *event)
++{
++    if (event->type() != QEvent::ShortcutOverride) {
++        return QQuickItem::event(event);
++    }
++
++    // Claim every key the application has not reserved, or a window-wide shortcut (Kirigami's Alt+Left for Back)
++    // takes it before keyPressEvent sees it.
++    auto *key = static_cast<QKeyEvent *>(event);
++
++    switch (key->key()) {
++    case Qt::Key_Control:
++    case Qt::Key_Shift:
++    case Qt::Key_Alt:
++    case Qt::Key_AltGr:
++    case Qt::Key_Meta:
++    case Qt::Key_Super_L:
++    case Qt::Key_Super_R:
++    case Qt::Key_Hyper_L:
++    case Qt::Key_Hyper_R:
++        return QQuickItem::event(event);
++    default:
++        break;
++    }
++
++    if (!hasActiveFocus() || !m_session || m_session->state() != Session::State::Running || !m_session->terminal() || m_session->isReadOnly()
++        || m_keyboardSelectionMode) {
++        return QQuickItem::event(event);
++    }
++
++    const QKeySequence pressed{key->keyCombination()};
++
++    if (std::ranges::any_of(m_reservedShortcuts, [&pressed](const QKeySequence &reserved) {
++            return pressed.matches(reserved) != QKeySequence::NoMatch;
++        })) {
++        return QQuickItem::event(event);
++    }
++
++    key->accept();
++
++    return true;
++}
++
+ QPoint TerminalView::glyphStart(QPoint cell) const
+ {
+     if (cell.y() >= 0 && cell.y() < m_frame.rows.size() && cell.x() >= 0 && cell.x() < m_frame.rows[cell.y()].size()) {
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 94f9f76..aa85af6 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -8,6 +8,7 @@
+ #include <QColor>
+ #include <QFont>
+ #include <QInputMethodEvent>
++#include <QKeySequence>
+ #include <QList>
+ #include <QPoint>
+ #include <QPointF>
+@@ -19,6 +20,7 @@
+ #include <QSet>
+ #include <QSizeF>
+ #include <QString>
++#include <QStringList>
+ #include <QTimer>
+ #include <QUrl>
+ #include <QVariant>
+@@ -315,6 +317,18 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * \sa selectionCursorRectangle, toggleSelectionMode()
+      */
+     Q_PROPERTY(bool keyboardSelectionMode READ keyboardSelectionMode WRITE setKeyboardSelectionMode NOTIFY keyboardSelectionChanged)
++    /*!
++     * \qmlproperty list<string> TerminalView::reservedShortcuts
++     * Key sequences, in portable text such as "Ctrl+Shift+C", that belong to the
++     * embedding application. The default is empty.
++     *
++     * While the view has active focus and its session runs (neither read-only
++     * nor in keyboard selection mode), it accepts the shortcut override for every
++     * other key, so window-wide shortcuts such as Alt+Left cannot take keys
++     * the terminal program should receive. Keys that match a reserved sequence
++     * are left to the application's shortcuts.
++     */
++    Q_PROPERTY(QStringList reservedShortcuts READ reservedShortcuts WRITE setReservedShortcuts NOTIFY reservedShortcutsChanged)
+     /*!
+      * \qmlproperty rect TerminalView::selectionCursorRectangle
+      * \readonly
+@@ -379,6 +393,8 @@ public:
+ 
+     [[nodiscard]] bool keyboardSelectionMode() const;
+     void setKeyboardSelectionMode(bool enabled);
++    [[nodiscard]] QStringList reservedShortcuts() const;
++    void setReservedShortcuts(const QStringList &shortcuts);
+     [[nodiscard]] QRectF selectionCursorRectangle() const;
+     /*!
+      * \qmlmethod void TerminalView::toggleSelectionMode()
+@@ -551,6 +567,7 @@ Q_SIGNALS:
+      */
+     void linkActivated(const QUrl &url);
+     void keyboardSelectionChanged();
++    void reservedShortcutsChanged();
+     /*!
+      * \qmlsignal TerminalView::focusRequested()
+      * Emitted when an accessibility client requests focus. The embedding
+@@ -560,6 +577,7 @@ Q_SIGNALS:
+ 
+ protected:
+     void itemChange(ItemChange change, const ItemChangeData &data) override;
++    bool event(QEvent *event) override;
+     bool eventFilter(QObject *watched, QEvent *event) override;
+     void updatePolish() override;
+     QSGNode *updatePaintNode(QSGNode *node, UpdatePaintNodeData *) override;
+@@ -707,6 +725,8 @@ private:
+     bool m_requireCtrlForLinks{true};
+ 
+     bool m_keyboardSelectionMode{false};
++    QStringList m_reservedShortcutTexts;
++    QList<QKeySequence> m_reservedShortcuts;
+     QPoint m_keyboardCursor;
+     QPointF m_selectionPointer;
+ };
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index aef1678..7fcac94 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -70,7 +70,8 @@ if(BUILD_APP)
+         declarative/settings/KeyboardSettings.qml)
+     list(APPEND kwi_ui_sources
+         WindowManager.h WindowManager.cpp
+-        ui/NativeTabClose.cpp ui/NativeTabClose.h)
++        ui/NativeTabClose.cpp ui/NativeTabClose.h
++        ui/ReservedShortcuts.cpp ui/ReservedShortcuts.h)
+     set_source_files_properties(
+         declarative/+org.kde.desktop/TabCloseButton.qml
+         declarative/+org.kde.union/TabCloseButton.qml
+diff --git a/src/declarative/Main.qml b/src/declarative/Main.qml
+index a45e86b..2f6f8fd 100644
+--- a/src/declarative/Main.qml
++++ b/src/declarative/Main.qml
+@@ -1429,6 +1429,11 @@ Kirigami.ApplicationWindow {
+                 }
+             }
+ 
++            // Every shortcut bound to a Kwi action; the terminal passes all other keys to its program.
++            ReservedShortcuts {
++                id: reservedShortcuts
++            }
++
+             TerminalWorkspace {
+                 id: workspace
+ 
+@@ -1441,6 +1446,7 @@ Kirigami.ApplicationWindow {
+                 windowManager: root.windowManager
+                 sessions: root.sessionModel
+                 dropEnabled: root.terminalActionsEnabled
++                reservedShortcuts: reservedShortcuts.sequences
+ 
+                 onDragPaneRequested: (session, header, hotSpot) => paneDrag.start(session, header as PaneHeader, hotSpot)
+ 
+diff --git a/src/declarative/PaneContent.qml b/src/declarative/PaneContent.qml
+index 8a66a01..d2f8149 100644
+--- a/src/declarative/PaneContent.qml
++++ b/src/declarative/PaneContent.qml
+@@ -91,6 +91,7 @@ FocusScope {
+         anchors.top: messages.bottom
+         anchors.bottom: parent.bottom
+         applicationSession: content.session
++        view.reservedShortcuts: content.workspace ? content.workspace.reservedShortcuts : []
+ 
+         onActiveFocusChanged: {
+             if (activeFocus && content.workspace && content.tab)
+diff --git a/src/declarative/TerminalWorkspace.qml b/src/declarative/TerminalWorkspace.qml
+index 251d0ef..f7eebb1 100644
+--- a/src/declarative/TerminalWorkspace.qml
++++ b/src/declarative/TerminalWorkspace.qml
+@@ -15,6 +15,8 @@ FocusScope {
+     required property WindowManager windowManager
+     required property TabModel sessions
+     property bool dropEnabled: true
++    // Kwi's shortcuts, given to every pane so its terminal passes all other keys to the program.
++    property list<string> reservedShortcuts
+     readonly property PaneContent activeContent: tab ? windowManager.paneContent(tab.paneForSession(tab.currentSession)) as PaneContent : null
+     readonly property TerminalPane activePane: activeContent ? activeContent.terminalPane : null
+     readonly property TerminalComponents.TerminalView terminal: activePane ? activePane.terminal : null
+diff --git a/src/ui/ReservedShortcuts.cpp b/src/ui/ReservedShortcuts.cpp
+new file mode 100644
+index 0000000..729df03
+--- /dev/null
++++ b/src/ui/ReservedShortcuts.cpp
+@@ -0,0 +1,63 @@
++// SPDX-FileCopyrightText: 2026 Eike Hein <hein@kde.org>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#include "ReservedShortcuts.h"
++
++#include <Kirigami/ActionCollection/ActionCollection>
++#include <Kirigami/ActionCollection/ActionCollections>
++#include <QAction>
++#include <QKeySequence>
++
++namespace Kwi
++{
++ReservedShortcuts::ReservedShortcuts(QObject *parent)
++    : QObject(parent)
++{
++    // Collections, actions and user-changed shortcuts all arrive in bursts: rebuild once per event loop pass.
++    m_timer.setSingleShot(true);
++    m_timer.setInterval(0);
++    connect(&m_timer, &QTimer::timeout, this, &ReservedShortcuts::rebuild);
++
++    auto *collections = KirigamiActions::ActionCollections::self();
++    connect(collections, &KirigamiActions::ActionCollections::collectionInserted, &m_timer, qOverload<>(&QTimer::start));
++    connect(collections, &KirigamiActions::ActionCollections::collectionRemoved, &m_timer, qOverload<>(&QTimer::start));
++    rebuild();
++}
++
++QStringList ReservedShortcuts::sequences() const
++{
++    return m_sequences;
++}
++
++void ReservedShortcuts::rebuild()
++{
++    QStringList sequences;
++
++    const auto collections = KirigamiActions::ActionCollections::self()->collections();
++
++    for (auto *collection : collections) {
++        // Unique connections: a rebuild visits the same collections and actions again.
++        connect(collection, &KirigamiActions::ActionCollection::actionInserted, &m_timer, qOverload<>(&QTimer::start), Qt::UniqueConnection);
++        connect(collection, &KirigamiActions::ActionCollection::actionRemoved, &m_timer, qOverload<>(&QTimer::start), Qt::UniqueConnection);
++
++        const auto actions = collection->actions();
++
++        for (auto *action : actions) {
++            connect(action, &QAction::changed, &m_timer, qOverload<>(&QTimer::start), Qt::UniqueConnection);
++
++            for (const QKeySequence &shortcut : action->shortcuts()) {
++                if (!shortcut.isEmpty()) {
++                    sequences.append(shortcut.toString(QKeySequence::PortableText));
++                }
++            }
++        }
++    }
++
++    sequences.removeDuplicates();
++
++    if (sequences != m_sequences) {
++        m_sequences = sequences;
++        Q_EMIT sequencesChanged();
++    }
++}
++}
+diff --git a/src/ui/ReservedShortcuts.h b/src/ui/ReservedShortcuts.h
+new file mode 100644
+index 0000000..85d75c8
+--- /dev/null
++++ b/src/ui/ReservedShortcuts.h
+@@ -0,0 +1,37 @@
++// SPDX-FileCopyrightText: 2026 Eike Hein <hein@kde.org>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#pragma once
++
++#include <QObject>
++#include <QStringList>
++#include <QTimer>
++#include <QtQmlIntegration/qqmlintegration.h>
++
++namespace Kwi
++{
++/*!
++ * Every shortcut bound to an action in Kirigami's action collections, as portable text, kept current when the user
++ * changes them. Feeds TerminalView::reservedShortcuts so the terminal claims all other keys.
++ */
++class ReservedShortcuts : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    Q_PROPERTY(QStringList sequences READ sequences NOTIFY sequencesChanged)
++
++public:
++    explicit ReservedShortcuts(QObject *parent = nullptr);
++
++    [[nodiscard]] QStringList sequences() const;
++
++Q_SIGNALS:
++    void sequencesChanged();
++
++private:
++    void rebuild();
++
++    QStringList m_sequences;
++    QTimer m_timer;
++};
++}

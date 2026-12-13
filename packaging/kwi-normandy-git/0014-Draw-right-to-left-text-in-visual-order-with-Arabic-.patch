@@ -1,0 +1,479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Thu, 10 Dec 2026 17:04:07 +0300
+Subject: [PATCH 14/19] Draw right-to-left text in visual order, with Arabic
+ shaping
+
+Rows containing Arabic or Hebrew are resolved with the Unicode Bidirectional
+Algorithm (via QTextLayout, no new dependency) and drawn in visual order.
+Right-to-left runs are shaped in logical order under RLO, so Arabic letters
+take their joined forms and lam-alef ligatures form, and each glyph cluster is
+placed back on its visual column. Right-to-left runs are shaped word by word.
+
+Rendering only: the grid, cursor and selection keep logical columns. Rows
+without strong right-to-left characters skip all of this. Off by default;
+temporarily switched on with KWI_BIDI=1 until there is a setting. Mouse
+hit-testing is not mapped yet.
+
+diff --git a/libs/ghostty-qt-quick/src/GridShaper.cpp b/libs/ghostty-qt-quick/src/GridShaper.cpp
+index 324f606..5864c6b 100644
+--- a/libs/ghostty-qt-quick/src/GridShaper.cpp
++++ b/libs/ghostty-qt-quick/src/GridShaper.cpp
+@@ -40,7 +40,7 @@ int GridShaper::cacheSize() const
+     return m_cache.size();
+ }
+ 
+-QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin, int end, bool *cacheMiss)
++QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin, int end, bool *cacheMiss, bool rightToLeft)
+ {
+     int iconColumns{isFontIcon(cells[begin].text) ? int(cells[begin].width) : 0};
+ 
+@@ -52,14 +52,18 @@ QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin
+         }
+     }
+ 
+-    // LRO keeps Qt from reordering cells in Arabic/Hebrew runs while still shaping them.
+-    QString text(QChar(0x202d));
++    // LRO keeps Qt from reordering cells in Arabic/Hebrew runs while still shaping them. A right-to-left run arrives
++    // in visual order: it is read back in logical order under RLO, so joining and ligatures see the real neighbors.
++    QString text(QChar(rightToLeft ? 0x202e : 0x202d));
+     QVector<int> columns{0};
++    QVector<int> widths{0};
+     QString key;
+     key += QChar(ushort(iconColumns));
+     key += QChar(cells[begin].flags & (BoldFont | Italic));
++    key += QChar(ushort(rightToLeft));
+ 
+-    for (int column{begin}; column < end; ++column) {
++    for (int step{0}; step < end - begin; ++step) {
++        const int column{rightToLeft ? end - 1 - step : begin + step};
+         const Cell &cell = cells[column];
+ 
+         if (cell.width == 0) {
+@@ -75,6 +79,7 @@ QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin
+ 
+         for (qsizetype unit{0}; unit < contents.size(); ++unit) {
+             columns += column - begin;
++            widths += cell.width;
+         }
+     }
+ 
+@@ -139,9 +144,23 @@ QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin
+     };
+     QHash<int, FittedCluster> fittedClusters;
+     const auto appendGlyph = [&](const QRawFont &raw, quint32 index, QPointF position, int source, int next, bool fallback) {
+-        const int firstColumn{columns[source]};
+-        const int span{qMax(1, columns[next] - firstColumn)};
+-        const qreal origin{line.cursorToX(source)};
++        int firstColumn{columns[source]};
++        int span{qMax(1, columns[next] - firstColumn)};
++        qreal origin{line.cursorToX(source)};
++
++        if (rightToLeft) {
++            // The cluster's code units [source, next) sit on descending visual columns; its left edge is where
++            // its last unit ends.
++            int lastColumn{firstColumn + widths[source]};
++
++            for (int unit{source + 1}; unit < next; ++unit) {
++                firstColumn = qMin(firstColumn, columns[unit]);
++                lastColumn = qMax(lastColumn, columns[unit] + widths[unit]);
++            }
++
++            span = qMax(1, lastColumn - firstColumn);
++            origin = line.cursorToX(next - 1, QTextLine::Trailing);
++        }
+ 
+         if (fallback || iconColumns) {
+             fittedClusters.tryEmplace(firstColumn);
+@@ -169,7 +188,8 @@ QVector<PositionedGlyph> GridShaper::shape(const QVector<Cell> &cells, int begin
+         });
+     }
+ 
+-    if (!overlappingRuns) {
++    // The per-cell path below assumes left-to-right cursor positions, so right-to-left runs always take this one.
++    if (!overlappingRuns || rightToLeft) {
+         shaped.reserve(boundaries.size());
+         boundaries.append(textEnd);
+         std::sort(boundaries.begin(), boundaries.end());
+diff --git a/libs/ghostty-qt-quick/src/GridShaper_p.h b/libs/ghostty-qt-quick/src/GridShaper_p.h
+index 5ff97a8..74dd451 100644
+--- a/libs/ghostty-qt-quick/src/GridShaper_p.h
++++ b/libs/ghostty-qt-quick/src/GridShaper_p.h
+@@ -30,7 +30,9 @@ class GridShaper
+ {
+ public:
+     void setMetrics(const FontMetrics &metrics, qreal devicePixelRatio);
+-    [[nodiscard]] QVector<PositionedGlyph> shape(const QVector<Cell> &cells, int begin, int end, bool *cacheMiss = nullptr);
++    // rightToLeft: cells[begin, end) are in visual order and read right to left; they are shaped in logical order
++    // (so Arabic letters take their joined forms) and each glyph is placed back on its visual column.
++    [[nodiscard]] QVector<PositionedGlyph> shape(const QVector<Cell> &cells, int begin, int end, bool *cacheMiss = nullptr, bool rightToLeft = false);
+     [[nodiscard]] int cacheSize() const;
+ 
+ private:
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.cpp b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+index 3880f1f..47228cd 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.cpp
++++ b/libs/ghostty-qt-quick/src/TerminalNode.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+ 
+ #include "TerminalNode.h"
++#include "Bidi.h"
+ #include "FontMetrics.h"
+ #include "GlyphAtlas_p.h"
+ #include "GridShaper_p.h"
+@@ -846,9 +847,37 @@ public:
+         }
+     }
+ 
++    // Puts a row with right-to-left text into visual order. Cells carry their colors, selection and decorations
++    // along, so drawing works on visual columns; only the cursor column needs mapping. Returns the direction of
++    // each visual column, or nothing when the row stays as it is.
++    QVector<bool> toVisualOrder(QVector<Cell> &cells, int &rowCursorColumn) const
++    {
++        if (!options.bidi) {
++            return {};
++        }
++
++        const BidiRow bidi{resolveBidi(cells)};
++
++        if (bidi.isIdentity()) {
++            return {};
++        }
++
++        QVector<Cell> visual;
++        visual.reserve(cells.size());
++
++        for (const int logical : bidi.visualToLogical) {
++            visual += cells[logical];
++        }
++
++        cells = std::move(visual);
++        rowCursorColumn = bidi.toVisual(rowCursorColumn);
++        return bidi.rightToLeft;
++    }
++
+     void rebuildRow(Row &row, const QVector<Cell> &sourceCells, int rowCursorColumn)
+     {
+-        const auto cells = highlightedCells(row, sourceCells);
++        auto cells = highlightedCells(row, sourceCells);
++        const QVector<bool> rightToLeft{toVisualOrder(cells, rowCursorColumn)};
+         rebuildBackground(row, cells, rowCursorColumn);
+         clearChildren(row.foreground);
+         QVector<ColorQuad> decorations;
+@@ -892,6 +921,12 @@ public:
+             int end{begin + cell.width};
+ 
+             const bool icon{isFontIcon(cell.text)};
++            const bool runRightToLeft{!rightToLeft.isEmpty() && rightToLeft[begin]};
++            // Right-to-left runs are shaped word by word: letters never join across a space, and a space from the
++            // primary font between fallback-font words would split the run into glyph runs the RTL mapping can't place.
++            const auto isSpace = [](const Cell &c) {
++                return c.text == QLatin1String(" ");
++            };
+ 
+             while (!icon && end < cells.size()) {
+                 const Cell &next = cells[end];
+@@ -899,7 +934,8 @@ public:
+                 // Fit icons independently of text ligatures and neighboring icons.
+                 if (!next.width || next.text.isEmpty() || (next.flags & ImagePlaceholder) || (next.flags & ~Selected) != (cell.flags & ~Selected)
+                     || next.foreground != cell.foreground || next.underline != cell.underline || next.underlineColor != cell.underlineColor
+-                    || isFontIcon(next.text) || isProceduralSymbol(singleCodepoint(next.text))) {
++                    || isFontIcon(next.text) || isProceduralSymbol(singleCodepoint(next.text))
++                    || (!rightToLeft.isEmpty() && rightToLeft[end] != runRightToLeft) || (runRightToLeft && (isSpace(cell) || isSpace(next)))) {
+                     break;
+                 }
+ 
+@@ -908,7 +944,7 @@ public:
+ 
+             end = qMin(end, int(cells.size()));
+             bool missed{false};
+-            const auto run = shaper.shape(cells, begin, end, statistics ? &missed : nullptr);
++            const auto run = shaper.shape(cells, begin, end, statistics ? &missed : nullptr, runRightToLeft);
+ 
+             if (statistics) {
+                 statistics->shapedRuns += missed;
+@@ -1291,6 +1327,7 @@ void TerminalNode::prepare(const Frame &frame, const Options &options)
+     const bool appearanceChanged = fontChanged || terminalChanged || frame.foreground != d->frame.foreground || frame.background != d->frame.background
+         || frame.cursorColor != d->frame.cursorColor || frame.selectionForeground != d->frame.selectionForeground
+         || frame.selectionBackground != d->frame.selectionBackground || options.backgroundOpacity != d->options.backgroundOpacity
++        || options.bidi != d->options.bidi
+         || options.searchForeground != d->options.searchForeground || options.searchBackground != d->options.searchBackground;
+     const bool cursorChanged = frame.cursor != d->frame.cursor || frame.cursorStyle != d->frame.cursorStyle || frame.cursorVisible != d->frame.cursorVisible
+         || frame.cursorBlinking != d->frame.cursorBlinking || frame.cursorWideTail != d->frame.cursorWideTail || options.focused != d->options.focused
+@@ -1468,7 +1505,10 @@ void TerminalNode::prepare(const Frame &frame, const Options &options)
+             d->rebuildRow(row, frame.rows[y], cursorColumn);
+             cursorContentChanged |= y == frame.cursor.y();
+         } else if (backgroundChanged) {
+-            d->rebuildBackground(row, d->highlightedCells(row, frame.rows[y]), cursorColumn);
++            auto cells = d->highlightedCells(row, frame.rows[y]);
++            int visualCursorColumn{cursorColumn};
++            d->toVisualOrder(cells, visualCursorColumn);
++            d->rebuildBackground(row, cells, visualCursorColumn);
+         }
+ 
+         row.version = version;
+diff --git a/libs/ghostty-qt-quick/src/TerminalNode.h b/libs/ghostty-qt-quick/src/TerminalNode.h
+index 46cdfde..83694fc 100644
+--- a/libs/ghostty-qt-quick/src/TerminalNode.h
++++ b/libs/ghostty-qt-quick/src/TerminalNode.h
+@@ -33,6 +33,7 @@ public:
+         bool cursorBlinkVisible{true};
+         bool textBlinkVisible{true};
+         bool konsoleCursorWidth{false}; // Beam, underline and hollow block as thick as in Konsole (see cursorStrokeWidth()).
++        bool bidi{false}; // Show right-to-left text in visual order (rendering only; the grid keeps logical columns).
+         QRegion searchMatches; // Viewport cell coordinates.
+         QRegion hoveredLink; // Viewport cell coordinates.
+         QPolygonF cursorTrail; // Four corners relative to the content rectangle's top left; empty: none.
+diff --git a/libs/ghostty-qt/src/Bidi.cpp b/libs/ghostty-qt/src/Bidi.cpp
+new file mode 100644
+index 0000000..e0e6cf5
+--- /dev/null
++++ b/libs/ghostty-qt/src/Bidi.cpp
+@@ -0,0 +1,164 @@
++// SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "Bidi.h"
++
++#include <QChar>
++#include <QFont>
++#include <QGlyphRun>
++#include <QString>
++#include <QTextLayout>
++#include <QTextLine>
++#include <QTextOption>
++#include <algorithm>
++
++namespace GhosttyQt
++{
++namespace
++{
++bool hasStrongRightToLeft(QStringView text)
++{
++    for (qsizetype i{0}; i < text.size(); ++i) {
++        char32_t cp{text[i].unicode()};
++
++        if (cp < 0x590) {
++            continue;
++        }
++
++        if (text[i].isHighSurrogate() && i + 1 < text.size() && text[i + 1].isLowSurrogate()) {
++            cp = QChar::surrogateToUcs4(text[i], text[i + 1]);
++            ++i;
++        }
++
++        const auto direction = QChar::direction(cp);
++
++        if (direction == QChar::DirR || direction == QChar::DirAL) {
++            return true;
++        }
++    }
++
++    return false;
++}
++
++struct Segment {
++    int first; // Units (cells without their spacers), logical order.
++    int last;
++    bool rightToLeft;
++};
++}
++
++BidiRow resolveBidi(const QVector<Cell> &cells)
++{
++    bool anyRightToLeft{false};
++
++    for (const Cell &cell : cells) {
++        if (hasStrongRightToLeft(cell.text)) {
++            anyRightToLeft = true;
++            break;
++        }
++    }
++
++    if (!anyRightToLeft) {
++        return {};
++    }
++
++    // A unit is a cell with the spacers of a wide cell. Empty cells are spaces, as in the shaper.
++    QString text;
++    QVector<int> unitColumns;
++    QVector<int> unitOfIndex;
++
++    for (int column{0}; column < cells.size(); ++column) {
++        if (cells[column].width == 0 && column > 0) {
++            continue;
++        }
++
++        const QString contents{cells[column].text.isEmpty() ? QStringLiteral(" ") : cells[column].text};
++        unitOfIndex.resize(unitOfIndex.size() + contents.size(), unitColumns.size());
++        unitColumns += column;
++        text += contents;
++    }
++
++    // The font only matters for fallback; the run order and directions do not depend on it.
++    QTextLayout layout{text, QFont()};
++    QTextOption option{Qt::AlignLeft};
++    option.setWrapMode(QTextOption::NoWrap);
++    option.setTextDirection(Qt::LeftToRight);
++    option.setFlags(QTextOption::IncludeTrailingSpaces);
++    layout.setTextOption(option);
++    layout.beginLayout();
++    QTextLine line{layout.createLine()};
++    line.setLineWidth(1e9);
++    layout.endLayout();
++
++    // Glyph runs come in visual order. Runs of one directional run in several fonts are merged again here.
++    QVector<Segment> segments;
++
++    for (const QGlyphRun &run : line.glyphRuns(-1, -1, QTextLayout::RetrieveStringIndexes)) {
++        const auto sources = run.stringIndexes();
++
++        if (sources.isEmpty()) {
++            continue;
++        }
++
++        const auto [low, high] = std::minmax_element(sources.cbegin(), sources.cend());
++        Segment segment{unitOfIndex[*low], unitOfIndex[*high], run.isRightToLeft()};
++
++        if (!segments.isEmpty() && segments.last().rightToLeft == segment.rightToLeft && segment.first <= segments.last().last + 1
++            && segments.last().first <= segment.last + 1) {
++            segments.last().first = qMin(segments.last().first, segment.first);
++            segments.last().last = qMax(segments.last().last, segment.last);
++        } else {
++            segments += segment;
++        }
++    }
++
++    // Glyphs name the start of a cluster, so a ligature can hide its last cell: tile the units instead.
++    QVector<int> order(segments.size());
++
++    for (int i{0}; i < order.size(); ++i) {
++        order[i] = i;
++    }
++
++    std::ranges::sort(order, {}, [&segments](int i) {
++        return segments[i].first;
++    });
++
++    const int units{int(unitColumns.size())};
++    bool tiled{!segments.isEmpty() && segments[order.first()].first == 0};
++
++    for (int i{0}; tiled && i < order.size(); ++i) {
++        const int next{i + 1 < order.size() ? segments[order[i + 1]].first : units};
++        tiled = next > segments[order[i]].first;
++        segments[order[i]].last = next - 1;
++    }
++
++    // Anything unexpected keeps the logical order rather than scrambling the row.
++    if (!tiled || std::ranges::none_of(segments, &Segment::rightToLeft)) {
++        return {};
++    }
++
++    BidiRow row;
++    row.visualToLogical.reserve(cells.size());
++    row.rightToLeft.reserve(cells.size());
++
++    for (const Segment &segment : std::as_const(segments)) {
++        for (int step{0}; step <= segment.last - segment.first; ++step) {
++            const int unit{segment.rightToLeft ? segment.last - step : segment.first + step};
++            const int end{unit + 1 < units ? unitColumns[unit + 1] : int(cells.size())};
++
++            for (int column{unitColumns[unit]}; column < end; ++column) {
++                row.visualToLogical += column;
++                row.rightToLeft += segment.rightToLeft;
++            }
++        }
++    }
++
++    row.logicalToVisual.resize(cells.size());
++
++    for (int visual{0}; visual < row.visualToLogical.size(); ++visual) {
++        row.logicalToVisual[row.visualToLogical[visual]] = visual;
++    }
++
++    return row;
++}
++}
+diff --git a/libs/ghostty-qt/src/Bidi.h b/libs/ghostty-qt/src/Bidi.h
+new file mode 100644
+index 0000000..630b6e2
+--- /dev/null
++++ b/libs/ghostty-qt/src/Bidi.h
+@@ -0,0 +1,51 @@
++// SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include "Frame.h"
++
++#include <QVector>
++
++namespace GhosttyQt
++{
++/**
++ * Visual order of one terminal row that mixes left-to-right and right-to-left text.
++ *
++ * Only rendering and pointer hit-testing use it: the terminal grid, the selection and the cursor keep their
++ * logical columns. A default-constructed value is the identity (no reordering).
++ */
++struct BidiRow {
++    QVector<int> visualToLogical; // Empty for the identity. A wide cell and its spacer stay together, leader first.
++    QVector<int> logicalToVisual;
++    QVector<bool> rightToLeft; // Per visual column. Empty for the identity.
++
++    [[nodiscard]] bool isIdentity() const
++    {
++        return visualToLogical.isEmpty();
++    }
++
++    [[nodiscard]] int toVisual(int logicalColumn) const
++    {
++        return isIdentity() || logicalColumn < 0 || logicalColumn >= logicalToVisual.size() ? logicalColumn : logicalToVisual[logicalColumn];
++    }
++
++    [[nodiscard]] int toLogical(int visualColumn) const
++    {
++        return isIdentity() || visualColumn < 0 || visualColumn >= visualToLogical.size() ? visualColumn : visualToLogical[visualColumn];
++    }
++
++    [[nodiscard]] bool isRightToLeft(int visualColumn) const
++    {
++        return visualColumn >= 0 && visualColumn < rightToLeft.size() && rightToLeft[visualColumn];
++    }
++};
++
++/**
++ * Resolves the Unicode Bidirectional Algorithm (UAX #9) for one row, with a left-to-right base direction.
++ *
++ * Rows without a strong right-to-left character return the identity without any layout work. Qt's own
++ * QTextLayout does the resolution, so no extra dependency is needed.
++ */
++[[nodiscard]] BidiRow resolveBidi(const QVector<Cell> &cells);
++}
+diff --git a/libs/ghostty-qt/src/CMakeLists.txt b/libs/ghostty-qt/src/CMakeLists.txt
+index c2cf91d..04e7b4b 100644
+--- a/libs/ghostty-qt/src/CMakeLists.txt
++++ b/libs/ghostty-qt/src/CMakeLists.txt
+@@ -4,6 +4,7 @@
+ add_library(ghostty-qt STATIC
+     Terminal.cpp Terminal.h
+     Frame.h
++    Bidi.cpp Bidi.h
+     Unicode.cpp Unicode.h
+     QtInput.cpp QtInput_p.h
+     Search.cpp Search.h Search_p.h
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index cd6390f..784d4c4 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -998,6 +998,8 @@ QSGNode *TerminalView::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
+     GhosttyQt::Quick::TerminalNode::Options options;
+     options.rect = boundingRect();
+     options.backgroundOpacity = m_backgroundOpacity;
++    // shortcut: an environment switch until the setting exists (step 5 of the bidi plan); remove it then.
++    options.bidi = qEnvironmentVariableIntValue("KWI_BIDI") == 1;
+     options.font = m_font;
+     options.devicePixelRatio = window()->effectiveDevicePixelRatio();
+     // Align the painted origin without changing the grid's logical size.

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: normandy-shell <normandy-shell@localhost>
+Date: Sat, 21 Nov 2026 02:10:07 +0300
+Subject: [PATCH 02/19] Add a FontStyle setting for a named font face
+
+New Appearance key FontStyle (for example Medium) and a TerminalView
+fontStyle property that selects that face and its weight. The default is
+empty, which keeps the family's regular face.
+
+diff --git a/libs/kwi-terminal/src/TerminalView.cpp b/libs/kwi-terminal/src/TerminalView.cpp
+index 296f5f2..cc70339 100644
+--- a/libs/kwi-terminal/src/TerminalView.cpp
++++ b/libs/kwi-terminal/src/TerminalView.cpp
+@@ -422,6 +422,23 @@ void TerminalView::setFontFamily(const QString &family)
+     Q_EMIT fontChanged();
+ }
+ 
++QString TerminalView::fontStyle() const
++{
++    return m_fontStyle;
++}
++
++void TerminalView::setFontStyle(const QString &style)
++{
++    if (style == m_fontStyle) {
++        return;
++    }
++
++    m_fontStyle = style;
++    updateMetrics();
++
++    Q_EMIT fontChanged();
++}
++
+ qreal TerminalView::fontPointSize() const
+ {
+     if (m_pointSize > 0) {
+@@ -706,6 +723,17 @@ void TerminalView::updatePolish()
+ void TerminalView::updateMetrics()
+ {
+     m_font = m_fontFamily.isEmpty() ? QFontDatabase::systemFont(QFontDatabase::FixedFont) : QFont(m_fontFamily);
++
++    if (!m_fontFamily.isEmpty() && !m_fontStyle.isEmpty()) {
++        // Select the named face and give the font its weight too: the shaper drops the style name for bold cells.
++        m_font.setStyleName(m_fontStyle);
++        const int weight{QFontDatabase::weight(m_font.family(), m_fontStyle)};
++
++        if (weight > 0) {
++            m_font.setWeight(QFont::Weight(weight));
++        }
++    }
++
+     m_font.setStyleHint(QFont::Monospace, m_font.styleStrategy());
+     m_font.setPointSizeF(qBound(6.0, fontPointSize() + m_zoom, 72.0));
+     const qreal dpr{window() ? window()->effectiveDevicePixelRatio() : 1};
+diff --git a/libs/kwi-terminal/src/TerminalView.h b/libs/kwi-terminal/src/TerminalView.h
+index 5555b3f..9cee3a1 100644
+--- a/libs/kwi-terminal/src/TerminalView.h
++++ b/libs/kwi-terminal/src/TerminalView.h
+@@ -84,6 +84,14 @@ class KWI_TERMINAL_EXPORT TerminalView : public QQuickItem
+      * \sa zoomIn(), zoomOut(), resetZoom()
+      */
+     Q_PROPERTY(qreal fontPointSize READ fontPointSize WRITE setFontPointSize NOTIFY fontChanged)
++    /*!
++     * \qmlproperty string TerminalView::fontStyle
++     * The named style of the font family, for example \c Medium or \c SemiBold,
++     * as listed by \c {fc-list}. The default is an empty string, which uses the
++     * family's regular face. A style the family does not have falls back to the
++     * regular face.
++     */
++    Q_PROPERTY(QString fontStyle READ fontStyle WRITE setFontStyle NOTIFY fontChanged)
+     /*!
+      * \qmlproperty string TerminalView::colorScheme
+      * The terminal color scheme identifier. The default, \c system, follows the
+@@ -293,6 +301,8 @@ public:
+     void setFontFamily(const QString &family);
+     [[nodiscard]] qreal fontPointSize() const;
+     void setFontPointSize(qreal size);
++    [[nodiscard]] QString fontStyle() const;
++    void setFontStyle(const QString &style);
+     /*!
+      * \qmlmethod size TerminalView::sizeForGrid(int columns, int rows)
+      * Returns the logical view size needed for \a columns and \a rows with the
+@@ -573,6 +583,7 @@ private:
+     quint64 m_frameRevision{0};
+     QFont m_font;
+     QString m_fontFamily;
++    QString m_fontStyle;
+     QString m_colorScheme{QStringLiteral("system")};
+     bool m_boldFontEnabled{true};
+     bool m_boldIsBright{false};
+diff --git a/src/declarative/TerminalPane.qml b/src/declarative/TerminalPane.qml
+index f09a4cb..fd5d944 100644
+--- a/src/declarative/TerminalPane.qml
++++ b/src/declarative/TerminalPane.qml
+@@ -28,6 +28,7 @@ TerminalComponents.Terminal {
+     view.Accessible.name: applicationSession ? KI18n.i18nc("@info:accessibility", "Terminal: %1", applicationSession.title) : KI18n.i18nc("@info:accessibility", "Terminal")
+     view.fontFamily: settings && !settings.useSystemFont ? settings.fontFamily : ""
+     view.fontPointSize: settings && !settings.useSystemFont ? settings.fontPointSize : 0
++    view.fontStyle: settings && !settings.useSystemFont ? settings.fontStyle : ""
+     view.colorScheme: settings ? settings.colorScheme : "system"
+     view.boldFontEnabled: !settings || settings.boldTextStyle !== AppSettings.BrightColors
+     view.boldIsBright: settings ? settings.boldTextStyle !== AppSettings.BoldFont : false
+diff --git a/src/settings/TerminalSettings.cpp b/src/settings/TerminalSettings.cpp
+index fa67273..4b2a56d 100644
+--- a/src/settings/TerminalSettings.cpp
++++ b/src/settings/TerminalSettings.cpp
+@@ -31,6 +31,7 @@ TerminalSettings::TerminalSettings(QObject *parent)
+     const auto changeSignals = {&TerminalPreferences::useSystemFontChanged,
+                                 &TerminalPreferences::fontFamilyChanged,
+                                 &TerminalPreferences::fontPointSizeChanged,
++                                &TerminalPreferences::fontStyleChanged,
+                                 &TerminalPreferences::colorSchemeChanged,
+                                 &TerminalPreferences::boldTextStyleChanged,
+                                 &TerminalPreferences::backgroundOpacityChanged,
+diff --git a/src/settings/kwi.kcfg b/src/settings/kwi.kcfg
+index df4b65c..9e62bb3 100644
+--- a/src/settings/kwi.kcfg
++++ b/src/settings/kwi.kcfg
+@@ -15,6 +15,10 @@
+         <entry name="fontPointSize" key="FontPointSize" type="Double">
+             <default>0.0</default>
+         </entry>
++        <entry name="fontStyle" key="FontStyle" type="String">
++            <label>Named style of the font family, for example Medium. Empty uses the family's regular face.</label>
++            <default></default>
++        </entry>
+         <entry name="colorScheme" key="ColorScheme" type="String">
+             <default>system</default>
+         </entry>
