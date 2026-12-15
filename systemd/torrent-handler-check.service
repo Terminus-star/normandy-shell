@@ -1,0 +1,7 @@
+# Runs scripts/torrent-handler-check.sh; started by torrent-handler-check.path when a handler file changes.
+[Unit]
+Description=Warn if Prism took the torrent handlers back from qBittorrent
+
+[Service]
+Type=oneshot
+ExecStart=~/Projects/normandy-shell/scripts/torrent-handler-check.sh

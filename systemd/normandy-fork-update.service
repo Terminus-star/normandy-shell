@@ -1,0 +1,14 @@
+# User service that runs scripts/fork-update.sh (every app in packaging/forks/). Started (without waiting) by the
+# pacman hook packaging/forks/hooks/zz-normandy-forks.hook after every pacman transaction, so the checks and builds run
+# as you, in the background, outside pacman's database lock. Link it once with:
+#   systemctl --user link ~/Projects/normandy-shell/systemd/normandy-fork-update.service
+# A start while a run is still going does not start a second one (oneshot: it joins the running job).
+[Unit]
+Description=Rebuild our app forks' packages when upstream moves
+
+[Service]
+Type=oneshot
+ExecStart=~/Projects/normandy-shell/scripts/fork-update.sh
+# Release builds keep every CPU busy for minutes; low priority keeps the desktop usable.
+Nice=10
+IOSchedulingClass=idle

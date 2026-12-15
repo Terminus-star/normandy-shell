@@ -1,0 +1,19 @@
+# pacman hook: after every transaction (e.g. pacman -Syu), ask the user service to check our app forks
+# (packaging/forks/*.conf) for upstream updates and rebuild the ones that moved. --no-block: pacman does not wait, and
+# a failed build never stops or fails the transaction (it only sends a desktop notification). Built packages land in
+# the local [normandy] repo, so the NEXT pacman -Syu installs them.
+# Install (root), replacing the ytm-rs-only hook:
+#   sudo install -m 644 packaging/forks/hooks/zz-normandy-forks.hook /etc/pacman.d/hooks/
+#   sudo rm /etc/pacman.d/hooks/zz-ytm-rs-normandy.hook
+# "zz-" makes it run after the other hooks.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking our app forks for upstream updates (runs in the background)...
+When = PostTransaction
+Exec = /usr/bin/systemctl --machine=$USER@ --user start --no-block normandy-fork-update.service

@@ -1,0 +1,14 @@
+# Watches the files that decide which app opens magnet: links and .torrent files, and runs
+# torrent-handler-check.service when one changes (it warns if Prism reclaimed them from qBittorrent).
+# Enable once with:
+#   systemctl --user link ~/Projects/normandy-shell/systemd/torrent-handler-check.service
+#   systemctl --user enable --now ~/Projects/normandy-shell/systemd/torrent-handler-check.path
+[Unit]
+Description=Watch the torrent handlers (qBittorrent, not Prism)
+
+[Path]
+PathChanged=%h/.config/mimeapps.list
+PathChanged=%h/.local/share/applications/Prism.desktop
+
+[Install]
+WantedBy=default.target
