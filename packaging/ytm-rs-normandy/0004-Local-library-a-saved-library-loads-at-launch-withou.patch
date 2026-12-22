@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Thu, 26 Nov 2026 12:25:50 +0300
+Subject: [PATCH] Local library: a saved library loads at launch without
+ hanging the app
+
+The second start after a scan froze the app before its window showed. Loading the saved library built its albums while holding the library's write lock, and building an album with a cover took the same lock again to find the covers folder: one thread asking twice for a lock it already held, which never returns. The first start had no saved library to load, so it worked; every start after it hung.
+
+Building the albums now takes the covers folder as an argument and reads nothing from the library's state, and loading works the albums out before taking the lock to store them. The test of a second start now gives the saved albums covers, as real ones have, and fails if loading takes over ten seconds.
+---
+ src/local.rs    | 67 +++++++++++++++++++++++++++++++------------------
+ src/ui/local.rs |  2 +-
+ 2 files changed, 44 insertions(+), 25 deletions(-)
+
+diff --git a/src/local.rs b/src/local.rs
+index 407bf41..4bff2dd 100644
+--- a/src/local.rs
++++ b/src/local.rs
+@@ -217,12 +217,17 @@ pub fn init(data_dir: &Path, folder: &str) {
+             }),
+         Err(_) => HashMap::new(),
+     };
++    let covers = data_dir.join("local-covers");
++    let folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
++    // Worked out before the lock is taken, and kept to what this needs: the lock is the UI
++    // thread's, at the app's start, and a second take of it by this thread would never return.
++    let snapshot = Arc::new(build(&cache_in_folder(&cache, &folder), &covers));
+     {
+         let mut st = STATE.write().unwrap();
+         st.file = file;
+-        st.covers = data_dir.join("local-covers");
+-        st.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
+-        st.snapshot = Arc::new(build(&st.cache_in_folder(&cache)));
++        st.covers = covers;
++        st.folder = folder;
++        st.snapshot = snapshot;
+         st.cache = cache;
+     }
+     LOOKS.fetch_add(1, Ordering::Relaxed);
+@@ -261,11 +266,9 @@ struct Cache {
+     files: HashMap<String, Entry>,
+ }
+ 
+-impl State {
+-    /// The cached files that are in the watched folder, as `(path, tags)`.
+-    fn cache_in_folder(&self, cache: &HashMap<String, Entry>) -> Vec<(PathBuf, Tags)> {
+-        cache.iter().map(|(p, e)| (PathBuf::from(p), e)).filter(|(p, _)| p.starts_with(&self.folder)).map(|(p, e)| (p, e.tags.clone())).collect()
+-    }
++/// The cached files that are in `folder`, as `(path, tags)`.
++fn cache_in_folder(cache: &HashMap<String, Entry>, folder: &Path) -> Vec<(PathBuf, Tags)> {
++    cache.iter().map(|(p, e)| (PathBuf::from(p), e)).filter(|(p, _)| p.starts_with(folder)).map(|(p, e)| (p, e.tags.clone())).collect()
+ }
+ 
+ /// Look at the folder again on a thread of its own, unless a scan is on already.
+@@ -329,7 +332,8 @@ fn run_scan() {
+ /// files that are gone or in no folder watched now.
+ fn publish(root: &Path, now: &HashMap<String, Entry>, last: bool) {
+     let list: Vec<(PathBuf, Tags)> = now.iter().map(|(p, e)| (PathBuf::from(p), e.tags.clone())).collect();
+-    let snapshot = Arc::new(build(&list));
++    let covers = STATE.read().unwrap().covers.clone();
++    let snapshot = Arc::new(build(&list, &covers));
+     let file = {
+         let mut st = STATE.write().unwrap();
+         if st.folder != root {
+@@ -582,9 +586,10 @@ fn group_of(path: &Path, tags: &Tags) -> Group {
+     }
+ }
+ 
+-/// The albums and songs of these files. Files that couldn't be read as audio, or that the
+-/// engine can't play, are left out.
+-pub fn build(files: &[(PathBuf, Tags)]) -> Snapshot {
++/// The albums and songs of these files, their covers being in `covers`. Files that couldn't be
++/// read as audio, or that the engine can't play, are left out. It takes nothing from the
++/// library's state, which callers may hold locked (it once did, and the app hung at its start).
++pub fn build(files: &[(PathBuf, Tags)], covers: &Path) -> Snapshot {
+     let mut groups: BTreeMap<Group, Vec<(&Path, &Tags)>> = BTreeMap::new();
+     for (path, tags) in files.iter().filter(|(_, t)| t.playable()) {
+         groups.entry(group_of(path, tags)).or_default().push((path.as_path(), tags));
+@@ -598,7 +603,7 @@ pub fn build(files: &[(PathBuf, Tags)]) -> Snapshot {
+         let title = members.iter().map(|(_, t)| t.album.as_str()).find(|a| !a.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| folder_name(members[0].0));
+         let artist = album_artist(&members);
+         let year = members.iter().find_map(|(_, t)| t.year);
+-        let cover = members.iter().find_map(|(_, t)| t.cover.as_ref()).map(|n| STATE.read().unwrap().covers.join(n));
++        let cover = members.iter().find_map(|(_, t)| t.cover.as_ref()).map(|n| covers.join(n));
+         let mut tracks = Vec::with_capacity(members.len());
+         let mut duration_ms = 0;
+         for (path, tags) in members {
+@@ -780,7 +785,7 @@ mod tests {
+             file("/m/Band/Album/CD2/01.mp3", Tags { disc_no: Some(2), ..tags("Three", "Band", "Album", "Band", Some(1)) }),
+             file("/m/Band/Album/CD1/02.mp3", Tags { disc_no: Some(1), ..tags("Two", "Band", "album ", "band", Some(2)) }),
+         ];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         assert_eq!(s.albums.len(), 1, "the case and the spaces of a tag don't split an album");
+         let titles: Vec<&str> = s.albums[0].tracks.iter().map(|id| s.tracks[id].title.as_str()).collect();
+         assert_eq!(titles, ["One", "Two", "Three"], "disc first, then track number");
+@@ -794,7 +799,7 @@ mod tests {
+             file("/m/a/02.mp3", tags("A2", "X", "Greatest Hits", "", Some(2))),
+             file("/m/b/01.mp3", tags("B1", "Y", "Greatest Hits", "", Some(1))),
+         ];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         assert_eq!(s.albums.len(), 2, "two folders, two albums of the same name");
+         assert!(s.albums.iter().any(|a| a.artist == "X" && a.tracks.len() == 2));
+         assert!(s.albums.iter().any(|a| a.artist == "Y" && a.tracks.len() == 1));
+@@ -803,7 +808,7 @@ mod tests {
+     #[test]
+     fn songs_of_several_artists_make_a_various_artists_album() {
+         let files = vec![file("/m/c/01.mp3", tags("S1", "X", "Mix", "", Some(1))), file("/m/c/02.mp3", tags("S2", "Y", "Mix", "", Some(2)))];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         assert_eq!(s.albums.len(), 1);
+         assert_eq!(s.albums[0].artist, "Various Artists");
+     }
+@@ -811,7 +816,7 @@ mod tests {
+     #[test]
+     fn files_without_an_album_tag_are_the_album_of_their_folder() {
+         let files = vec![file("/m/Lectures/2 b.mp3", tags("", "", "", "", None)), file("/m/Lectures/10 a.mp3", tags("", "", "", "", None)), file("/m/Lectures/1 c.mp3", tags("", "", "", "", None))];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         assert_eq!(s.albums.len(), 1);
+         assert_eq!(s.albums[0].title, "Lectures", "named after the folder");
+         let titles: Vec<&str> = s.albums[0].tracks.iter().map(|id| s.tracks[id].title.as_str()).collect();
+@@ -825,7 +830,7 @@ mod tests {
+             file("/m/bad.mp3", Tags { unreadable: true, ..Tags::default() }),
+             file("/m/opus.ogg", Tags { codec: "opus".into(), ..tags("O", "A", "X", "A", Some(2)) }),
+         ];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         assert_eq!(s.tracks.len(), 1);
+         assert!(Tags { codec: "flac".into(), ..Tags::default() }.playable());
+         assert!(Tags { codec: "pcm_s16le".into(), ..Tags::default() }.playable());
+@@ -839,7 +844,7 @@ mod tests {
+             file("/m/2/a.mp3", tags("t", "Abe", "Omega", "Abe", Some(1))),
+             file("/m/3/a.mp3", tags("t", "Abe", "Beta", "Abe", Some(1))),
+         ];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         let names: Vec<(&str, &str)> = s.albums.iter().map(|a| (a.artist.as_str(), a.title.as_str())).collect();
+         assert_eq!(names, [("Abe", "Beta"), ("Abe", "Omega"), ("Zed", "Alpha")]);
+     }
+@@ -847,7 +852,7 @@ mod tests {
+     #[test]
+     fn a_local_song_is_an_ordinary_track_for_the_rest_of_the_app() {
+         let files = vec![file("/m/x/01.mp3", Tags { duration_ms: 185_400, year: Some(2020), ..tags("Song", "Artist", "Album", "Artist", Some(4)) })];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         let (id, t) = s.tracks.iter().next().unwrap();
+         let track = to_track(t, s.album(&t.album_id));
+         assert_eq!(&track.id, id);
+@@ -866,7 +871,7 @@ mod tests {
+             file("/m/x/02.mp3", Tags { duration_ms: 120_000, ..tags("Two", "Artist", "Album", "Artist", Some(2)) }),
+             file("/m/y/a.mp3", tags("Solo", "Other", "", "", None)),
+         ];
+-        let s = build(&files);
++        let s = build(&files, Path::new("/covers"));
+         let cards = cards(&s);
+         assert_eq!(cards.len(), 2);
+         let album = cards.iter().find(|c| c.title == "Album").unwrap();
+@@ -1113,13 +1118,27 @@ mod tests {
+         let cache: Cache = serde_json::from_slice(&saved).unwrap();
+         assert_eq!(cache.files.len(), 3, "the broken one is kept as unreadable, so it isn't read again at every start");
+         assert!(cache.files.values().any(|e| e.tags.unreadable));
+-        // Another start: the saved library lists the albums before any scan has run.
++        // Another start: the saved library lists the albums before any scan has run. Every real album
++        // has a cover, so give the saved ones one: loading them once hung the app at its start, the
++        // library's lock taken twice by the one thread (the first launch had no saved library to load).
++        let mut cache = cache;
++        for e in cache.files.values_mut().filter(|e| !e.tags.unreadable) {
++            e.tags.cover = Some("cover.jpg".into());
++        }
++        std::fs::write(data.join("local-library.json"), serde_json::to_vec(&cache).unwrap()).unwrap();
+         {
+             let mut st = STATE.write().unwrap();
+             st.snapshot = Arc::new(Snapshot::default());
+         }
+-        init(&data, music.to_str().unwrap());
++        let (done, finished) = std::sync::mpsc::channel();
++        let (data2, music2) = (data.clone(), music.clone());
++        std::thread::spawn(move || {
++            init(&data2, music2.to_str().unwrap());
++            let _ = done.send(());
++        });
++        finished.recv_timeout(std::time::Duration::from_secs(10)).expect("loading a saved library with covers hung");
+         assert_eq!(snapshot().albums.len(), 1, "listed at once, from the saved library");
++        assert_eq!(snapshot().albums[0].cover, Some(data.join("local-covers").join("cover.jpg")), "its cover is in the covers folder");
+         while status().scanning {
+             std::thread::sleep(std::time::Duration::from_millis(20));
+         }
+@@ -1193,7 +1212,7 @@ mod tests {
+                 }
+             }
+         }
+-        let s = build(&list);
++        let s = build(&list, &root.join("covers"));
+         println!("{} songs in {} albums, {errors} unreadable; scan {:.1}s", s.tracks.len(), s.albums.len(), started.elapsed().as_secs_f32());
+         for a in &s.albums {
+             println!("  album {:?} by {:?}: {} songs, {} s, cover {}", a.title, a.artist, a.tracks.len(), a.duration_ms / 1000, a.cover.is_some());
+diff --git a/src/ui/local.rs b/src/ui/local.rs
+index f9f9dfc..a884780 100644
+--- a/src/ui/local.rs
++++ b/src/ui/local.rs
+@@ -101,7 +101,7 @@ mod tests {
+         let calls = std::cell::Cell::new(0);
+         let songs = |n: usize| {
+             let files: Vec<_> = (0..n).map(|i| (std::path::PathBuf::from(format!("/m/a/{i}.mp3")), Tags { title: format!("t{i}"), album: "A".into(), album_artist: "X".into(), codec: "mp3".into(), ..Tags::default() })).collect();
+-            std::sync::Arc::new(build(&files))
++            std::sync::Arc::new(build(&files, std::path::Path::new("/covers")))
+         };
+         let mut state = State::default();
+         assert!(state.looks.is_none());

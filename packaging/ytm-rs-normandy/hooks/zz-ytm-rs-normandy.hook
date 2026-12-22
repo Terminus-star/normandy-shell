@@ -1,0 +1,17 @@
+# pacman hook: after every transaction (e.g. pacman -Syu), ask the user service to check for a new ytm-rs
+# release and rebuild ytm-rs-normandy if there is one. --no-block: pacman does not wait, and a failed build never
+# stops or fails the transaction (it only sends a desktop notification). The built package lands in the local
+# [normandy] repo, so the NEXT pacman -Syu installs it.
+# Install (root): sudo install -m 644 packaging/ytm-rs-normandy/hooks/zz-ytm-rs-normandy.hook /etc/pacman.d/hooks/
+# "zz-" makes it run after the other hooks.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Checking for a new ytm-rs release (runs in the background)...
+When = PostTransaction
+Exec = /usr/bin/systemctl --machine=$USER@ --user start --no-block ytm-rs-normandy-update.service

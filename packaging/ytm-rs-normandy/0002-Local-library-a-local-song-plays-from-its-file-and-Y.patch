@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Seifelden Abdelmonem <saif.elden.hatim@gmail.com>
+Date: Wed, 25 Nov 2026 15:19:42 +0300
+Subject: [PATCH] Local library: a local song plays from its file, and
+ YouTube-only requests leave it alone
+
+A song of the local library (an id starting local:) plays like a downloaded one: find_stream opens its file, memory-mapped, so a long recording on a slow drive starts at once and holds no memory until it's heard (checked on real files: a 264 MB MP3 opens in 1 ms and seeks to its middle in under 1 ms). The decoder goes by what the file is, with its extension to help, so MP3, AAC, FLAC, Vorbis, WAV and ALAC all play, gapless between songs as any queue does; an MP3 seeks to the nearest frame, as a podcast's does, rather than reading every frame up to the spot.
+
+Nothing about a local song goes to YouTube: no play is reported, no rating is looked up (the page gets the no-rating answer it waits for), and a like, dislike, add to a YouTube Music playlist, download or radio says in a toast that a song from your own music folder can't. Background requests (segments, comments, music video, animated cover, the smart radio at a queue's end) are dropped quietly, a download of many leaves the local songs out, and lyrics are still looked up by title and artist.
+---
+ locales/en-US/details.ftl |   1 +
+ src/backend.rs            | 118 ++++++++++++++++++++++++++++++++++++++
+ src/heatmap.rs            |  11 ++++
+ src/local.rs              |  87 ++++++++++++++++++++++++++++
+ src/stream.rs             |  48 ++++++++++++++++
+ 5 files changed, 265 insertions(+)
+
+diff --git a/locales/en-US/details.ftl b/locales/en-US/details.ftl
+index c063a5d..1ad4a68 100644
+--- a/locales/en-US/details.ftl
++++ b/locales/en-US/details.ftl
+@@ -33,6 +33,7 @@ backend-http-status-message = YouTube Music returned HTTP { $status }: { $messag
+ backend-session-expired = Your YouTube sign-in expired. Sign in again to get your library back.
+ backend-cookie-no-sapisid = these cookies have no SAPISID cookie, so they aren't from a signed-in session; sign in again
+ backend-empty-download = “{ $title }” has no songs to download
++backend-local-song = A song from your own music folder can't be liked, added to a YouTube Music playlist or downloaded
+ backend-rating = Song rating
+ backend-channel-switch = Switching channel
+ backend-move-playlist = Move in playlist
+diff --git a/src/backend.rs b/src/backend.rs
+index 511e491..18d5891 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1784,6 +1784,11 @@ impl Backend {
+ 
+     /// `epoch`: the sign-in and channel `req` was asked as, taken when it was sent.
+     async fn handle(&self, req: Req, epoch: u64) -> Option<Resp> {
++        // A request that names a song of the local library, which YouTube has never heard of.
++        if let Some(answer) = local_answer(&req) {
++            return answer;
++        }
++        let req = without_local(req);
+         let api = &*self.api;
+         // Personalised pages ask as the account when signed in, like music.youtube.com.
+         let me = self.is_logged_in();
+@@ -3273,6 +3278,10 @@ impl Backend {
+     }
+ 
+     fn spawn_report_play(&self, id: String, generation: u64) {
++        // A local song isn't on YouTube: there's no play to report.
++        if crate::local::is_track(&id) {
++            return;
++        }
+         let this = self.clone();
+         self.rt.spawn(async move {
+             // The player request needs the current signatureTimestamp, or YouTube
+@@ -3455,6 +3464,11 @@ impl Backend {
+     /// The saved download, the song at one of the user's own sources, the copy kept on
+     /// disk, or a stream URL to download from (`places`).
+     async fn find_stream(&self, video_id: &str, ask: Option<Ask>, cancel: ytdlp::Cancel<'_>) -> anyhow::Result<Found> {
++        // A song of the local library plays from its file, and is looked for nowhere else.
++        if crate::local::is_track(video_id) {
++            let id = video_id.to_owned();
++            return Ok(Found::Saved(tokio::task::spawn_blocking(move || crate::local::open(&id)).await??));
++        }
+         // (A source whose file of it stopped, or wasn't it, lately is passed over in `open_from_sources`.)
+         let ask = ask.filter(|_| crate::sources::enabled());
+         for place in places(ask.is_some(), self.audio_cache.load(Ordering::Relaxed) > 0) {
+@@ -4487,6 +4501,44 @@ pub(crate) fn reports_plays() -> bool {
+     std::env::var_os("YTM_BACKGROUND").is_none() || std::env::var_os("YTM_REPORT_PLAYS").is_some()
+ }
+ 
++/// What a request that names a song of the local library gets instead of going to YouTube,
++/// which has no such song. `Some(None)`: nothing (a background request, or one with nothing
++/// to show). `Some(Some(resp))`: that answer, a toast for what the listener asked for.
++/// `None`: the request is as good as any.
++fn local_answer(req: &Req) -> Option<Option<Resp>> {
++    use crate::local::is_track as local;
++    let toast = || Some(Some(Resp::Error(crate::tr!("backend-local-song").to_owned())));
++    match req {
++        // What the page waits for: no rating.
++        Req::SongRating { video_id, round } if local(video_id) => Some(Some(Resp::SongRating { video_id: video_id.clone(), round: *round, rating: None })),
++        Req::Like { video_id, .. } | Req::Dislike { video_id, .. } | Req::RemoveRating { video_id, .. } if local(video_id) => toast(),
++        Req::UnlikeBoth { song, video } if local(song) || local(video) => toast(),
++        Req::LikeMany { video_ids, .. } if video_ids.iter().any(|v| local(v)) => toast(),
++        Req::Download { track, .. } if local(&track.id) => toast(),
++        Req::AddToPlaylist { tracks, .. } if tracks.iter().any(|t| local(&t.id)) => toast(),
++        Req::CreatePlaylist { video_ids, .. } if video_ids.iter().any(|v| local(v)) => toast(),
++        // An album or song of the local library isn't one to save to the account.
++        Req::SaveToLibrary { target: Target::Album(id), .. } if crate::local::is_album(id) => toast(),
++        Req::SaveToLibrary { target: Target::Song(t), .. } if local(&t.id) => toast(),
++        // "Start radio" is the listener's; the smart one at a queue's end is quiet.
++        Req::Radio { seed, smart: false, .. } if local(seed) => toast(),
++        Req::Radio { seed, smart: true, .. } if local(seed) => Some(None),
++        Req::Segments { video_id, .. } | Req::Comments { video_id, .. } | Req::VideoStream { video_id, .. } | Req::SongAlbum(video_id) if local(video_id) => Some(None),
++        Req::MusicVideo(t) | Req::Canvas(t) if local(&t.id) => Some(None),
++        _ => None,
++    }
++}
++
++/// A request for many songs, without the local ones (YouTube has no download of them).
++fn without_local(req: Req) -> Req {
++    match req {
++        Req::DownloadMany { target, title, tracks: Some(tracks), confirmed, kept } if tracks.iter().any(|t| crate::local::is_track(&t.id)) => {
++            Req::DownloadMany { target, title, tracks: Some(tracks.into_iter().filter(|t| !crate::local::is_track(&t.id)).collect()), confirmed, kept }
++        }
++        other => other,
++    }
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ enum Source {
+     VisionOs,
+@@ -8297,5 +8349,71 @@ mod own_source_tests {
+         lookups.play(Some("w"), 1);
+         assert!(file.cancelled());
+     }
++}
++
++/// What a request about a song of the local library gets (see `local_answer`).
++#[cfg(test)]
++mod local_song_tests {
++    use super::*;
++
++    const LOCAL: &str = "local:0123456789abcdef";
++    const WEB: &str = "dQw4w9WgXcQ";
++
++    fn track(id: &str) -> Track {
++        Track { id: id.into(), title: "t".into(), ..Track::default() }
++    }
+ 
++    #[test]
++    fn a_rating_lookup_is_answered_with_no_rating_so_the_page_stops_waiting() {
++        let answer = local_answer(&Req::SongRating { video_id: LOCAL.into(), round: 7 });
++        assert!(matches!(answer, Some(Some(Resp::SongRating { round: 7, rating: None, .. }))));
++    }
++
++    #[test]
++    fn what_the_listener_asks_of_youtube_is_said_not_done() {
++        let said = |req: Req| matches!(local_answer(&req), Some(Some(Resp::Error(_))));
++        assert!(said(Req::Like { video_id: LOCAL.into(), like: true }));
++        assert!(said(Req::Dislike { video_id: LOCAL.into(), skip_generation: None }));
++        assert!(said(Req::RemoveRating { video_id: LOCAL.into(), was_disliked: false }));
++        assert!(said(Req::LikeMany { video_ids: vec![WEB.into(), LOCAL.into()], like: true, versions: UnlikeVersions::default() }));
++        assert!(said(Req::Download { track: track(LOCAL), for_video: None }));
++        assert!(said(Req::AddToPlaylist { playlist_id: "PL".into(), tracks: vec![track(WEB), track(LOCAL)], duplicates: ytm::Duplicates::Ask, done: false }));
++        assert!(said(Req::CreatePlaylist { title: "x".into(), video_ids: vec![LOCAL.into()] }));
++        assert!(said(Req::Radio { seed: LOCAL.into(), song_of: None, smart: false, mix: None, ask: 0 }));
++        assert!(said(Req::SaveToLibrary { target: Target::Song(track(LOCAL)), save: true }));
++        assert!(said(Req::SaveToLibrary { target: Target::Album("local-album:0123".into()), save: true }));
++        assert!(local_answer(&Req::SaveToLibrary { target: Target::Album("MPREb_x".into()), save: true }).is_none(), "a YouTube album saves as before");
++    }
++
++    #[test]
++    fn background_requests_for_a_local_song_are_dropped_quietly() {
++        let dropped = |req: Req| matches!(local_answer(&req), Some(None));
++        assert!(dropped(Req::Radio { seed: LOCAL.into(), song_of: None, smart: true, mix: None, ask: 0 }));
++        assert!(dropped(Req::Segments { video_id: LOCAL.into() }));
++        assert!(dropped(Req::Comments { video_id: LOCAL.into() }));
++        assert!(dropped(Req::MusicVideo(track(LOCAL))));
++        assert!(dropped(Req::Canvas(track(LOCAL))));
++        assert!(dropped(Req::SongAlbum(LOCAL.into())));
++    }
++
++    #[test]
++    fn requests_about_youtube_songs_and_playback_itself_are_left_alone() {
++        let alone = |req: Req| local_answer(&req).is_none();
++        assert!(alone(Req::Like { video_id: WEB.into(), like: true }));
++        assert!(alone(Req::SongRating { video_id: WEB.into(), round: 1 }));
++        assert!(alone(Req::Radio { seed: WEB.into(), song_of: None, smart: false, mix: None, ask: 0 }));
++        assert!(alone(Req::AddToPlaylist { playlist_id: "PL".into(), tracks: vec![track(WEB)], duplicates: ytm::Duplicates::Ask, done: false }));
++        // Playing, lining up and prefetching a local song are the point: they go through.
++        assert!(alone(Req::Play { video_id: LOCAL.into(), generation: 1, at: std::time::Duration::ZERO, report: true, song_of: None, song: None, ask: None }));
++        assert!(alone(Req::Prefetch { video_id: LOCAL.into(), song_of: None, ask: None, restored: None }));
++        assert!(alone(Req::StageNext { video_id: LOCAL.into(), after: 1, generation: 2, song_of: None, fallback_duration_ms: 0, ask: None }));
++        assert!(alone(Req::Lyrics { track: track(LOCAL), edit: 0 }), "lyrics are looked up by title and artist too");
++    }
++
++    #[test]
++    fn a_download_of_many_leaves_the_local_songs_out() {
++        let req = Req::DownloadMany { target: None, title: "x".into(), tracks: Some(vec![track(WEB), track(LOCAL), track("abcdefghijk")]), confirmed: true, kept: None };
++        let Req::DownloadMany { tracks: Some(kept), .. } = without_local(req) else { panic!("still a download of many") };
++        assert_eq!(kept.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), [WEB, "abcdefghijk"]);
++    }
+ }
+diff --git a/src/heatmap.rs b/src/heatmap.rs
+index 8c69863..f9018ac 100644
+--- a/src/heatmap.rs
++++ b/src/heatmap.rs
+@@ -55,6 +55,10 @@ impl Heatmap {
+ /// `video_id`'s replay graph, `None` when YouTube has none for it. Asked signed out, as
+ /// a visitor to youtube.com, so looking it up leaves no trace on the account.
+ pub async fn fetch(http: &reqwest::Client, video_id: &str) -> anyhow::Result<Option<Heatmap>> {
++    // A song of the local library isn't on YouTube: its id isn't sent there.
++    if crate::local::is_track(video_id) {
++        return Ok(None);
++    }
+     let en = crate::locale::ENGLISH;
+     let body = json!({
+         "context": {"client": {"clientName": "WEB", "clientVersion": VERSION, "hl": en.hl, "gl": en.gl}},
+@@ -144,6 +148,13 @@ fn falling_fit(y: &[f32]) -> Vec<f32> {
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn a_local_song_is_not_asked_about() {
++        // Everything through a closed port: any request at all would fail.
++        let http = reqwest::Client::builder().proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap()).build().unwrap();
++        assert!(matches!(fetch(&http, "local:0123456789abcdef").await, Ok(None)));
++    }
++
+     /// Mr. Brightside's song version (`m2zUrruKjDQ`, 3:43) as YouTube gave it in December
+     /// 2026, rounded: the slope of people leaving, the first chorus a small bump on it.
+     const BRIGHTSIDE: [f32; 100] = [
+diff --git a/src/local.rs b/src/local.rs
+index 8efacbf..6e2f7a7 100644
+--- a/src/local.rs
++++ b/src/local.rs
+@@ -186,6 +186,19 @@ pub fn path(id: &str) -> Option<PathBuf> {
+     snapshot().tracks.get(id).map(|t| t.path.clone()).filter(|p| p.is_file())
+ }
+ 
++/// A local song as a buffer the audio engine plays (see `Shared::from_file`): disk work, so
++/// off the async workers.
++pub fn open(id: &str) -> anyhow::Result<Arc<crate::stream::Shared>> {
++    let (path, duration_ms) = {
++        let snapshot = snapshot();
++        let track = snapshot.tracks.get(id).ok_or_else(|| anyhow::anyhow!("the local library has no song {id}"))?;
++        (track.path.clone(), track.tags.duration_ms)
++    };
++    let shared = crate::stream::Shared::from_file(&path, duration_ms).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
++    log::info!("{id}: playing the local file {}", path.display());
++    Ok(shared)
++}
++
+ /// The system's Music folder.
+ pub fn default_folder() -> PathBuf {
+     directories::UserDirs::new().and_then(|u| u.audio_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().join("Music")))).unwrap_or_else(|| PathBuf::from("."))
+@@ -944,6 +957,38 @@ mod tests {
+         assert_eq!(t.track_no, Some(5));
+     }
+ 
++    #[test]
++    fn a_local_wav_plays_from_its_mapped_file_and_seeks() {
++        use rodio::Source;
++        let dir = scratch("play-wav");
++        let path = dir.join("tone.wav");
++        std::fs::write(&path, wav(2000, "Tone", "Test")).unwrap();
++        let shared = crate::stream::Shared::from_file(&path, 2000).unwrap();
++        assert!(shared.is_complete(), "all of it is there to read: nothing to wait for");
++        assert_eq!(shared.total, std::fs::metadata(&path).unwrap().len());
++        let mut d = crate::stream::decoder(shared, false).unwrap();
++        assert_eq!((d.channels().get(), d.sample_rate().get()), (1, 8000));
++        assert_eq!(d.total_duration(), Some(std::time::Duration::from_secs(2)));
++        assert_eq!(d.by_ref().count(), 16_000, "two seconds of mono at 8 kHz");
++        // From the middle: a seek, then the second half is left.
++        let mut d = crate::stream::decoder(crate::stream::Shared::from_file(&path, 2000).unwrap(), true).unwrap();
++        d.try_seek(std::time::Duration::from_secs(1)).unwrap();
++        let left = d.by_ref().count();
++        assert!((7_990..=8_010).contains(&left), "{left} samples left after a seek to 1 s");
++    }
++
++    #[test]
++    fn a_local_mp3_opens_a_decoder_and_a_missing_song_is_an_error() {
++        let dir = scratch("play-mp3");
++        let path = dir.join("a.mp3");
++        std::fs::write(&path, mp3("T", "A", "B", "1")).unwrap();
++        let shared = crate::stream::Shared::from_file(&path, 0).unwrap();
++        assert_eq!(shared.local.as_deref(), Some("mp3"));
++        crate::stream::decoder(shared, false).unwrap_or_else(|e| panic!("no decoder for the MP3: {e:#}"));
++        assert!(open("local:ffffffffffffffff").is_err(), "a song the library doesn't have can't be opened");
++        assert!(crate::stream::Shared::from_file(&dir.join("gone.mp3"), 0).is_err());
++    }
++
+     #[test]
+     fn a_file_that_is_not_audio_is_an_error_not_a_song() {
+         let dir = scratch("junk");
+@@ -985,6 +1030,48 @@ mod tests {
+         }
+     }
+ 
++    /// Play (decode, with no sound card) real files: the first seconds of one of each kind and of the
++    /// biggest, and a seek into the middle of the biggest. Read-only; nothing is sent anywhere:
++    /// `cargo test --release local::tests::the_real_files_decode -- --ignored --nocapture`.
++    #[test]
++    #[ignore]
++    fn the_real_files_decode() {
++        use rodio::Source;
++        let folder = std::env::var("YTM_LOCAL_TEST_DIR").map(PathBuf::from).unwrap_or_else(|_| default_folder());
++        let files = audio_files(&folder, &[folder.join("ytm-rs")]);
++        let mut chosen: Vec<&(PathBuf, u64, u64)> = Vec::new();
++        let mut kinds = HashSet::new();
++        for f in &files {
++            if kinds.insert(f.0.extension().map(|e| e.to_string_lossy().to_lowercase())) {
++                chosen.push(f);
++            }
++        }
++        if let Some(big) = files.iter().max_by_key(|f| f.1) {
++            chosen.push(big);
++        }
++        for (path, size, _) in chosen {
++            let t0 = std::time::Instant::now();
++            let tags = read_tags(path, &scratch("real-covers")).unwrap();
++            let shared = crate::stream::Shared::from_file(path, tags.duration_ms).unwrap();
++            let mut d = crate::stream::decoder(shared, false).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
++            let (ch, rate) = (d.channels().get() as usize, d.sample_rate().get() as usize);
++            let opened = t0.elapsed();
++            let want = ch * rate * 5;
++            let got = d.by_ref().take(want).count();
++            println!("{:>5.1} MB {:>5} open {:>4}ms, {got}/{want} samples of 5 s in {:>4}ms ({ch} ch, {rate} Hz, total {:?})", *size as f64 / 1e6, tags.codec, opened.as_millis(), (t0.elapsed() - opened).as_millis(), d.total_duration().map(|t| t.as_secs()));
++            assert_eq!(got, want, "{}: it ended inside the first 5 s", path.display());
++            // The middle of it.
++            let mut d = crate::stream::decoder(crate::stream::Shared::from_file(path, tags.duration_ms).unwrap(), true).unwrap();
++            let middle = std::time::Duration::from_millis(tags.duration_ms / 2);
++            let t1 = std::time::Instant::now();
++            d.try_seek(middle).unwrap_or_else(|e| panic!("{}: seek to {middle:?}: {e}", path.display()));
++            let seek = t1.elapsed();
++            let after = d.by_ref().take(rate * ch).count();
++            println!("        seek to {:>5}s took {:>4}ms, then {after} samples", middle.as_secs(), seek.as_millis());
++            assert_eq!(after, rate * ch);
++        }
++    }
++
+     /// Try the real folder (a read of file starts only; nothing is changed or sent anywhere):
+     /// `cargo test --release local::tests::the_real_music_folder -- --ignored --nocapture`.
+     #[test]
+diff --git a/src/stream.rs b/src/stream.rs
+index efe06e1..3aa6c95 100644
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -201,6 +201,9 @@ pub struct Shared {
+     retired: std::sync::atomic::AtomicBool,
+     /// Which of the user's sources its file is from (`set_from`).
+     from: std::sync::OnceLock<u64>,
++    /// A song of the local library (`from_file`): its file's extension, which the decoder
++    /// goes by when it probes what the file is.
++    pub local: Option<Arc<str>>,
+     /// HLS, and a source's DASH: each segment's start (s). Its blocks are the segments.
+     pub segments: Option<Arc<[f64]>>,
+     /// A source's DASH stream (`own`, with `segments`): what its init segment says of it.
+@@ -293,6 +296,7 @@ impl Shared {
+             unreached: std::sync::atomic::AtomicBool::new(false),
+             retired: std::sync::atomic::AtomicBool::new(false),
+             from: std::sync::OnceLock::new(),
++            local: None,
+             segments,
+             fragments,
+             done: tokio::sync::watch::Sender::new(false),
+@@ -395,6 +399,36 @@ impl Shared {
+         shared
+     }
+ 
++    /// A song of the local library, from its file on disk. The file is memory-mapped, not
++    /// read: the system loads its pages as playback reaches them, so an hours-long recording
++    /// on a slow drive starts at once and holds no memory until it's heard. Any format the
++    /// decoders know (`decoder` probes it by content).
++    pub fn from_file(path: &std::path::Path, duration_ms: u64) -> std::io::Result<Arc<Self>> {
++        let file = std::fs::File::open(path)?;
++        // SAFETY: read-only. The file is the listener's own music and isn't changed while it
++        // plays; as with any mapped file, one cut short underneath would fault the reader.
++        let map = unsafe { memmap2::Mmap::map(&file)? };
++        let total = map.len() as u64;
++        let data = Bytes::from_owner(map);
++        let mut shared = Self::new(total, duration_ms, None, false, false);
++        let n = shared.inner.lock().unwrap().blocks.len();
++        let blocks: Vec<Option<Bytes>> = (0..n).map(|i| Some(data.slice(block_start(i) as usize..block_start(i + 1).min(total) as usize))).collect();
++        {
++            let mut inner = shared.inner.lock().unwrap();
++            inner.blocks = blocks;
++            inner.windowed = false;
++            inner.ever = vec![true; n];
++            inner.fetched = n;
++        }
++        // Nobody else has it yet.
++        if let Some(own) = Arc::get_mut(&mut shared) {
++            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
++            own.local = Some(ext.into());
++        }
++        shared.done.send_replace(true);
++        Ok(shared)
++    }
++
+     /// The whole file, once every block has arrived (a download nobody's reading).
+     pub fn bytes(&self) -> Option<Vec<u8>> {
+         let inner = self.inner.lock().unwrap();
+@@ -1560,6 +1594,20 @@ fn decoder_over(mut reader: StreamReader, seekable: bool) -> anyhow::Result<Trac
+         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(reader, starts, duration_ms)?)));
+     }
+     let size = shared.total;
++    // A local file: whatever it is (MP3, AAC, FLAC, Vorbis, WAV, ALAC), found by looking at
++    // it, with the extension to help. It's all there and seekable.
++    if let Some(ext) = shared.local.clone() {
++        let mut builder = rodio::Decoder::builder().with_data(reader).with_byte_len(size).with_seekable(true);
++        if !ext.is_empty() {
++            builder = builder.with_hint(&ext);
++        }
++        // An MP3 has no index to seek by: an exact seek into a long recording reads every frame up
++        // to the spot, so it goes to the nearest frame.
++        if &*ext == "mp3" {
++            builder = builder.with_coarse_seek(true);
++        }
++        return Ok(TrackDecoder::Aac(Mp4Trim::new(builder.build()?, None)));
++    }
+     if shared.opus {
+         let duration_ms = shared.length_ms();
+         return Ok(TrackDecoder::Opus(Box::new(crate::opus::OpusSource::new(reader, size, duration_ms)?)));

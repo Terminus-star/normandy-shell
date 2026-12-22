@@ -1,0 +1,88 @@
+# normandy-shell: our fork of ytm-rs, which calls itself Aeri since 0.5.0 (its package, binary, desktop file and
+# data folder are still ytm-rs). It builds the pinned upstream release tarball and applies the numbered 0*.patch
+# files in prepare(): the local music library (Library > Local music: the songs in your music folder, played from
+# their files; see README.md). Everything else, this recipe included, follows upstream's linux/arch.sh.
+# It replaces the stock `ytm-rs` package (provides/conflicts), so pacman offers to remove it when this is
+# installed. Updates: scripts/fork-update.sh (packaging/forks/ytm-rs.conf) runs scripts/ytm-rs-update.sh, which
+# moves the `normandy` branch in scratch/ytm-rs to a new tag, re-exports the patches and builds.
+# Build by hand: bash scripts/ytm-rs-update.sh build.
+# Undo: sudo pacman -U the stock ytm-rs package, or yay -S ytm-rs.
+
+pkgname="ytm-rs-normandy"
+epoch=1
+pkgver=0.5.0
+pkgrel=1
+pkgdesc="Aeri, a native YouTube Music client (normandy-shell fork: local music library)"
+arch=('x86_64')
+url="https://github.com/grapedjuice/ytm-rs"
+license=('GPL-3.0-only' 'Apache-2.0')
+# As upstream's linux/arch.sh. The libraries it links. The window's libraries are loaded at run time: GTK brings
+# Wayland's, EGL and most of X11's, but not libxkbcommon-x11, without which the app can't open on X11. OpenSSL is
+# built into the app (#496), so it doesn't depend on the system's (#331). desktop-file-utils builds the MIME cache
+# that `aeri://` links are found through. WebKitGTK plays sound through GStreamer, and webkit2gtk-4.1 only
+# suggests its good plugins: without them, sign-in freezes at Google's captcha (#625).
+depends=('alsa-lib' 'gtk3' 'webkit2gtk-4.1' 'gst-plugins-good' 'libxkbcommon-x11' 'dbus' 'desktop-file-utils')
+optdepends=('libpulse: Recognize song, through its parec')
+makedepends=('rust' 'pkgconf' 'clang' 'cmake' 'nasm' 'git')
+provides=("ytm-rs=$epoch:$pkgver")
+conflicts=('ytm-rs')
+options=('!debug' '!lto')   # !lto: see build()
+source=("ytm-rs-$pkgver.tar.gz::https://github.com/grapedjuice/ytm-rs/archive/refs/tags/v$pkgver.tar.gz"
+    "0001-Local-library-songs-under-one-music-folder-with-thei.patch"
+    "0002-Local-library-a-local-song-plays-from-its-file-and-Y.patch"
+    "0003-Library-a-Local-tab-with-the-music-in-your-music-fol.patch"
+    "0004-Local-library-a-saved-library-loads-at-launch-withou.patch")
+sha512sums=('0da64e00d2c9a2d4651acae7d6f369460bed9b13066091e05fc1b3746cc6c53f4278c37f4870332be662df34a67a33f6eac4ad925c0e81c005f83a0ae72aa457'
+    'd95ad1a5c045261b86969e6fb60be1cc81dd06ada9a72595bc76f3a81d8a8ab5af777e732f09a549567b13ba79193cdb249dd4a9369fd05d6f2aca4ee2633058'
+    'dd0bd8facefb8f6117cf3f1a2716930f0c3cf328e91e47a3be0619ef7eccca5762356eccc025d6f1cfcd37425f8dfc3446a6fa18383bcedbad52e6b98ca7c76f'
+    'cad93b625c2c65dc6f8442265345bf10756929d1d2008509effd0f804b899e74722bf47c62e41d091bbdac54d7ee107e5640d82b0b31c82b6153ba6fd29eb5df'
+    'b83b10d856c4d33522289d496cf0b39a185588c850f2037db1f1efd0cad12ec06737d9ece329c08129bc174ab6b04cd4d9e917e3778782ee053f3667e61cc3b8')
+
+prepare() {
+    cd "${srcdir}/ytm-rs-${pkgver}"
+    # normandy-shell: the numbered patches, in order (the local library; README.md lists them)
+    local patch_file
+    for patch_file in "${srcdir}"/0*.patch; do
+        patch -Np1 < "${patch_file}"
+    done
+    # Keeps cargo from finding a parent workspace when the build directory sits inside another cargo project:
+    # scratch/ytm-rs-makepkg/build is inside normandy-shell, which IS a cargo workspace, and cargo would then refuse
+    # the build ("believes it's in a workspace when it's not"). Harmless elsewhere: Cargo.lock is unchanged.
+    grep -q '^\[workspace\]' Cargo.toml || printf '\n[workspace]\n' >> Cargo.toml
+    cargo fetch --locked
+}
+
+build() {
+    cd "${srcdir}/ytm-rs-${pkgver}"
+    # The same build as upstream's release workflow: stable, no YTM_NIGHTLY (that is only for nightlies).
+    # `!lto` above is part of that: makepkg otherwise compiles the C libraries (QuickJS, liblzma) with
+    # -flto=auto, and this app's fat Rust LTO then links those bitcode objects through its own archives without
+    # extracting their symbols ("undefined symbol: JS_Eval, lzma_code, ..." from ld). Upstream's Arch build
+    # fails the same way (the release workflow marks it continue-on-error).
+    cargo build --release --locked
+}
+
+# No check(): the tests need a desktop session (a vault keyring round trip, and the UI tests want a display),
+# which makepkg has not got. `cargo test --release --locked` in scratch/ytm-rs runs them.
+
+package() {
+    cd "${srcdir}/ytm-rs-${pkgver}"
+    install -Dm755 target/release/ytm-rs \
+        "$pkgdir/usr/lib/ytm-rs/ytm-rs"
+    # Upstream's marker, as upstream writes it: with it beside the binary, the app tells you about new versions
+    # instead of updating itself (pacman owns the files).
+    echo "Installed from the Arch package. This file has Aeri tell you about new versions instead of updating itself." \
+        > "$pkgdir/usr/lib/ytm-rs/pacman.txt"
+    chmod 644 "$pkgdir/usr/lib/ytm-rs/pacman.txt"
+    install -d "$pkgdir/usr/bin"
+    ln -s ../lib/ytm-rs/ytm-rs "$pkgdir/usr/bin/ytm-rs"
+
+    install -Dm644 linux/ytm-rs.desktop \
+        "$pkgdir/usr/share/applications/ytm-rs.desktop"
+    install -Dm644 assets/icon/icon.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/ytm-rs.png"
+    install -Dm644 LICENSE \
+        "$pkgdir/usr/share/licenses/ytm-rs-normandy/LICENSE"
+    install -Dm644 linux/LICENSE-openssl.txt \
+        "$pkgdir/usr/share/licenses/ytm-rs-normandy/LICENSE-openssl.txt"
+}
