@@ -10,13 +10,9 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 # match would miss it (the script then "started" a second copy instead of stopping the running one).
 BIN="$(readlink -f "$SCRIPT_DIR/../target/release/normandy-panel")"
 
-if [[ ! -x "$BIN" ]]; then
-    echo "normandy-panel binary not found at $BIN — run 'cargo build --release --workspace' first." >&2
-    exit 1
-fi
-
-# With the systemd user services installed (systemd/README.md) systemd runs the program: it restarts it after a crash
-# and keeps the standalone and all-in-one setups from running together. Without them, the program is started directly.
+# With the systemd user services installed (the normandy-shell package, systemd/README.md) systemd runs the installed
+# program: it restarts it after a crash and keeps the standalone and all-in-one setups from running together. This comes
+# before the build-folder check, so a missing target/ does not matter then. Without them, the build is started directly.
 UNIT="normandy-panel.service"
 if systemctl --user cat "$UNIT" > /dev/null 2>&1; then
     if systemctl --user is-active --quiet "$UNIT"; then
@@ -25,6 +21,11 @@ if systemctl --user cat "$UNIT" > /dev/null 2>&1; then
         systemctl --user start "$UNIT"
     fi
     exit 0
+fi
+
+if [[ ! -x "$BIN" ]]; then
+    echo "normandy-panel binary not found at $BIN — run 'cargo build --release --workspace' first." >&2
+    exit 1
 fi
 
 if pgrep -fx "$BIN" > /dev/null; then

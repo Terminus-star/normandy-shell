@@ -2,7 +2,6 @@
 //! sets up the application (font, signals, hold) and starts the module. If another copy already holds the module's
 //! guard name, this program quits instead of drawing a second bar.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::glib;
@@ -11,7 +10,10 @@ use gtk::Application;
 use normandy_tabbar::{activate_window, hypr, TabBarModule};
 
 const APP_ID: &str = "io.github.terminus_star.NormandyTabbar";
-const ASSET_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+/// The tab bar's assets: tab-indicator/assets in the repository, or its packaged copy.
+fn asset_dir() -> std::path::PathBuf {
+    normandy_common::source_path("tab-indicator/assets", concat!(env!("CARGO_MANIFEST_DIR"), "/assets"))
+}
 
 // Set from the signal handler, polled from the GLib main loop. A raw POSIX signal
 // handler can't safely do anything but trivial work (no allocation, no D-Bus calls, no
@@ -105,7 +107,7 @@ extern "C" {
 }
 
 fn load_bundled_font() {
-    let path = Path::new(ASSET_DIR).join("Slider.TTF");
+    let path = asset_dir().join("Slider.TTF");
     let (Some(path_str), true) = (path.to_str(), path.exists()) else {
         eprintln!("warning: bundled font not found at {}", path.display());
         return;

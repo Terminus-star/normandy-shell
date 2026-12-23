@@ -26,7 +26,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-const KWIN_SCRIPT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/kwin-script/watch.js");
+/// The KWin script that reports windows to the tab bar: in the repository, or its packaged copy.
+fn kwin_script_path() -> String {
+    let dev = concat!(env!("CARGO_MANIFEST_DIR"), "/kwin-script/watch.js");
+    normandy_common::source_path("tab-indicator/kwin-script/watch.js", dev).to_string_lossy().into_owned()
+}
 const KWIN_SCRIPT_PLUGIN_NAME: &str = "io.github.terminus_star.NormandyTabbar";
 
 // Must match watch.js's SERVICE/PATH/IFACE exactly — the wire contract lives in two
@@ -1573,7 +1577,7 @@ fn load_kwin_script() -> bool {
         eprintln!("warning: could not connect to session bus to load KWin script");
         return false;
     };
-    let args = (KWIN_SCRIPT_PATH, KWIN_SCRIPT_PLUGIN_NAME);
+    let args = (kwin_script_path(), KWIN_SCRIPT_PLUGIN_NAME);
     let result = connection.call_sync(
         Some("org.kde.KWin"),
         "/Scripting",

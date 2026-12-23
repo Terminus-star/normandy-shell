@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem
+# SPDX-License-Identifier: 0BSD
+#
+# normandy-shell: the shell's programs installed to /usr/bin, so the session no longer runs them out of the cargo build
+# folder (on 2026-12-23 a vanished target/ kept the whole shell from starting). It builds the working tree AS IT IS,
+# uncommitted changes included, in place: the host takes amalgam-search from ../amalgam-search by relative path, and
+# notify/ and desktop/ are not committed yet, so a copied or exported tree would not build. The build has its own
+# folders (scratch/shell-package/target and menu-build), so it never touches target/ or menu/build.
+# Build and publish: bash ~/Projects/normandy-shell/scripts/shell-package.sh (sets the version, see below).
+# Undo: sudo pacman -U an older file from /srv/normandy, or sudo pacman -R normandy-shell.
+
+pkgname=normandy-shell
+# One version per build, from the build time (scripts/shell-package.sh sets it), so every build is newer than the last
+# and the old files stay beside it in /srv/normandy. A pkgver() function would rewrite this file on every build.
+pkgver=${NORMANDY_PKGVER:-0}
+pkgrel=1
+pkgdesc="Normandy shell: HUD, panel, tab bar, launcher, desktop, notifications, wallpaper and their host"
+arch=('x86_64')
+license=('Apache-2.0')
+# The libraries the 11 programs link (readelf -d, then pacman -Qo), 2026-12-23.
+depends=('cairo' 'fontconfig' 'gdk-pixbuf2' 'glib2' 'glibc' 'graphene' 'gtk4' 'gtk4-layer-shell'
+    'kbookmarks' 'kcompletion' 'kconfig' 'kcoreaddons' 'kguiaddons' 'ki18n' 'kio' 'kirigami' 'kitemmodels'
+    'kitemviews' 'kjobwidgets' 'kpackage' 'kservice' 'kwidgetsaddons' 'kwindowsystem' 'layer-shell-qt'
+    'libcanberra' 'libdbusmenu-lxqt' 'libgcc' 'libglvnd' 'libplasma' 'libstdc++' 'libx11' 'pango'
+    'plasma-workspace' 'qt6-base' 'qt6-declarative' 'solid' 'wayland')
+optdepends=('mpvpaper-normandy: the video wallpaper (normandy-wallpaper)')
+makedepends=('rust' 'cmake' 'extra-cmake-modules')
+# !lto: the same code as a `cargo build --release` in the repository; !debug: no split debug package.
+options=('!debug' '!lto')
+
+# The repository: this file is in <repo>/packaging/normandy-shell (makepkg sets $startdir to that folder).
+_repo="$(realpath "$startdir/../..")"
+_work="$_repo/scratch/shell-package"
+_share=/usr/share/normandy-shell
+
+build() {
+    # NORMANDY_SHARE_DIR: where the programs look for assets/ and the KWin scripts (common::source_path).
+    NORMANDY_SHARE_DIR=$_share cargo build --release --locked --workspace \
+        --manifest-path "$_repo/Cargo.toml" --target-dir "$_work/target"
+    cmake -S "$_repo/menu" -B "$_work/menu-build" -DCMAKE_BUILD_TYPE=None -Wno-dev
+    cmake --build "$_work/menu-build" --parallel --target normandy-menu normandy-files
+}
+
+# No check(): most tests want a desktop session. `cargo test --release --workspace` in the repository runs them.
+
+package() {
+    cd "$_repo"
+    local bin unit
+    for bin in normandy normandy-desktop normandy-host normandy-hud normandy-launcher normandy-notify \
+        normandy-panel normandy-tabbar normandy-wallpaper; do
+        install -Dm755 "$_work/target/release/$bin" "$pkgdir/usr/bin/$bin"
+    done
+    install -Dm755 "$_work/menu-build/normandy-menu" "$pkgdir/usr/bin/normandy-menu"
+    install -Dm755 "$_work/menu-build/normandy-files" "$pkgdir/usr/bin/normandy-files"
+
+    # What the programs read at run time, at the same paths below $_share as in the repository.
+    install -d "$pkgdir$_share/assets" "$pkgdir$_share/tab-indicator"
+    cp -r --no-preserve=ownership assets/. "$pkgdir$_share/assets/"
+    cp -r --no-preserve=ownership tab-indicator/assets "$pkgdir$_share/tab-indicator/"
+    install -Dm644 tab-indicator/kwin-script/watch.js "$pkgdir$_share/tab-indicator/kwin-script/watch.js"
+    install -Dm644 launcher/kwin-script/panels.js "$pkgdir$_share/launcher/kwin-script/panels.js"
+    # Which sources this build is: "-dirty" means uncommitted changes were built in.
+    printf 'normandy-shell %s\namalgam-search %s\nbuilt %s\n' \
+        "$(git -C "$_repo" describe --always --dirty)" \
+        "$(git -C "$_repo/../amalgam-search" describe --always --dirty)" \
+        "$(date --iso-8601=seconds)" > "$pkgdir$_share/BUILD-INFO"
+
+    # The shell's user units only (not the repository's update and reload helpers, which run repository scripts).
+    for unit in normandy-host normandy-hud normandy-tabbar normandy-launcher normandy-panel normandy-desktop \
+        normandy-notify normandy-notify-engine normandy-notify-frontend normandy-shell-menu normandy-shell-panel \
+        normandy-wallpaper; do
+        install -Dm644 "systemd/$unit.service" "$pkgdir/usr/lib/systemd/user/$unit.service"
+    done
+    install -Dm644 systemd/normandy-standalone.target "$pkgdir/usr/lib/systemd/user/normandy-standalone.target"
+
+    # D-Bus activation, with the installed paths (the files cmake writes into its build folder name that folder).
+    install -d "$pkgdir/usr/share/dbus-1/services"
+    sed 's|@NORMANDY_MENU_BIN@|/usr/bin/normandy-menu|' menu/io.github.terminus_star.NormandyMenu.service.in \
+        > "$pkgdir/usr/share/dbus-1/services/io.github.terminus_star.NormandyMenu.service"
+    sed 's|@NORMANDY_MENU_BIN@|/usr/bin/normandy-menu|' menu/io.github.terminus_star.NormandyTasks.service.in \
+        > "$pkgdir/usr/share/dbus-1/services/io.github.terminus_star.NormandyTasks.service"
+    sed 's|@NORMANDY_FILES_BIN@|/usr/bin/normandy-files|' menu/io.github.terminus_star.NormandyFiles.service.in \
+        > "$pkgdir/usr/share/dbus-1/services/io.github.terminus_star.NormandyFiles.service"
+    # None for io.github.terminus_star.NormandyLauncher: the host or normandy-launcher.service always owns it, and a launcher that a call
+    # starts in a host-restart gap (KWin's panel script calls often) would keep the name, leaving the host's launcher off.
+    chmod 644 "$pkgdir"/usr/share/dbus-1/services/*.service
+    install -d "$pkgdir/usr/share/applications"
+    sed 's|^Exec=[^ ]*|Exec=/usr/bin/normandy|' control/normandy-switch.desktop \
+        > "$pkgdir/usr/share/applications/normandy-switch.desktop"
+    chmod 644 "$pkgdir/usr/share/applications/normandy-switch.desktop"
+
+    # Every file the programs look for under $_share (common::source_path) must be here, or the build is wrong.
+    local want
+    for want in assets/Slider.TTF tab-indicator/assets/Slider.TTF tab-indicator/kwin-script/watch.js \
+        launcher/kwin-script/panels.js; do
+        [[ -f $pkgdir$_share/$want ]] || { echo "missing $_share/$want" >&2; return 1; }
+    done
+}

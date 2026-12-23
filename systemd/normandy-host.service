@@ -1,0 +1,26 @@
+# The all-in-one setup: HUD + tab bar + launcher + the ams file index daemon (Amalgam Search) in one process (host/).
+# Restarted after a crash; if it crashes 5 times within a minute systemd gives up on it and falls back to the standalone
+# programs (OnFailure=). The panel is not part of it (normandy-shell-panel.service runs it in shell mode).
+# Starting it stops amalgam-search.service (the standalone ams daemon, Conflicts=) and the standalone programs' units.
+# The old desktop autostart entries (~/.config/autostart) for the HUD, tab bar and launcher must be off while this unit
+# is enabled: systemd cannot stop what they start, and their toggles would start the standalone units, which stop this.
+[Unit]
+Description=Normandy desktop components (HUD, tab bar, launcher, ams index), all in one process
+PartOf=graphical-session.target
+After=graphical-session.target
+Conflicts=normandy-standalone.target normandy-hud.service normandy-tabbar.service normandy-launcher.service amalgam-search.service
+OnFailure=normandy-standalone.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/normandy-host
+Restart=on-failure
+RestartSec=2
+# Without it, every crash passes through "failed" and fires OnFailure= even when the restart brings the host back: the
+# standalone programs then start and stop with each crash and use up their own start limit before the host gives up.
+RestartMode=direct
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=graphical-session.target
