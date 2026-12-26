@@ -1,0 +1,49 @@
+// normandy-me1: fastfetch with the Systems Alliance Earth Braille logo in ME1 HUD cyan (#7DD3E8), everything else in
+// the ORIGINAL YoRHa colour scheme (no colours set: fastfetch's defaults from the terminal palette - bold green title,
+// cyan keys). NOT applied. Try it without touching ~/.config/fastfetch:
+//   fastfetch -c ~/Projects/normandy-shell/theme/fastfetch/normandy-me1.jsonc
+// Same modules and order as the backed-up YoRHa config (theme/fastfetch/backup-yorha/config.jsonc).
+{
+  "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+  "logo": {
+    "type": "file",
+    "source": "~/Projects/normandy-shell/theme/fastfetch/alliance-earth-braille.txt",
+    "color": { "1": "#7DD3E8" },
+    "padding": { "right": 2 }
+  },
+  "modules": [
+    "title",
+    "separator",
+    {
+      "type": "os",
+      "key": "OS",
+      "format": "Normandy ({pretty-name})"
+    },
+    "host",
+    "kernel",
+    "uptime",
+    "packages",
+    "shell",
+    "display",
+    "de",
+    "wm",
+    "wmtheme",
+    "theme",
+    "icons",
+    "font",
+    "cursor",
+    "terminal",
+    "terminalfont",
+    "cpu",
+    "gpu",
+    "memory",
+    "swap",
+    "disk",
+    "localip",
+    "battery",
+    "poweradapter",
+    "locale",
+    "break",
+    "colors"
+  ]
+}

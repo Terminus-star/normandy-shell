@@ -441,6 +441,8 @@ Kvantum fill is opaque), so there was nothing to change there.
 
 ## Icons: YAMIS Citadel and YAMIS Omega
 
+The built packs are published separately: https://github.com/Terminus-star/YAMIS-Citadel
+
 ```
 python3 theme/gen_icons.py /tmp/me-icons --install
 ```
@@ -781,6 +783,66 @@ no `Gtk.OffscreenWindow` equivalent, and standing up a real headless X server (X
 this machine) to render one was judged out of scope for this pass — so gtk-4.0's correctness rests on
 the CSS-parses-cleanly check plus the identical-@define-color-block check against the pixel-verified
 gtk-3.0 output, not an independent render of its own.
+
+## Shell palette: `theme.conf`
+
+The shell's own programs draw their game colours from one shared palette, `normandy_common::theme::Palette`
+(`common/src/theme.rs`), instead of each keeping its own copy (audit X-6). The defaults in the code are today's look;
+`$XDG_CONFIG_HOME/normandy-shell/theme.conf` (usually `~/.config/normandy-shell/theme.conf`) overrides any of them, key
+by key. Format: KConfig style (the same parser as the KDE files, `kde_settings::parse_kconfig`), one group `[Colors]`,
+values `#rrggbb` (upper or lower case). Opacities are not configurable: they stay with the shapes in the drawing code.
+A missing file means the defaults. An unknown group or key, or a value that is not `#rrggbb`, is ignored (the default
+stays) and logged once on stderr, for example `normandy-panel: ~/.config/normandy-shell/theme.conf: unknown key
+[Colors] bogus ignored`.
+
+Who reads it: **only normandy-panel so far**, once at start (restart the panel to apply a change; no live reload yet).
+The HUD, launcher, tab bar, notification cards and desktop layer still use their own constants (follow-ups in
+`docs/plan-panels-tray.md`, step A1).
+
+An example file (only the keys you list change; `#` starts a comment only at the beginning of a line, so never put a
+comment after a value):
+
+```ini
+# ~/.config/normandy-shell/theme.conf
+[Colors]
+accent = #00ff7f
+label = #a0c0ff
+```
+
+Every key, with its default (`theme::tests::the_defaults_are_the_panels_colours` pins each one, so this table and the
+code cannot drift apart silently):
+
+| Key | Default | What it colours |
+|---|---|---|
+| `accent` | `#ff9142` | the panel's orange separator lines (login screen pal.selected / pal.accent) |
+| `clock_text` | `#ffffff` | the clock's time, and the text in the battery / bell pill |
+| `label` | `#99cccc` | the clock's date (the game's label colour) |
+| `selected_text` | `#99ffff` | the current desktop's number in the pager |
+| `tip_text` | `#8cdbdc` | the tooltip's text |
+| `pager_text` | `#7bbedb` | an idle desktop's number (the game's #3199c6, lightened to 4.5:1 contrast) |
+| `pager_hover_text` | `#ffb47e` | a hovered desktop's number (the game's #ff9142, lightened to 4.5:1 contrast) |
+| `icon_ink` | `#ccffff` | the fill of the recoloured symbolic icons (pin, maximize): Citadel's ink. Also the colour a pixmap-only tray item's one-colour glyph (e.g. Wallpaper Engine's black icon from Wine) is tinted with (`Icon::best_pixmap_tinted` in `common/src/tray/mod.rs`; coloured pixmaps and items with an icon name are never touched) |
+| `pill_track` | `#012343` | the pill's background (the game's progress bar track) |
+| `pill_rim` | `#818ba4` | the pill's outline |
+| `glass_floor` | `#02081c` | the panel background's dark navy strip |
+| `glass_glow_top` | `#508ce1` | the background's blue glow at the top edge |
+| `glass_glow_middle` | `#4691eb` | the glow in the middle |
+| `glass_glow_bottom` | `#3c96ff` | the glow at the bottom edge |
+| `glass_rim_edge` | `#96b9e6` | the metallic rim along the top edge, at both ends |
+| `glass_rim_middle` | `#bed7f5` | the rim's bright middle |
+| `tip_band` | `#020d44` | the tooltip's band |
+| `tip_glow` | `#6379d6` | the glow inside the tooltip's edge lines |
+| `tip_line` | `#a5d7de` | the tooltip's 1-px top and bottom lines |
+| `clock_frame_fill` | `#243760` | the clock frame's fill |
+| `clock_frame_rim` | `#4471b3` | the clock frame's outline |
+| `hover_inner` | `#753002` | the orange hover bar: gradient inside |
+| `hover_outer` | `#dc671b` | the hover bar: gradient outside |
+| `hover_outline` | `#ff9c5b` | the hover bar: outline |
+| `selected_inner` | `#2c82ba` | the cyan "selected" bar (current desktop): gradient inside |
+| `selected_outer` | `#53afd7` | the selected bar: gradient outside |
+| `selected_outline` | `#93c4e3` | the selected bar: outline |
+| `idle_cell` | `#194c65` | an idle pager cell's fill |
+| `idle_cell_outline` | `#288dba` | an idle pager cell's outline |
 
 ## Not done yet
 
