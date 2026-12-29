@@ -6,6 +6,8 @@
 #   sudo install -m 644 packaging/forks/hooks/zz-normandy-forks.hook /etc/pacman.d/hooks/
 #   sudo rm /etc/pacman.d/hooks/zz-ytm-rs-normandy.hook
 # "zz-" makes it run after the other hooks.
+# Needs the helper that finds the logged-in users (once, root-owned):
+#   sudo install -m 755 packaging/normandy-start-user-unit /usr/local/libexec/normandy-start-user-unit
 [Trigger]
 Operation = Install
 Operation = Upgrade
@@ -16,4 +18,4 @@ Target = *
 [Action]
 Description = Checking our app forks for upstream updates (runs in the background)...
 When = PostTransaction
-Exec = /usr/bin/systemctl --machine=$USER@ --user start --no-block normandy-fork-update.service
+Exec = /usr/local/libexec/normandy-start-user-unit normandy-fork-update.service

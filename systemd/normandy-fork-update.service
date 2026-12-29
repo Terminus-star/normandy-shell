@@ -8,7 +8,8 @@ Description=Rebuild our app forks' packages when upstream moves
 
 [Service]
 Type=oneshot
-ExecStart=~/Projects/normandy-shell/scripts/fork-update.sh
+# %h is your home folder; change the path if your clone is not ~/Projects/normandy-shell.
+ExecStart=%h/Projects/normandy-shell/scripts/fork-update.sh
 # Release builds keep every CPU busy for minutes; low priority keeps the desktop usable.
 Nice=10
 IOSchedulingClass=idle

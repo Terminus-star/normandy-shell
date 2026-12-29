@@ -224,11 +224,11 @@ is (it runs the already-built `target/release/normandy-tabbar`, so build first).
 `normandy-tabbar.desktop` is a launcher for it; to get it in the start menu:
 
 ```bash
-cp normandy-tabbar.desktop ~/.local/share/applications/
+../scripts/install-desktop-entries.sh tab-indicator/normandy-tabbar.desktop
 ```
 
-The `Exec=` and `Icon=` paths in that file are absolute (`~/Projects/normandy-shell/tab-indicator/...`),
-so edit them if the repo lives somewhere else. The same two paths are in any autostart entry
+The script fills this clone's folder into the `Exec=` and `Icon=` paths (the file itself says
+`~/Projects/normandy-shell/tab-indicator/...`, which a menu entry cannot expand). The same two paths are in any autostart entry
 (`~/.config/autostart/wm-tab-indicator.desktop`) you made from it: if the bar silently never starts,
 check that the `Exec=` path exists and that `target/release/normandy-tabbar` has been built (this is
 exactly what broke it once: the entries pointed at the old standalone folder, which had no build).

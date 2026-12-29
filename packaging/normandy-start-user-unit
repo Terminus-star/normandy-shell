@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Seifelden Abdelmonem
+# SPDX-License-Identifier: Apache-2.0
+#
+# Called by our pacman hooks (as root, after a transaction): starts the user service UNIT, without waiting, for every
+# logged-in user who has it, so the hooks need no user name. A user without the unit is skipped; nothing here can fail
+# the transaction.
+# Install it root-owned, where only root can change it (a hook runs it as root):
+#   sudo install -m 755 packaging/normandy-start-user-unit /usr/local/libexec/normandy-start-user-unit
+unit=$1
+[ -n "$unit" ] || { echo "usage: normandy-start-user-unit UNIT" >&2; exit 0; }
+loginctl list-users --no-legend | while read -r _uid user _rest; do
+    # `cat` refuses remote managers; LoadState is "not-found" for a user without the unit.
+    [ "$(systemctl --machine="$user@" --user show -p LoadState --value "$unit" 2>/dev/null)" = loaded ] || continue
+    systemctl --machine="$user@" --user start --no-block "$unit"
+done
+exit 0

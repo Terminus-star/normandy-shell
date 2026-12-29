@@ -25,7 +25,7 @@
 # Override (for tests): NORMANDY_REPO=/path/to/repo
 set -u
 
-cd ~/Projects/normandy-shell || exit 1
+cd "$(dirname "$(readlink -f "$0")")/.." || exit 1
 
 REPO=${NORMANDY_REPO:-/srv/normandy}
 DB="$REPO/normandy.db.tar.gz"

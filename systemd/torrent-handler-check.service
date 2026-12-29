@@ -4,4 +4,5 @@ Description=Warn if Prism took the torrent handlers back from qBittorrent
 
 [Service]
 Type=oneshot
-ExecStart=~/Projects/normandy-shell/scripts/torrent-handler-check.sh
+# %h is your home folder; change the path if your clone is not ~/Projects/normandy-shell.
+ExecStart=%h/Projects/normandy-shell/scripts/torrent-handler-check.sh

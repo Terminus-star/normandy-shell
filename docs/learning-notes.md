@@ -7862,3 +7862,26 @@ clean SIGTERM stop with the index saved.
   uid from `SO_PEERCRED`, which the kernel reports and the caller cannot fake) is what makes a second user safe.
 - **Pitfall:** `git push --force-with-lease=master:<sha>` needs that commit in the local repo. After a rewrite it
   isn't, so fetch the remote branch into a side ref first and lease against that.
+
+## 2026-12-29: normandy-shell drops one machine's names before going public
+
+- **What changed:** every reverse-DNS name built on this machine's user name (D-Bus services, interfaces and object
+  paths, plasmoid and KWin script ids; 91 names) became `io.github.terminus_star.*`, files named after them were
+  renamed, and the home-folder path became `~`, all by one rules file applied to both the working tree and (with `git filter-repo`) the whole history, so the
+  two agree. Then the files that must actually run got real fixes: `%h` in the systemd units, scripts that find the
+  repo from their own path (`$(dirname "$(readlink -f "$0")")/..`), `scripts/install-desktop-entries.sh` that fills
+  this clone's folder into the menu entries, and `packaging/normandy-start-user-unit`, which the pacman hooks call to
+  start a user service for each logged-in user instead of naming one. The amalgam-search dependency is now a git
+  dependency pinned to a published commit, and the Slider font left the repo (its licence forbids redistribution).
+- **Concept: reverse-DNS names are a claim on a domain.** D-Bus and Plasma ids like `org.kde.plasma.pager` start with
+  a domain written backwards, so that two projects can never pick the same name. An `org.<user name>` prefix claims
+  that `.org` domain, which is not yours; `io.github.<user>` is the convention for a project hosted on GitHub (Flatpak uses it too), with
+  `-` turned into `_` because D-Bus interface names allow only letters, digits and `_`.
+- **Where `~` works and where it does not:** the shell expands an unquoted `~` at the start of a word (`cd ~/x`,
+  `x=~/y`), but a quoted `"~/x"`, systemd's `ExecStart=`, a menu entry's `Exec=`/`Icon=`, `env VAR=~/x` and a pacman
+  hook's `Exec` all take it literally. systemd has `%h` for the home folder; menu entries have nothing, hence the
+  installer that writes the real path.
+- **Pitfall:** `systemctl --machine=user@ --user cat UNIT` refuses ("Cannot remotely cat units"); `show -p LoadState
+  --value` works remotely and says `loaded` or `not-found`.
+- **A hook runs as root:** whatever a pacman hook executes must be a root-owned file no user can edit, or any user
+  could make root run their code. That is why the helper is installed to `/usr/local/libexec`, not run from the repo.

@@ -4,6 +4,8 @@
 # [normandy] repo, so the NEXT pacman -Syu installs it.
 # Install (root): sudo install -m 644 packaging/ytm-rs-normandy/hooks/zz-ytm-rs-normandy.hook /etc/pacman.d/hooks/
 # "zz-" makes it run after the other hooks.
+# Needs the helper that finds the logged-in users (once, root-owned):
+#   sudo install -m 755 packaging/normandy-start-user-unit /usr/local/libexec/normandy-start-user-unit
 [Trigger]
 Operation = Install
 Operation = Upgrade
@@ -14,4 +16,4 @@ Target = *
 [Action]
 Description = Checking for a new ytm-rs release (runs in the background)...
 When = PostTransaction
-Exec = /usr/bin/systemctl --machine=$USER@ --user start --no-block ytm-rs-normandy-update.service
+Exec = /usr/local/libexec/normandy-start-user-unit ytm-rs-normandy-update.service

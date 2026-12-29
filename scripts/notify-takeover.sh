@@ -19,4 +19,4 @@
 
 set -eu
 
-~/Projects/normandy-shell/target/release/normandy notify on
+"$(dirname "$(readlink -f "$0")")/.."/target/release/normandy notify on

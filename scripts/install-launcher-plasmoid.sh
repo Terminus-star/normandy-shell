@@ -8,7 +8,7 @@
 # Undo: see plasmoid/io.github.terminus_star.normandy.launcher/README.md ("Uninstall").
 set -eu
 
-project=~/Projects/normandy-shell
+project="$(dirname "$(readlink -f "$0")")/.."
 package="$project/plasmoid/io.github.terminus_star.normandy.launcher"
 service_file="$project/plasmoid/io.github.terminus_star.NormandyLauncher.service"
 binary="$project/target/release/normandy-launcher"

@@ -9,7 +9,8 @@ Description=Rebuild ytm-rs-normandy when upstream ytm-rs has a new release
 [Service]
 Type=oneshot
 # Superseded by normandy-fork-update.service; until its hook is installed, this runs the new updater for ytm-rs only.
-ExecStart=~/Projects/normandy-shell/scripts/fork-update.sh ytm-rs
+# %h is your home folder; change the path if your clone is not ~/Projects/normandy-shell.
+ExecStart=%h/Projects/normandy-shell/scripts/fork-update.sh ytm-rs
 # A Rust release build keeps every CPU busy for minutes; low priority keeps the desktop usable.
 Nice=10
 IOSchedulingClass=idle

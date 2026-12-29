@@ -53,8 +53,9 @@ sudo install -d -o "$USER" -g "$USER" -m 755 /srv/normandy
 SigLevel = Optional TrustAll
 Server = file:///srv/normandy
 ```
-Then the hook and the service:
+Then the hook and the service, from the repo folder:
 ```
-sudo install -m 644 ~/Projects/normandy-shell/packaging/forks/hooks/zz-normandy-forks.hook /etc/pacman.d/hooks/
-systemctl --user link ~/Projects/normandy-shell/systemd/normandy-fork-update.service
+sudo install -m 755 packaging/normandy-start-user-unit /usr/local/libexec/normandy-start-user-unit
+sudo install -m 644 packaging/forks/hooks/zz-normandy-forks.hook /etc/pacman.d/hooks/
+systemctl --user link "$PWD/systemd/normandy-fork-update.service"
 ```

@@ -11,7 +11,7 @@ Kwi 0.1.0 has no wallpaper setting. This folder adds one without rebuilding Kwi:
 - `org.kde.kwi.desktop` is Kwi's launcher entry with `QML_IMPORT_PATH` pointing here, so the start menu, KRunner and
   Ctrl+Alt+T start Kwi with the wallpaper. Installed as a user override (it hides the system one):
 
-      cp theme/kwi-wallpaper/org.kde.kwi.desktop ~/.local/share/applications/
+      scripts/install-desktop-entries.sh theme/kwi-wallpaper/org.kde.kwi.desktop
       kbuildsycoca6 --noincremental
 
   Undo: `rm ~/.local/share/applications/org.kde.kwi.desktop` then `kbuildsycoca6 --noincremental`.
