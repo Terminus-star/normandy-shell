@@ -91,7 +91,8 @@ package() {
 
     # Every file the programs look for under $_share (common::source_path) must be here, or the build is wrong.
     local want
-    for want in assets/Slider.TTF tab-indicator/assets/Slider.TTF tab-indicator/kwin-script/watch.js \
+    # Slider.TTF is not in the repo (its licence forbids redistribution); a copy in assets/ is bundled if present.
+    for want in tab-indicator/kwin-script/watch.js \
         launcher/kwin-script/panels.js; do
         [[ -f $pkgdir$_share/$want ]] || { echo "missing $_share/$want" >&2; return 1; }
     done
